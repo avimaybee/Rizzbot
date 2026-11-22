@@ -269,7 +269,7 @@ export function MyVoiceScreen() {
             Find Your Voice
           </h1>
           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, color: "rgba(26,18,8,0.6)", lineHeight: 1.5, marginBottom: 24, maxWidth: 280 }}>
-            Take a quick 6-question quiz so Rizzbot matches your unique texting style and tone.
+            Take a quick 6-question quiz so Kai and Quick Mode match how you actually text.
           </p>
           <button
             onClick={() => setMode("quiz")}
@@ -306,7 +306,7 @@ export function MyVoiceScreen() {
           </button>
           <div className="mt-6 flex flex-col items-center gap-2">
             <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.35)" }}>
-              ✨ You can always redo this later
+              You can always redo this later
             </p>
           </div>
         </div>

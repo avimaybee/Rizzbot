@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useNavigate, useParams } from "react-router";
 import { ArrowDown, Brain, Check, ChevronLeft, ChevronRight, Copy, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, SquarePen, Trash2, X } from "lucide-react";
 import { useAppContext } from "../app-context";
@@ -53,13 +54,13 @@ function SwipeReplyWrap({
 }) {
   const [dx, setDx] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const startRef = useRef<{ x: number; y: number; active: boolean; locked: boolean; firedHaptic: boolean } | null>(null);
+  const startRef = useRef<{ x: number; y: number; active: boolean; locked: boolean; firedHaptic: boolean; lastDx: number } | null>(null);
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!e.isPrimary || e.button > 0) return;
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return;
-    startRef.current = { x: e.clientX, y: e.clientY, active: true, locked: false, firedHaptic: false };
+    startRef.current = { x: e.clientX, y: e.clientY, active: true, locked: false, firedHaptic: false, lastDx: 0 };
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
@@ -80,6 +81,7 @@ function SwipeReplyWrap({
       }
     }
     const clamped = Math.max(0, Math.min(68, diffX * 0.65));
+    st.lastDx = clamped;
     if (clamped >= 44 && !st.firedHaptic) {
       st.firedHaptic = true;
       haptics.light();
@@ -90,7 +92,7 @@ function SwipeReplyWrap({
   const finish = () => {
     const st = startRef.current;
     startRef.current = null;
-    if (dx >= 44 && st?.locked) {
+    if (st && st.lastDx >= 44 && st.locked) {
       onQuote();
     }
     setDragging(false);
@@ -170,26 +172,20 @@ function AssistantBubbles({
   settled,
   createdAt,
   onQuote,
+  animateBubbles,
+  prefersReducedMotion,
 }: {
   text: string;
   hasCard?: boolean;
   settled?: boolean;
   createdAt?: string;
   onQuote?: (quotedText: string) => void;
+  animateBubbles?: boolean;
+  prefersReducedMotion?: boolean | null;
 }) {
   const bubbles = splitAssistantBubbles(text);
-  const [copied, setCopied] = useState(false);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   if (!bubbles.length) return null;
-
-  const handleCopyAll = async () => {
-    try {
-      await navigator.clipboard.writeText(bubbles.join("\n\n"));
-      setCopied(true);
-      haptics.light();
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch { /* ignore */ }
-  };
 
   const handleCopyBubble = async (chunk: string, idx: number) => {
     try {
@@ -203,7 +199,7 @@ function AssistantBubbles({
   const ts = formatShortTime(createdAt);
 
   return (
-    <div className="group" style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6, marginBottom: hasCard ? 12 : 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 3, marginBottom: hasCard ? 10 : 0 }}>
       {bubbles.map((chunk, i) => {
         const isFirst = i === 0;
         const isLast = i === bubbles.length - 1;
@@ -215,79 +211,83 @@ function AssistantBubbles({
               : isLast
                 ? "6px 18px 18px 5px"
                 : "6px 18px 18px 6px";
-        const bubble = (
-          <div
-            style={{
-              maxWidth: "86%",
-              width: "fit-content",
-              backgroundColor: "#FDFAF5",
-              border: "1px solid #E8E0D4",
-              borderRadius: radius,
-              padding: "10px 14px",
-              boxShadow: "0 1px 2px rgba(26,18,8,0.04)",
-              overflowWrap: "anywhere",
-            }}
-          >
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, lineHeight: 1.5, color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>
-              {renderInlineText(chunk)}
-            </p>
-          </div>
-        );
-        return (
-          <div key={i} className="group/bubble" style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", width: "100%" }}>
-            {settled && onQuote ? (
-              <SwipeReplyWrap onQuote={() => onQuote(chunk)}>{bubble}</SwipeReplyWrap>
-            ) : (
-              bubble
-            )}
-            {settled && onQuote && (
-              <div className="flex items-center gap-2 opacity-0 group-hover/bubble:opacity-100 focus-within:opacity-100 transition-opacity mt-0.5">
-                <button
-                  type="button"
-                  onClick={() => onQuote(chunk)}
-                  aria-label={`Reply to this message: ${chunk.slice(0, 60)}`}
-                  className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-                  style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: "rgba(26,18,8,0.48)" }}
-                >
-                  <Reply size={12} />
-                  Reply
-                </button>
+        const row = (
+          <div className="flex items-end gap-1.5 max-w-full">
+            <div
+              style={{
+                maxWidth: "85%",
+                width: "fit-content",
+                backgroundColor: "#FDFAF5",
+                border: "1px solid rgba(26, 18, 8, 0.09)",
+                borderRadius: radius,
+                padding: "8.5px 13px",
+                overflowWrap: "anywhere",
+              }}
+            >
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.46, letterSpacing: "-0.005em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>
+                {renderInlineText(chunk)}
+              </p>
+            </div>
+            {settled && (
+              <div className="flex items-center gap-0.5 shrink-0 mb-0.5">
                 <button
                   type="button"
                   onClick={() => void handleCopyBubble(chunk, i)}
-                  aria-label="Copy this message"
-                  className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-                  style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: copiedIdx === i ? "#58745A" : "rgba(26,18,8,0.48)" }}
+                  aria-label="Copy message"
+                  title="Copy"
+                  className="cursor-pointer flex items-center justify-center rounded-full transition-colors hover:bg-[#EFE6DA]"
+                  style={{ width: 26, height: 26, border: "none", background: "none", color: copiedIdx === i ? "#58745A" : "rgba(26,18,8,0.34)" }}
                 >
-                  {copiedIdx === i ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedIdx === i ? "Copied" : "Copy"}
+                  {copiedIdx === i ? <Check size={13} /> : <Copy size={13} />}
                 </button>
+                {onQuote && (
+                  <button
+                    type="button"
+                    onClick={() => onQuote(chunk)}
+                    aria-label={`Reply to this message: ${chunk.slice(0, 60)}`}
+                    title="Reply"
+                    className="hidden sm:flex opacity-0 group-hover/bubble:opacity-100 focus-visible:opacity-100 cursor-pointer items-center justify-center rounded-full transition-opacity hover:bg-[#EFE6DA]"
+                    style={{ width: 26, height: 26, border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
+                  >
+                    <Reply size={13} />
+                  </button>
+                )}
               </div>
             )}
           </div>
         );
-      })}
-      {settled && !hasCard && (
-        <div className="flex items-center gap-2 mt-0.5">
-          <button
-            type="button"
-            onClick={() => void handleCopyAll()}
-            aria-label="Copy full reply"
-            className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-            style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: copied ? "#58745A" : "rgba(26,18,8,0.45)" }}
+        return (
+          <motion.div
+            key={i}
+            initial={animateBubbles && !prefersReducedMotion ? { opacity: 0, y: 5 } : false}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            className="group/bubble"
+            style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", width: "100%" }}
           >
-            {copied ? <Check size={12} /> : <Copy size={12} />}
-            {copied ? "Copied all" : "Copy all"}
-          </button>
-          {ts && (
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.38)" }}>
-              {ts}
-            </span>
-          )}
-        </div>
+            {settled && onQuote ? (
+              <SwipeReplyWrap onQuote={() => onQuote(chunk)}>{row}</SwipeReplyWrap>
+            ) : (
+              row
+            )}
+          </motion.div>
+        );
+      })}
+      {settled && !hasCard && ts && (
+        <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, color: "rgba(26,18,8,0.35)", marginTop: 1, marginLeft: 4 }}>
+          {ts}
+        </span>
       )}
     </div>
   );
+}
+
+function statusWhisperFor(code: string): string | null {
+  if (code === "uploading") return "Uploading…";
+  if (code === "drafting") return "Writing options…";
+  if (code === "refining") return "Reworking…";
+  if (code === "reading") return "Reading screenshots…";
+  return null;
 }
 
 function TypingDots({ label }: { label?: string }) {
@@ -345,6 +345,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [editingTurnKey, setEditingTurnKey] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
   const [copiedUserKey, setCopiedUserKey] = useState<string | null>(null);
+  const [selectedUserKey, setSelectedUserKey] = useState<string | null>(null);
   const [editingThreadNote, setEditingThreadNote] = useState(false);
   const [threadNoteDraft, setThreadNoteDraft] = useState("");
 
@@ -372,14 +373,24 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const routeUidRef = useRef<string | null>(null);
   // Prevents navigate(`/chat/${tid}`) after sending the first turn from refetching D1 and wiping the live reply (StrictMode-safe)
   const createdInViewRef = useRef<string | null>(null);
+  const latestTitlesRef = useRef<Record<string, string>>({});
   const activeThreadId = activeThread?.id || (!isIncognito ? routeThreadId || null : null);
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
   const isDesktop = useIsDesktop();
+  const prefersReducedMotion = useReducedMotion();
 
   const incognitoSession = useRef(`inc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
 
   const hasContent = turns.length > 0 || draft.trim().length > 0 || attachments.length > 0 || sending;
+
+  const applyThreadTitle = useCallback((tid: string, nextTitle: string) => {
+    const clean = nextTitle.trim();
+    if (!clean) return;
+    latestTitlesRef.current[tid] = clean;
+    setActiveThread((a) => (a && a.id === tid ? { ...a, title: clean } : a));
+    setThreads((p) => p.map((th) => (th.id === tid ? { ...th, title: clean } : th)));
+  }, []);
 
   // Load thread list (regular only)
   const loadThreads = useCallback(async (cursor?: string | null) => {
@@ -387,7 +398,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setThreadsLoading(true);
     try {
       const res = await listThreads(cursor || undefined);
-      setThreads((prev) => (cursor ? [...prev, ...res.threads] : res.threads));
+      const patched = res.threads.map((th) => {
+        const fresher = latestTitlesRef.current[th.id];
+        return fresher && th.title === "New chat" ? { ...th, title: fresher } : th;
+      });
+      setThreads((prev) => (cursor ? [...prev, ...patched] : patched));
       setThreadsCursor(res.nextCursor);
     } catch { /* keep */ } finally { setThreadsLoading(false); }
   }, [isIncognito, authUser]);
@@ -538,6 +553,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     followRef.current = nearBottom;
     setShowJump(!nearBottom && turns.length > 0);
+    setSelectedUserKey((cur) => (cur ? null : cur));
   };
 
   useEffect(() => {
@@ -580,6 +596,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     turnAbortRef.current = ctrl;
 
     followRef.current = true;
+    setSelectedUserKey(null);
     setSending(true);
     setPendingText("");
     setPendingStatusCode("thinking");
@@ -587,10 +604,25 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
     try {
       if (isIncognito) {
+        const summarizeIncCard = (card: any): string => {
+          const sug = card?.suggestions;
+          if (!sug || typeof sug !== "object") return "";
+          const parts: string[] = [];
+          for (const tone of ["real", "smooth", "playful", "bold", "yourStyle"]) {
+            const opts = sug[tone];
+            if (!Array.isArray(opts)) continue;
+            opts.slice(0, 3).forEach((opt: any, idx: number) => {
+              const txt = Array.isArray(opt?.bubbles) ? opt.bubbles.map((bb: any) => bb?.text).filter(Boolean).join(" / ") : opt?.text || "";
+              if (txt) parts.push(`${tone} #${idx + 1}: ${String(txt).slice(0, 180)}`);
+            });
+          }
+          return parts.join("\n").slice(0, 1600);
+        };
         const prior = turns.slice(-10).flatMap((t) => {
-          const arr: Array<{ role: "user" | "assistant"; text: string; replyQuote?: ReplyQuote }> = [];
+          const arr: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuote }> = [];
           if (t.userText) arr.push({ role: "user", text: t.userText, ...(t.replyQuote ? { replyQuote: t.replyQuote } : {}) });
-          if (t.assistantText) arr.push({ role: "assistant", text: t.assistantText });
+          const cSum = t.card ? summarizeIncCard(t.card) : "";
+          if (t.assistantText || cSum) arr.push({ role: "assistant", text: t.assistantText || "(reply card)", ...(cSum ? { cardSummary: cSum } : {}) });
           return arr;
         });
         const turnKey = `local-${Date.now()}`;
@@ -767,8 +799,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               return p.map((x) => (x.localKey === turnId ? { ...x, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? x.replyQuote, assistantText: turn.assistantText || "", card: turn.card, status: "complete", attempt: turn.attempt, pendingUpload: undefined } : x));
             });
             if (updatedTitle) {
-              setActiveThread((a) => (a && a.id === threadId ? { ...a, title: updatedTitle } : a));
-              setThreads((p) => p.map((th) => (th.id === threadId ? { ...th, title: updatedTitle } : th)));
+              applyThreadTitle(threadId, updatedTitle);
             }
             setPendingText("");
             setPendingTurnId(null);
@@ -777,6 +808,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             setAnnounce("Reply ready");
             haptics.success();
             void loadThreads(null).catch(() => {});
+          },
+          onTitle: (nextTitle) => {
+            applyThreadTitle(threadId, nextTitle);
           },
           onError: (code, message) => {
             if (activeThreadIdRef.current !== threadId) return;
@@ -914,11 +948,13 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               activeSendInfoRef.current = null;
               setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: done.assistantText || "", card: done.card, status: "complete", pendingUpload: undefined } : x)));
               if (updatedTitle) {
-                setActiveThread((a) => (a && a.id === tid ? { ...a, title: updatedTitle } : a));
-                setThreads((p) => p.map((th) => (th.id === tid ? { ...th, title: updatedTitle } : th)));
+                applyThreadTitle(tid, updatedTitle);
               }
               setPendingText(""); setSending(false); setPendingTurnId(null); setAnnounce("Reply ready");
               haptics.success();
+            },
+            onTitle: (nextTitle) => {
+              applyThreadTitle(tid, nextTitle);
             },
             onError: (code, message) => {
               if (activeThreadIdRef.current !== tid) return;
@@ -971,8 +1007,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   // First visit: full intro. After that (or incognito): one short line. Never persisted.
   const isFirstTimer = !isIncognito && !threadsLoading && threads.length === 0;
   const introText = isFirstTimer
-    ? "yo, i'm kai — your texting wingman.\n\ndrop screenshots of a chat and i'll tell you what's really going on, or just vent and we'll figure it out together.\n\nwhen it's time to reply, i'll write it with you — lines you can actually send. tap reply on any of my messages to answer that exact part."
-    : "what's good? drop screenshots or just talk.";
+    ? "hey, i'm kai.\n\ndrop screenshots of a chat if you want a straight read, or just tell me what's going on. when you need something to send, i'll put together options you can actually use.\n\nwhat's on your mind?"
+    : "hey — drop a screenshot or tell me what's going on.";
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (!e.dataTransfer?.types?.includes("Files")) return;
@@ -1007,27 +1043,33 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       onDrop={handleDrop}
       style={{ position: "relative", height: "100dvh", display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: "minmax(0, 1fr)", backgroundColor: "#F5EFE6", paddingTop: "env(safe-area-inset-top)", paddingBottom: 0, paddingLeft: "env(safe-area-inset-left)", paddingRight: "env(safe-area-inset-right)" }}
     >
-      {dragActive && (
-        <div
-          aria-hidden="true"
-          style={{
-            position: "fixed", inset: 12, zIndex: 85, borderRadius: 24,
-            backgroundColor: "rgba(253, 250, 245, 0.92)",
-            border: "2px dashed #C8522A",
-            display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10,
-            pointerEvents: "none",
-          }}
-        >
-          <div style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: "#F5E8E0", display: "flex", alignItems: "center", justifyContent: "center", color: "#C8522A" }}>
-            <ImagePlus size={26} />
-          </div>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208", margin: 0 }}>Drop screenshots to attach</p>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)", margin: 0 }}>PNG, JPEG, or WebP (up to 10 images)</p>
-        </div>
-      )}
+      <AnimatePresence>
+        {dragActive && (
+          <motion.div
+            key="drag-overlay"
+            initial={{ opacity: 0, scale: 0.98 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.98 }}
+            transition={{ duration: 0.16 }}
+            aria-hidden="true"
+            style={{
+              position: "fixed", inset: 12, zIndex: 85, borderRadius: 24,
+              backgroundColor: "rgba(253, 250, 245, 0.92)",
+              border: "2px dashed #C8522A",
+              display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10,
+              pointerEvents: "none",
+            }}
+          >
+            <div style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: "#F5E8E0", display: "flex", alignItems: "center", justifyContent: "center", color: "#C8522A" }}>
+              <ImagePlus size={26} />
+            </div>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208", margin: 0 }}>Drop screenshots to attach</p>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)", margin: 0 }}>PNG, JPEG, or WebP (up to 10 images)</p>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <style>{`
         @keyframes rizzbot-dot { 0%, 80%, 100% { opacity: 0.25; transform: translateY(0); } 40% { opacity: 0.9; transform: translateY(-2px); } }
-        @keyframes rizzbot-msg-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
       `}</style>
       <h1 className="sr-only">Chat</h1>
       <div aria-live="polite" className="sr-only">{announce}</div>
@@ -1058,7 +1100,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         )}
 
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
-          <header style={{ position: "relative", minHeight: "calc(56px + env(safe-area-inset-top))", display: "flex", alignItems: "center", gap: 6, padding: "8px 16px", borderBottom: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <header style={{ position: "relative", minHeight: 52, display: "flex", alignItems: "center", gap: 6, padding: "6px 16px", borderBottom: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {!isDesktop && (
               <button type="button" onClick={() => setDrawerOpen(true)} aria-label="Open chats" className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#EFE6DA]" style={{ width: 42, height: 42, border: "none", background: "none", color: "#1A1208" }}>
                 <Menu size={20} />
@@ -1131,7 +1173,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             </div>
           )}
 
-          <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="Conversation" style={{ flex: 1, overflowY: "auto", padding: isDesktop ? "18px 24px" : "14px 16px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <div ref={scrollRef} onScroll={onScroll} onClick={() => setSelectedUserKey((cur) => (cur ? null : cur))} role="log" aria-label="Conversation" style={{ flex: 1, overflowY: "auto", padding: isDesktop ? "18px 24px" : "14px 16px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {threadError ? (
               <div style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid #E8E0D4", padding: 20, textAlign: "center" }}>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>{threadError}</p>
@@ -1186,9 +1228,20 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                     }
                   };
                   return (
-                    <article key={t.localKey} style={{ marginBottom: 22, animation: "rizzbot-msg-in 180ms ease-out" }}>
+                    <motion.article
+                      key={t.localKey}
+                      initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      style={{ marginBottom: 14 }}
+                    >
                       {isEditingThis ? (
-                        <div className="flex justify-end mb-2.5">
+                        <motion.div
+                          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.97 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                          className="flex justify-end mb-2.5"
+                        >
                           <div
                             style={{
                               width: "min(92%, 480px)",
@@ -1205,7 +1258,13 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                               onChange={(e) => setEditingDraft(e.target.value)}
                               rows={3}
                               onKeyDown={(e) => {
-                                if (e.key === "Escape") { setEditingTurnKey(null); setEditingDraft(""); }
+                                if (e.key === "Escape") { setEditingTurnKey(null); setEditingDraft(""); return; }
+                                if (e.nativeEvent.isComposing) return;
+                                const isFinePointer = window.matchMedia("(pointer: fine)").matches;
+                                if (e.key === "Enter" && ((e.metaKey || e.ctrlKey) || (!e.shiftKey && isFinePointer))) {
+                                  e.preventDefault();
+                                  void handleSaveEdit(t, turnIdx);
+                                }
                               }}
                               style={{
                                 width: "100%",
@@ -1243,92 +1302,93 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                               </div>
                             </div>
                           </div>
-                        </div>
+                        </motion.div>
                       ) : (
                         <SwipeReplyWrap onQuote={quoteUser}>
-                          <div className="group flex flex-col items-end mb-2.5">
-                            <div style={{ maxWidth: "85%", width: "fit-content", backgroundColor: "#F5E8E0", border: "1px solid #EAD7CA", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "10px 14px" : "6px", overflowWrap: "anywhere", boxShadow: "0 1px 2px rgba(26,18,8,0.03)" }}>
-                              {t.replyQuote && (
-                                <div
-                                  className="mb-2 px-2.5 py-1.5 rounded-xl"
-                                  style={{
-                                    backgroundColor: "rgba(253, 250, 245, 0.72)",
-                                    borderLeft: "2.5px solid #C8522A",
-                                  }}
+                          <div className="group flex flex-col items-end mb-1.5">
+                            <div className="flex items-end justify-end gap-1 max-w-full">
+                              <div className={`${selectedUserKey === t.localKey ? "flex" : "hidden group-hover:flex group-focus-within:flex"} items-center gap-0.5 shrink-0 mb-0.5`}>
+                                {!sending && t.status !== "pending" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedUserKey(null);
+                                      setEditingTurnKey(t.localKey);
+                                      setEditingDraft(t.userText);
+                                    }}
+                                    aria-label="Edit and rewind to here"
+                                    title="Edit"
+                                    className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
+                                    style={{ width: 26, height: 26, border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
+                                  >
+                                    <Pencil size={12} />
+                                  </button>
+                                )}
+                                {t.userText && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      void navigator.clipboard.writeText(t.userText).then(() => {
+                                        setCopiedUserKey(t.localKey);
+                                        haptics.light();
+                                        setTimeout(() => setCopiedUserKey((c) => (c === t.localKey ? null : c)), 1400);
+                                      }).catch(() => {});
+                                    }}
+                                    aria-label="Copy your message"
+                                    title="Copy"
+                                    className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
+                                    style={{ width: 26, height: 26, border: "none", background: "none", color: copiedUserKey === t.localKey ? "#58745A" : "rgba(26,18,8,0.42)" }}
+                                  >
+                                    {copiedUserKey === t.localKey ? <Check size={12} /> : <Copy size={12} />}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => { setSelectedUserKey(null); quoteUser(); }}
+                                  aria-label="Reply to your message"
+                                  title="Reply"
+                                  className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
+                                  style={{ width: 26, height: 26, border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
                                 >
-                                  <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 700, color: "#9E3B1A", margin: 0 }}>
-                                    {t.replyQuote.author}
-                                  </p>
-                                  <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.7)", margin: 0 }}>
-                                    {t.replyQuote.text}
-                                  </p>
-                                </div>
-                              )}
-                              {t.attachments.length > 0 && (
-                                <div className="flex gap-1.5 flex-wrap" style={{ marginBottom: t.userText ? 6 : 0 }}>
-                                  {t.attachments.map((k, i) => (
-                                    <ChatImage
-                                      key={`${t.localKey}-${i}`}
-                                      srcOrKey={k}
-                                      index={i}
-                                      total={t.attachments.length}
-                                      onImageLoad={snapOnImageLoad}
-                                      onOpen={() => setLightbox({ keys: t.attachments, idx: i })}
-                                    />
-                                  ))}
-                                </div>
-                              )}
-                              {t.userText ? <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, lineHeight: 1.5, color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>{t.userText}</p> : null}
-                            </div>
-                            <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity mt-0.5 pr-1">
-                              {userTs && (
-                                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.38)" }}>
-                                  {userTs}
-                                </span>
-                              )}
-                              <button
-                                type="button"
-                                onClick={quoteUser}
-                                aria-label="Reply to your message"
-                                className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-                                style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: "rgba(26,18,8,0.48)" }}
+                                  <Reply size={12} />
+                                </button>
+                              </div>
+                              <div
+                                onClick={(e) => { e.stopPropagation(); setSelectedUserKey((cur) => (cur === t.localKey ? null : t.localKey)); }}
+                                style={{ maxWidth: "85%", width: "fit-content", backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere", cursor: "pointer" }}
                               >
-                                <Reply size={11} />
-                                Reply
-                              </button>
-                              {t.userText && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void navigator.clipboard.writeText(t.userText).then(() => {
-                                      setCopiedUserKey(t.localKey);
-                                      haptics.light();
-                                      setTimeout(() => setCopiedUserKey((c) => (c === t.localKey ? null : c)), 1400);
-                                    }).catch(() => {});
-                                  }}
-                                  aria-label="Copy your message"
-                                  className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-                                  style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: copiedUserKey === t.localKey ? "#58745A" : "rgba(26,18,8,0.48)" }}
-                                >
-                                  {copiedUserKey === t.localKey ? <Check size={11} /> : <Copy size={11} />}
-                                  {copiedUserKey === t.localKey ? "Copied" : "Copy"}
-                                </button>
-                              )}
-                              {!sending && t.status !== "pending" && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingTurnKey(t.localKey);
-                                    setEditingDraft(t.userText);
-                                  }}
-                                  aria-label="Edit and rewind to here"
-                                  className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-                                  style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: "rgba(26,18,8,0.48)" }}
-                                >
-                                  <Pencil size={11} />
-                                  Edit
-                                </button>
-                              )}
+                                {t.replyQuote && (
+                                  <div
+                                    className="mb-1.5 px-2.5 py-1.5 rounded-xl"
+                                    style={{
+                                      backgroundColor: "rgba(253, 250, 245, 0.72)",
+                                      borderLeft: "2.5px solid #C8522A",
+                                    }}
+                                  >
+                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 700, color: "#9E3B1A", margin: 0 }}>
+                                      {t.replyQuote.author}
+                                    </p>
+                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.7)", margin: 0 }}>
+                                      {t.replyQuote.text}
+                                    </p>
+                                  </div>
+                                )}
+                                {t.attachments.length > 0 && (
+                                  <div className="flex gap-1.5 flex-wrap" style={{ marginBottom: t.userText ? 6 : 0 }}>
+                                    {t.attachments.map((k, i) => (
+                                      <ChatImage
+                                        key={`${t.localKey}-${i}`}
+                                        srcOrKey={k}
+                                        index={i}
+                                        total={t.attachments.length}
+                                        onImageLoad={snapOnImageLoad}
+                                        onOpen={() => setLightbox({ keys: t.attachments, idx: i })}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
+                                {t.userText ? <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.45, color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>{t.userText}</p> : null}
+                              </div>
                             </div>
                           </div>
                         </SwipeReplyWrap>
@@ -1352,76 +1412,138 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                             )}
                           </div>
                         </div>
-                      ) : (
-                        <div style={{ maxWidth: "65ch" }}>
-                          {t.assistantText ? (
+                      ) : (() => {
+                        const isThisTurnPending = Boolean(pendingTurnId) && (t.localKey === pendingTurnId || t.id === pendingTurnId);
+                        const displayAssistantText = isThisTurnPending ? (pendingText || t.assistantText) : t.assistantText;
+                        const whisper = isThisTurnPending ? statusWhisperFor(pendingStatusCode) : null;
+                        return (
+                          <div style={{ maxWidth: "65ch" }} aria-busy={isThisTurnPending && sending ? true : undefined}>
+                            {displayAssistantText ? (
                               <AssistantBubbles
-                                text={t.assistantText}
+                                text={displayAssistantText}
                                 hasCard={Boolean(t.card)}
-                                settled={t.status === "complete"}
+                                settled={t.status === "complete" && !isThisTurnPending}
                                 createdAt={t.createdAt}
                                 onQuote={quoteAssistantBubble}
+                                animateBubbles={isThisTurnPending}
+                                prefersReducedMotion={prefersReducedMotion}
                               />
-                          ) : null}
-                          {t.card ? (
-                            <ChatReplyCard
-                              turnId={t.id}
-                              card={t.card}
-                              onQuoteBubble={(q) => {
-                                setQuoteReply(q);
-                                textareaRef.current?.focus();
-                              }}
-                              onRefine={(r) => {
-                                setRefine(r);
-                                textareaRef.current?.focus();
-                                haptics.light();
-                              }}
-                            />
-                          ) : null}
-                        </div>
-                      )}
-                    </article>
+                            ) : null}
+                            <AnimatePresence initial={false}>
+                              {isThisTurnPending && sending && (
+                                <motion.div
+                                  key="inline-typing"
+                                  initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
+                                  animate={{ opacity: 1, scale: 1 }}
+                                  exit={{ opacity: 0, scale: 0.94 }}
+                                  transition={{ duration: 0.14 }}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 8,
+                                    marginTop: displayAssistantText ? 4 : 0,
+                                    backgroundColor: "#FDFAF5",
+                                    border: "1px solid rgba(26, 18, 8, 0.09)",
+                                    borderRadius: "18px 18px 18px 5px",
+                                    padding: "7px 13px",
+                                  }}
+                                >
+                                  <TypingDots label={whisper || pendingStatusCode || "typing"} />
+                                  {whisper && (
+                                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{whisper}</span>
+                                  )}
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                            {isThisTurnPending && pendingStatusCode === "checking" && (
+                              <button type="button" onClick={() => void reconcilePending()} className="cursor-pointer mt-2" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
+                                Check again
+                              </button>
+                            )}
+                            {t.card ? (
+                              <ChatReplyCard
+                                turnId={t.id}
+                                card={t.card}
+                                onQuoteBubble={(q) => {
+                                  setQuoteReply(q);
+                                  textareaRef.current?.focus();
+                                }}
+                                onRefine={(r) => {
+                                  setRefine(r);
+                                  textareaRef.current?.focus();
+                                  haptics.light();
+                                }}
+                              />
+                            ) : null}
+                          </div>
+                        );
+                      })()}
+                    </motion.article>
                   );
                 })}
-                {(sending || pendingText) && (
-                  <article aria-label="Assistant is responding" style={{ marginBottom: 22, maxWidth: "65ch" }}>
-                    {pendingText ? (
-                      <AssistantBubbles text={pendingText} />
-                    ) : null}
-                    {sending && (
-                      <div
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 8,
-                          marginTop: pendingText ? 6 : 0,
-                          backgroundColor: "#FDFAF5",
-                          border: "1px solid #E8E0D4",
-                          borderRadius: "18px 18px 18px 5px",
-                          padding: "8px 14px",
-                          boxShadow: "0 1px 2px rgba(26,18,8,0.04)",
-                        }}
-                      >
-                        <TypingDots label={pendingStatusCode || "typing"} />
-                        {pendingStatusCode === "uploading" && (
-                          <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)" }}>Uploading…</span>
-                        )}
-                      </div>
-                    )}
-                    {pendingStatusCode === "checking" && (
-                      <button type="button" onClick={() => void reconcilePending()} className="cursor-pointer mt-2" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
-                        Check again
-                      </button>
-                    )}
-                  </article>
-                )}
+                <AnimatePresence>
+                  {(sending || pendingText) && !turns.some((x) => Boolean(pendingTurnId) && (x.localKey === pendingTurnId || x.id === pendingTurnId)) && (
+                    <motion.article
+                      key="pending-turn-fallback"
+                      initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.16 }}
+                      aria-label="Assistant is responding"
+                      style={{ marginBottom: 18, maxWidth: "65ch" }}
+                    >
+                      {pendingText ? (
+                        <AssistantBubbles text={pendingText} animateBubbles prefersReducedMotion={prefersReducedMotion} />
+                      ) : null}
+                      {sending && (
+                        <motion.div
+                          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          transition={{ duration: 0.14 }}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 8,
+                            marginTop: pendingText ? 4 : 0,
+                            backgroundColor: "#FDFAF5",
+                            border: "1px solid rgba(26, 18, 8, 0.09)",
+                            borderRadius: "18px 18px 18px 5px",
+                            padding: "7px 13px",
+                          }}
+                        >
+                          <TypingDots label={statusWhisperFor(pendingStatusCode) || pendingStatusCode || "typing"} />
+                          {statusWhisperFor(pendingStatusCode) && (
+                            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{statusWhisperFor(pendingStatusCode)}</span>
+                          )}
+                        </motion.div>
+                      )}
+                      {pendingStatusCode === "checking" && (
+                        <button type="button" onClick={() => void reconcilePending()} className="cursor-pointer mt-2" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
+                          Check again
+                        </button>
+                      )}
+                    </motion.article>
+                  )}
+                </AnimatePresence>
               </div>
             )}
-            {showJump && (
-              <button type="button" onClick={() => scrollToBottom()} className="cursor-pointer inline-flex items-center gap-1.5 transition-transform hover:scale-105" style={{ position: "sticky", bottom: 8, marginLeft: "auto", height: 40, padding: "0 14px", borderRadius: 999, border: "1px solid #E8E0D4", backgroundColor: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", boxShadow: "0 4px 16px rgba(26,18,8,0.12)" }}>
-                <ArrowDown size={14} /> Latest
-              </button>
-            )}
+            <AnimatePresence>
+              {showJump && (
+                <motion.button
+                  key="jump-latest"
+                  type="button"
+                  initial={prefersReducedMotion ? false : { opacity: 0, y: 10, scale: 0.92 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 10, scale: 0.92 }}
+                  transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                  onClick={() => scrollToBottom()}
+                  className="cursor-pointer inline-flex items-center gap-1.5"
+                  style={{ position: "sticky", bottom: 8, marginLeft: "auto", height: 38, padding: "0 14px", borderRadius: 999, border: "1px solid rgba(26, 18, 8, 0.12)", backgroundColor: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", boxShadow: "0 2px 10px rgba(26,18,8,0.08)" }}
+                >
+                  <ArrowDown size={14} /> Latest
+                </motion.button>
+              )}
+            </AnimatePresence>
           </div>
 
           <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "8px 24px calc(8px + env(safe-area-inset-bottom))" : "8px 16px calc(8px + env(safe-area-inset-bottom))" }}>
@@ -1476,74 +1598,129 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         />
       )}
 
-      {editingThreadNote && activeThreadId && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 92, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setEditingThreadNote(false)}>
-          <div role="dialog" aria-modal="true" aria-label="Thread context note" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") setEditingThreadNote(false); }} style={{ width: "100%", maxWidth: 400, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}>
-            <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Thread note</h3>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.58)", marginTop: 4 }}>
-              Persistent background context just for this chat (e.g., who she is, your goal).
-            </p>
-            <textarea
-              autoFocus
-              rows={4}
-              maxLength={500}
-              value={threadNoteDraft}
-              onChange={(e) => setThreadNoteDraft(e.target.value)}
-              placeholder="e.g., Met Maya on Hinge last Friday, she works nights as a nurse…"
-              style={{ width: "100%", marginTop: 12, borderRadius: 12, border: "1px solid #E8E0D4", padding: "10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", backgroundColor: "#fff", resize: "vertical" }}
-            />
-            <div className="flex gap-2 mt-4">
-              <button type="button" onClick={() => setEditingThreadNote(false)} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Cancel</button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const trimmed = threadNoteDraft.trim().slice(0, 500);
-                  try {
-                    const updated = await updateThreadNote(activeThreadId, trimmed);
-                    setActiveThread(updated.thread);
-                    setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
-                    setEditingThreadNote(false);
-                    haptics.success();
-                  } catch {
-                    setSkippedNote("Couldn’t save thread note. Try again.");
-                  }
-                }}
-                className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}
-              >
-                Save
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AnimatePresence>
+        {editingThreadNote && activeThreadId && (
+          <motion.div
+            key="thread-note-modal"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            style={{ position: "fixed", inset: 0, zIndex: 92, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
+            onClick={() => setEditingThreadNote(false)}
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Thread context note"
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => { if (e.key === "Escape") setEditingThreadNote(false); }}
+              style={{ width: "100%", maxWidth: 400, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}
+            >
+              <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Thread note</h3>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.58)", marginTop: 4 }}>
+                Persistent background context just for this chat (e.g., who she is, your goal).
+              </p>
+              <textarea
+                autoFocus
+                rows={4}
+                maxLength={500}
+                value={threadNoteDraft}
+                onChange={(e) => setThreadNoteDraft(e.target.value)}
+                placeholder="e.g., Met Maya on Hinge last Friday, she works nights as a nurse…"
+                style={{ width: "100%", marginTop: 12, borderRadius: 12, border: "1px solid #E8E0D4", padding: "10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", backgroundColor: "#fff", resize: "vertical" }}
+              />
+              <div className="flex gap-2 mt-4">
+                <button type="button" onClick={() => setEditingThreadNote(false)} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Cancel</button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const trimmed = threadNoteDraft.trim().slice(0, 500);
+                    try {
+                      const updated = await updateThreadNote(activeThreadId, trimmed);
+                      setActiveThread(updated.thread);
+                      setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
+                      setEditingThreadNote(false);
+                      haptics.success();
+                    } catch {
+                      setSkippedNote("Couldn’t save thread note. Try again.");
+                    }
+                  }}
+                  className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}
+                >
+                  Save
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      {leaveConfirm && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 90, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setLeaveConfirm(null)}>
-          <div role="dialog" aria-modal="true" aria-label="Leave incognito chat" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => { if (e.key === "Escape") setLeaveConfirm(null); }} style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}>
-            <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Leave incognito chat?</h3>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8 }}>This chat won’t be saved. Leaving discards it.</p>
-            <div className="flex gap-2 mt-4">
-              <button type="button" autoFocus onClick={() => setLeaveConfirm(null)} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Stay</button>
-              <button type="button" onClick={() => { const fn = leaveConfirm; setLeaveConfirm(null); fn(); }} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Leave chat</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AnimatePresence>
+        {leaveConfirm && (
+          <motion.div
+            key="leave-incognito-modal"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            style={{ position: "fixed", inset: 0, zIndex: 90, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
+            onClick={() => setLeaveConfirm(null)}
+          >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Leave incognito chat"
+              initial={{ opacity: 0, scale: 0.96, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 8 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => { if (e.key === "Escape") setLeaveConfirm(null); }}
+              style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}
+            >
+              <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Leave incognito chat?</h3>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8 }}>This chat won’t be saved. Leaving discards it.</p>
+              <div className="flex gap-2 mt-4">
+                <button type="button" autoFocus onClick={() => setLeaveConfirm(null)} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Stay</button>
+                <button type="button" onClick={() => { const fn = leaveConfirm; setLeaveConfirm(null); fn(); }} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Leave chat</button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
-      {lightbox && lightbox.keys[lightbox.idx] && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Image ${lightbox.idx + 1} of ${lightbox.keys.length}`}
-          style={{ position: "fixed", inset: 0, zIndex: 95, backgroundColor: "rgba(26,18,8,0.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
-          onClick={() => setLightbox(null)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setLightbox(null);
-            if (e.key === "ArrowRight" && lightbox.idx < lightbox.keys.length - 1) setLightbox({ ...lightbox, idx: lightbox.idx + 1 });
-            if (e.key === "ArrowLeft" && lightbox.idx > 0) setLightbox({ ...lightbox, idx: lightbox.idx - 1 });
-          }}
-        >
-          <div onClick={(e) => e.stopPropagation()} style={{ position: "relative", maxWidth: "92vw", backgroundColor: "#FDFAF5", borderRadius: 18, padding: 12 }}>
+      <AnimatePresence>
+        {lightbox && lightbox.keys[lightbox.idx] && (
+          <motion.div
+            key="chat-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Image ${lightbox.idx + 1} of ${lightbox.keys.length}`}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            style={{ position: "fixed", inset: 0, zIndex: 95, backgroundColor: "rgba(26,18,8,0.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+            onClick={() => setLightbox(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setLightbox(null);
+              if (e.key === "ArrowRight" && lightbox.idx < lightbox.keys.length - 1) setLightbox({ ...lightbox, idx: lightbox.idx + 1 });
+              if (e.key === "ArrowLeft" && lightbox.idx > 0) setLightbox({ ...lightbox, idx: lightbox.idx - 1 });
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              style={{ position: "relative", maxWidth: "92vw", backgroundColor: "#FDFAF5", borderRadius: 18, padding: 12 }}
+            >
             <div className="relative flex items-center justify-center">
               {lightbox.keys.length > 1 && lightbox.idx > 0 && (
                 <button
@@ -1577,9 +1754,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               ) : <span />}
               <button type="button" onClick={() => setLightbox(null)} className="cursor-pointer px-6" style={{ height: 40, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: 600 }}>Close</button>
             </div>
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

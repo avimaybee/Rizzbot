@@ -14,7 +14,7 @@ import {
   MessageSquare,
   Search,
   SlidersHorizontal,
-  Sparkles,
+  MessageSquareText,
   Timer,
   Trash2,
   X,
@@ -306,7 +306,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
         {isQuick && nextMove && (
           <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
             <div className="flex items-center gap-2 mb-3">
-              <Sparkles size={15} color="#C8522A" />
+              <MessageSquareText size={15} color="#C8522A" />
               <p style={labelStyle}>Next move</p>
             </div>
             {(() => {

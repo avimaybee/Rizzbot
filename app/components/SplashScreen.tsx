@@ -58,7 +58,7 @@ export function SplashScreen() {
             textTransform: "uppercase",
           }}
         >
-          YOUR AI TEXTING WINGMAN
+          READ THE ROOM. TEXT LIKE YOU.
         </motion.p>
 
         <motion.div

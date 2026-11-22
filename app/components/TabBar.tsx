@@ -1,4 +1,5 @@
 import { MessageSquare, Zap } from "lucide-react";
+import { motion } from "motion/react";
 import { useLocation, useNavigate } from "react-router";
 import { haptics } from "../utils/haptics";
 
@@ -21,13 +22,20 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
       aria-label="Primary"
       className={embedded ? "w-full shrink-0" : "fixed bottom-0 left-0 right-0 z-50"}
       style={{
-        height: embedded ? 58 : "calc(62px + env(safe-area-inset-bottom))",
-        paddingBottom: embedded ? 0 : "env(safe-area-inset-bottom)",
-        backgroundColor: "#FDFAF5",
-        borderTop: "1px solid #E8E0D4",
+        padding: embedded ? "2px 16px 6px" : "6px 16px calc(6px + env(safe-area-inset-bottom))",
+        backgroundColor: "#F5EFE6",
+        borderTop: embedded ? "none" : "1px solid rgba(26, 18, 8, 0.08)",
       }}
     >
-      <div className="flex items-center justify-around h-full px-2 max-w-[460px] mx-auto">
+      <div
+        className="flex items-center max-w-[440px] mx-auto"
+        style={{
+          backgroundColor: "#EAE2D5",
+          borderRadius: 12,
+          padding: 3,
+          gap: 3,
+        }}
+      >
         {tabs.map((tab) => {
           const isActive =
             tab.path === "/chat"
@@ -43,37 +51,35 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
                 navigate(tab.path);
               }}
               aria-current={isActive ? "page" : undefined}
-              className="flex items-center justify-center cursor-pointer transition-transform active:scale-95"
-              style={{ flex: 1, height: 52, background: "none", border: "none" }}
+              className="relative flex-1 flex items-center justify-center gap-1.5 cursor-pointer transition-colors active:scale-[0.98]"
+              style={{
+                height: 32,
+                borderRadius: 9,
+                border: "none",
+                backgroundColor: "transparent",
+                color: isActive ? "#FFFFFF" : "rgba(26, 18, 8, 0.68)",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13,
+                fontWeight: 600,
+                letterSpacing: "-0.01em",
+              }}
             >
-              <span
-                className="flex flex-col items-center justify-center transition-colors"
-                style={{
-                  padding: "5px 15px",
-                  borderRadius: 999,
-                  backgroundColor: isActive ? "rgba(200, 82, 42, 0.12)" : "transparent",
-                  gap: 2,
-                  minWidth: 64,
-                }}
-              >
-                <Icon
-                  size={19}
-                  strokeWidth={isActive ? 2.2 : 1.75}
-                  style={{ color: isActive ? "#C8522A" : "rgba(26, 18, 8, 0.42)", flexShrink: 0 }}
-                />
-                <span
+              {isActive && (
+                <motion.span
+                  layoutId={embedded ? "tabbar-pill-embedded" : "tabbar-pill-global"}
+                  transition={{ type: "spring", stiffness: 520, damping: 38 }}
+                  aria-hidden="true"
                   style={{
-                    fontSize: 11,
-                    fontWeight: isActive ? 650 : 500,
-                    color: isActive ? "#C8522A" : "rgba(26,18,8,0.5)",
-                    fontFamily: "'DM Sans', sans-serif",
-                    lineHeight: 1,
-                    letterSpacing: "-0.02em",
-                    whiteSpace: "nowrap",
+                    position: "absolute",
+                    inset: 0,
+                    borderRadius: 9,
+                    backgroundColor: "#1A1208",
                   }}
-                >
-                  {tab.label}
-                </span>
+                />
+              )}
+              <span className="relative z-10 flex items-center gap-1.5">
+                <Icon size={14} strokeWidth={2.1} />
+                <span>{tab.label}</span>
               </span>
             </button>
           );

@@ -660,7 +660,7 @@ export function QuickModeScreen() {
             <div className="mt-4 relative">
               <label className="block mb-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>{screenshots.length > 0 ? "Your goal / direction (optional)" : "Their message / context"}</label>
               {screenshots.length > 0 && (
-                <p className="mb-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>Private coaching for your wingman — won&apos;t be echoed out loud</p>
+                <p className="mb-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>Extra context for Quick Mode — won&apos;t be echoed in replies</p>
               )}
               <textarea
                 ref={theirMessageRef}

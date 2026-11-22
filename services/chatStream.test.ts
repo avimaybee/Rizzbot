@@ -42,6 +42,16 @@ describe("chat NDJSON framing (015A adapter contract)", () => {
     ]);
   });
 
+  test("post-done title events parse cleanly without delaying turn completion", () => {
+    const events = parseNdjsonLines(
+      `{"type":"done","turn":{"id":"t1","status":"complete"}}\n{"type":"title","threadId":"th1","title":"Mixed signals after Tuesday"}`
+    );
+    expect(events).toEqual([
+      { type: "done", turn: { id: "t1", status: "complete" } },
+      { type: "title", threadId: "th1", title: "Mixed signals after Tuesday" },
+    ]);
+  });
+
   test("settings envelope unwraps to the wire shape with safe defaults", () => {
     const full = normalizeSettingsResponse({
       settings: { vibe: "balanced", autoLearnVoice: false, autoSaveMemory: true, hapticsEnabled: false },

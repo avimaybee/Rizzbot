@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { Brain, Clock, History, Lock, MessageSquarePlus, Mic, Pencil, Search, Settings, Trash2, X } from "lucide-react";
 import { useNavigate } from "react-router";
 import type { ChatThreadSummary } from "../../../services/chatApi";
@@ -53,20 +54,30 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
     }
   };
 
-  if (!props.open) return null;
-
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 70 }} role="dialog" aria-modal="true" aria-label="Chats">
-      <div style={{ position: "absolute", inset: 0, backgroundColor: "rgba(26,18,8,0.35)" }} onClick={props.onClose} />
-      <aside
-        style={{
-          position: "absolute", top: 0, bottom: 0, left: 0,
-          width: "min(320px, calc(100vw - 48px))",
-          backgroundColor: "#FDFAF5", borderRight: "1px solid #E8E0D4",
-          display: "flex", flexDirection: "column",
-          transition: "transform 160ms ease-out",
-        }}
-      >
+    <AnimatePresence>
+      {props.open && (
+        <div style={{ position: "fixed", inset: 0, zIndex: 70 }} role="dialog" aria-modal="true" aria-label="Chats">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            style={{ position: "absolute", inset: 0, backgroundColor: "rgba(26,18,8,0.35)" }}
+            onClick={props.onClose}
+          />
+          <motion.aside
+            initial={{ x: "-100%" }}
+            animate={{ x: 0 }}
+            exit={{ x: "-100%" }}
+            transition={{ type: "spring", stiffness: 410, damping: 38 }}
+            style={{
+              position: "absolute", top: 0, bottom: 0, left: 0,
+              width: "min(320px, calc(100vw - 48px))",
+              backgroundColor: "#FDFAF5", borderRight: "1px solid #E8E0D4",
+              display: "flex", flexDirection: "column",
+            }}
+          >
         <div className="flex items-center justify-between" style={{ padding: "12px 12px 8px 16px" }}>
           <h2 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 700, color: "#1A1208" }}>Chats</h2>
           <button type="button" onClick={props.onClose} aria-label="Close chats" className="cursor-pointer flex items-center justify-center" style={{ width: 44, height: 44, borderRadius: 12, border: "none", background: "none", color: "rgba(26,18,8,0.6)" }}>
@@ -188,7 +199,7 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
             <Settings size={15} /> Settings
           </button>
         </div>
-      </aside>
+      </motion.aside>
 
       {renaming && (
         <div style={{ position: "fixed", inset: 0, zIndex: 80, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setRenaming(null)}>
@@ -242,6 +253,8 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
           </div>
         </div>
       )}
-    </div>
+        </div>
+      )}
+    </AnimatePresence>
   );
 }

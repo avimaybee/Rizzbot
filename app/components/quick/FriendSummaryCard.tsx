@@ -1,5 +1,5 @@
 import React from 'react';
-import { Clock, MessageSquareQuote, Sparkles } from 'lucide-react';
+import { Clock, MessageSquareQuote } from 'lucide-react';
 
 interface FriendSummaryCardProps {
   summary: string;
@@ -17,24 +17,32 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
       aria-label="The Read"
       style={{
         backgroundColor: '#FDFAF5',
-        border: '1px solid #E8E0D4',
-        borderRadius: 18,
-        padding: '16px 18px',
-        boxShadow: '0 2px 12px rgba(26, 18, 8, 0.05)',
+        border: '1px solid rgba(26, 18, 8, 0.09)',
+        borderRadius: 16,
+        padding: '14px 16px',
         fontFamily: "'DM Sans', sans-serif",
       }}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-        <div className="flex items-center gap-1.5">
-          <Sparkles size={14} strokeWidth={2} color="#C8522A" />
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <div className="flex items-center gap-2">
+          <span
+            aria-hidden="true"
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: '50%',
+              backgroundColor: '#C8522A',
+              flexShrink: 0,
+            }}
+          />
           <h3
             style={{
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 11,
               fontWeight: 600,
-              letterSpacing: '0.12em',
+              letterSpacing: '0.1em',
               textTransform: 'uppercase',
-              color: '#C8522A',
+              color: '#9E3B1A',
               margin: 0,
             }}
           >

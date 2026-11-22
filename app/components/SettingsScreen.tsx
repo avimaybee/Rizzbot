@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Brain,
   ChevronLeft,
@@ -8,7 +9,7 @@ import {
   MessageSquareOff,
   Mic,
   Shield,
-  Sparkles,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { useAppContext } from "../app-context";
@@ -101,14 +102,16 @@ function SwitchToggle({
           padding: 3,
         }}
       >
-        <span
-          className="block rounded-full transition-transform"
+        <motion.span
+          layout
+          transition={{ type: "spring", stiffness: 520, damping: 34 }}
+          className="block rounded-full"
           style={{
             width: 22,
             height: 22,
             backgroundColor: "#FDFAF5",
             boxShadow: "0 1px 3px rgba(26,18,8,0.22)",
-            transform: checked ? "translateX(18px)" : "translateX(0px)",
+            x: checked ? 18 : 0,
           }}
         />
       </button>
@@ -219,25 +222,32 @@ export function SettingsScreen() {
           </div>
         </header>
 
-        {notice && (
-          <div
-            role="status"
-            className="mt-3 px-3.5 py-2.5 rounded-xl text-sm font-medium"
-            style={{
-              backgroundColor: "#F5E8E0",
-              border: "1px solid rgba(200,82,42,0.28)",
-              color: "#8E3416",
-              fontFamily: "'DM Sans', sans-serif",
-            }}
-          >
-            {notice}
-          </div>
-        )}
+        <AnimatePresence>
+          {notice && (
+            <motion.div
+              key={notice}
+              role="status"
+              initial={{ opacity: 0, y: -6, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -6, scale: 0.98 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="mt-3 px-3.5 py-2.5 rounded-xl text-sm font-medium"
+              style={{
+                backgroundColor: "#F5E8E0",
+                border: "1px solid rgba(200,82,42,0.28)",
+                color: "#8E3416",
+                fontFamily: "'DM Sans', sans-serif",
+              }}
+            >
+              {notice}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <SectionLabel>Account</SectionLabel>
         <div
           className="flex items-center gap-3 px-4 py-3.5"
-          style={{ backgroundColor: "#FDFAF5", borderRadius: 20, border: "1px solid #E8E0D4" }}
+          style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid rgba(26,18,8,0.09)" }}
         >
           <div
             className="flex items-center justify-center shrink-0 rounded-full font-semibold"
@@ -285,10 +295,10 @@ export function SettingsScreen() {
         <SectionLabel>Kai’s Vibe</SectionLabel>
         <div
           className="p-3.5"
-          style={{ backgroundColor: "#FDFAF5", borderRadius: 20, border: "1px solid #E8E0D4" }}
+          style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid rgba(26,18,8,0.09)" }}
         >
           <div className="flex items-center gap-2 mb-2.5">
-            <Sparkles size={15} color="#C8522A" />
+            <SlidersHorizontal size={15} color="#C8522A" />
             <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>
               How Kai talks to you
             </span>
@@ -329,7 +339,7 @@ export function SettingsScreen() {
         <SectionLabel>Memory &amp; Your Style</SectionLabel>
         <div
           className="overflow-hidden"
-          style={{ backgroundColor: "#FDFAF5", borderRadius: 20, border: "1px solid #E8E0D4" }}
+          style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid rgba(26,18,8,0.09)" }}
         >
           <button
             type="button"
@@ -407,7 +417,7 @@ export function SettingsScreen() {
         <SectionLabel>Experience &amp; Privacy</SectionLabel>
         <div
           className="overflow-hidden"
-          style={{ backgroundColor: "#FDFAF5", borderRadius: 20, border: "1px solid #E8E0D4" }}
+          style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid rgba(26,18,8,0.09)" }}
         >
           <SwitchToggle
             checked={appSettings.hapticsEnabled}
@@ -449,7 +459,7 @@ export function SettingsScreen() {
         <SectionLabel>Data Controls</SectionLabel>
         <div
           className="overflow-hidden"
-          style={{ backgroundColor: "#FDFAF5", borderRadius: 20, border: "1px solid #E8E0D4" }}
+          style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid rgba(26,18,8,0.09)" }}
         >
           {confirmScope === "voice" ? (
             <div className="flex items-center justify-between gap-2 px-4 py-3.5" style={{ borderBottom: "1px solid rgba(26,18,8,0.06)", backgroundColor: "#FBF4EE" }}>

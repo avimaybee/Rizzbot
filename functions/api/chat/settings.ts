@@ -72,7 +72,7 @@ export async function onRequest(context: any) {
   if (request.method === "GET") {
     const settings = await loadUserSettings(db, uid);
     const stats = await loadSettingsStats(db, uid);
-    return new Response(JSON.stringify({ settings, stats }), {
+    return new Response(JSON.stringify({ ...settings, ...stats }), {
       status: 200,
       headers: cors,
     });
@@ -105,7 +105,7 @@ export async function onRequest(context: any) {
       .bind(uid, next.vibe, next.autoLearnVoice ? 1 : 0, next.autoSaveMemory ? 1 : 0, next.hapticsEnabled ? 1 : 0, now)
       .run();
     const stats = await loadSettingsStats(db, uid);
-    return new Response(JSON.stringify({ settings: next, stats }), { status: 200, headers: cors });
+    return new Response(JSON.stringify({ ...next, ...stats }), { status: 200, headers: cors });
   }
 
   if (request.method === "DELETE") {

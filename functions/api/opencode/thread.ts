@@ -11,6 +11,8 @@ import {
   buildDraftUserData,
   buildRevisionUserData,
   estimateTokens,
+  formatContinuationStart,
+  sanitizeRelationshipStage,
   summarizeCardForContext,
   validateLedgerPatchArgs,
   validateRevisionCard,
@@ -279,10 +281,39 @@ async function callConversationalStreamOnce(args: {
       }
       if (responses) {
         if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") await flushText(evt.delta);
+        if (evt.type === "response.output_item.added" && evt.item?.type === "function_call") {
+          const idx = typeof evt.output_index === "number" ? evt.output_index : acc.size;
+          acc.set(idx, {
+            name: typeof evt.item.name === "string" ? evt.item.name : "",
+            argsText: typeof evt.item.arguments === "string" ? evt.item.arguments : "",
+          });
+        }
+        if (evt.type === "response.function_call_arguments.delta" && typeof evt.delta === "string") {
+          const idx = typeof evt.output_index === "number" ? evt.output_index : Math.max(0, acc.size - 1);
+          const cur = acc.get(idx) || { name: "", argsText: "" };
+          cur.argsText += evt.delta;
+          acc.set(idx, cur);
+        }
+        if (evt.type === "response.output_item.done" && evt.item?.type === "function_call") {
+          const idx = typeof evt.output_index === "number" ? evt.output_index : acc.size;
+          const argsStr = typeof evt.item.arguments === "string"
+            ? evt.item.arguments
+            : evt.item.arguments && typeof evt.item.arguments === "object"
+              ? JSON.stringify(evt.item.arguments)
+              : "";
+          acc.set(idx, { name: evt.item.name || acc.get(idx)?.name || "", argsText: argsStr || acc.get(idx)?.argsText || "" });
+        }
         if (evt.type === "response.completed") {
           completed = true;
           for (const [i, item] of (evt.response?.output ?? []).entries()) {
-            if (item.type === "function_call") acc.set(i, { name: item.name, argsText: item.arguments });
+            if (item?.type === "function_call") {
+              const argsStr = typeof item.arguments === "string"
+                ? item.arguments
+                : item.arguments && typeof item.arguments === "object"
+                  ? JSON.stringify(item.arguments)
+                  : "";
+              acc.set(i, { name: item.name || acc.get(i)?.name || "", argsText: argsStr || acc.get(i)?.argsText || "" });
+            }
           }
         }
         continue;
@@ -813,7 +844,18 @@ export async function onRequest(context: any) {
       if (ledgerCall) {
         try {
           ledgerPatch = validateLedgerPatchArgs(ledgerCall.args, ledgerEntries);
-        } catch { ledgerPatch = null; }
+        } catch (err: any) {
+          if (String(err?.message || "").includes("unknown ledger id") && Array.isArray((ledgerCall.args as any)?.upserts)) {
+            try {
+              const sanitized = {
+                upserts: (ledgerCall.args as any).upserts.map((u: any) => (u && typeof u === "object" ? { ...u, id: undefined } : u)),
+              };
+              ledgerPatch = validateLedgerPatchArgs(sanitized, ledgerEntries);
+            } catch { ledgerPatch = null; }
+          } else {
+            ledgerPatch = null;
+          }
+        }
       }
 
       // Safety net: explicit memory requests ("remember this", "my name is X",
@@ -842,6 +884,10 @@ export async function onRequest(context: any) {
       if (draftCall) {
         const scope = (draftCall.args as any)?.scope === "revision" ? "revision" : "full";
         const goal = typeof (draftCall.args as any)?.draft_goal === "string" ? (draftCall.args as any).draft_goal : text.slice(0, 200);
+        const relationshipStage = sanitizeRelationshipStage((draftCall.args as any)?.relationship_stage);
+        const privateGoal = typeof (draftCall.args as any)?.private_goal === "string" && (draftCall.args as any).private_goal.trim()
+          ? (draftCall.args as any).private_goal.trim().slice(0, 500)
+          : undefined;
         const effectiveRef = ref || (scope === "revision" && latestHistoryCardTurnId ? { sourceTurnId: latestHistoryCardTurnId } : undefined);
         const effectiveRefCard = refCard || (scope === "revision" ? latestHistoryCard : null);
 
@@ -861,8 +907,9 @@ export async function onRequest(context: any) {
         const draftRes = await runDraft({
           env, apiKey, sessionBase, models, kind: scope,
           currentText: text, attachmentKeys, ref: effectiveRef, refCard: effectiveRefCard, imageParts, styleHints, threadNote, signal: turnAbort.signal, draftGoal: goal,
+          relationshipStage, privateGoal,
           effort: draftEffort,
-          excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
+          excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-4),
         });
         callsMade = 2;
         if (!draftRes.ok) {
@@ -918,11 +965,14 @@ export async function onRequest(context: any) {
               : [...openAiMessages, { role: "assistant", content: "(thinking it through — now answer directly)" }],
             signal: turnAbort.signal,
             onText: async (t) => {
-              if (firstDeeperDelta && assistantText.trim() && !/\s$/.test(assistantText) && !/^\s/.test(t)) {
-                assistantText += "\n\n";
-                await send({ type: "delta", text: "\n\n" });
+              if (firstDeeperDelta) {
+                const { emit, started } = formatContinuationStart(assistantText, t);
+                if (!started) return;
+                firstDeeperDelta = false;
+                assistantText += emit;
+                await send({ type: "delta", text: emit });
+                return;
               }
-              firstDeeperDelta = false;
               assistantText += t;
               await send({ type: "delta", text: t });
             },
@@ -933,19 +983,42 @@ export async function onRequest(context: any) {
         }
       }
 
-      // Tool call without visible prose (e.g. update_ledger or record_feedback only): one continuation with tools disabled
-      if (!assistantText.trim() && !finalCard && callsMade < 2) {
+      // Tool call without a complete answer (e.g. update_ledger or record_feedback only, or a short "locking that in" preamble): run one continuation with tools disabled
+      const needsToolContinuation =
+        !finalCard &&
+        callsMade < 2 &&
+        (!assistantText.trim() || ((Boolean(ledgerCall) || Boolean(ledgerPatch?.length) || feedbackCalls.length > 0) && assistantText.trim().length < 180));
+      if (needsToolContinuation) {
         callsMade = 2;
         const t1 = Date.now();
         try {
+          let firstContDelta = true;
+          const contMessages = assistantText.trim()
+            ? [
+                ...openAiMessages,
+                { role: "assistant", content: assistantText },
+                { role: "user", content: "[INTERNAL: the memory/feedback tool completed. Now give your actual, direct response to the user in your normal voice — do NOT repeat 'locking that in' or narrate saving again.]" },
+              ]
+            : [...openAiMessages, { role: "assistant", content: "(noted — now reply directly to the user in your normal voice, acknowledging naturally if you saved something or noted their feedback)" }];
           const cont = await callConversationalStream({
             apiKey,
             sessionTag: `${sessionBase}-cont`,
             candidates: chatCandidates,
             system: CHAT_SI_V1,
-            messages: [...openAiMessages, { role: "assistant", content: "(noted — now reply directly to the user in your normal voice, acknowledging naturally if you saved something or noted their feedback)" }],
+            messages: contMessages,
             signal: turnAbort.signal,
-            onText: async (t) => { assistantText += t; await send({ type: "delta", text: t }); },
+            onText: async (t) => {
+              if (firstContDelta) {
+                const { emit, started } = formatContinuationStart(assistantText, t);
+                if (!started) return;
+                firstContDelta = false;
+                assistantText += emit;
+                await send({ type: "delta", text: emit });
+                return;
+              }
+              assistantText += t;
+              await send({ type: "delta", text: t });
+            },
           });
           telemetry(context, db, { endpoint: "opencode/thread", model: cont.model, latencyMs: Date.now() - t1, ok: true, uid });
         } catch {
@@ -963,7 +1036,7 @@ export async function onRequest(context: any) {
         const cardJson = finalCard ? JSON.stringify({ v: 1, ...finalCard }) : null;
         const now = utcNowIso();
         const persistedText = assistantText.slice(0, 8000);
-        const batch = [
+        const results = await db.batch([
           db.prepare(`UPDATE chat_turns SET assistant_text=?, card_json=?, status='complete'
             WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status='pending'
               AND EXISTS (SELECT 1 FROM chat_threads WHERE id=? AND uid=? AND deleting_at IS NULL)`)
@@ -971,7 +1044,11 @@ export async function onRequest(context: any) {
           db.prepare(`UPDATE chat_threads SET updated_at=? WHERE id=? AND uid=? AND deleting_at IS NULL
             AND EXISTS (SELECT 1 FROM chat_turns WHERE id=? AND attempt=? AND status='complete')`)
             .bind(now, threadId, uid, turnId, attemptBase),
-        ];
+        ]);
+        if (!results[0]?.meta?.changes) {
+          await send({ type: "error", code: "conflict", message: "Couldn’t send your message. Try again." });
+          return;
+        }
         if (ledgerPatch?.length) {
           const merged = [...ledgerEntries];
           for (const patch of ledgerPatch) {
@@ -982,28 +1059,17 @@ export async function onRequest(context: any) {
               merged.push({ id: crypto.randomUUID(), text: patch.text, label: patch.label, source: "agent" });
             }
           }
-          batch.push(db.prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at)
-            SELECT ?, ?, ?, ? WHERE EXISTS (
-              SELECT 1 FROM chat_turns t JOIN chat_threads h ON h.id=t.thread_id
-              WHERE t.id=? AND t.uid=? AND t.attempt=? AND t.status='complete' AND h.deleting_at IS NULL
-            ) AND (? = 0 OR EXISTS (SELECT 1 FROM chat_ledgers WHERE uid=? AND revision=?))
-            ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json,
-              revision=excluded.revision, updated_at=excluded.updated_at
-            WHERE chat_ledgers.revision=?`)
-            .bind(uid, JSON.stringify(merged), ledgerRevision + 1, now, turnId, uid, attemptBase,
-              ledgerRevision, uid, ledgerRevision, ledgerRevision));
+          try {
+            await db
+              .prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=chat_ledgers.revision+1, updated_at=excluded.updated_at`)
+              .bind(uid, JSON.stringify(merged), ledgerRevision + 1, now)
+              .run();
+          } catch { /* non-blocking ledger write */ }
         }
-        const results = await db.batch(batch);
-        if (!results[0]?.meta?.changes) {
-          await send({ type: "error", code: "conflict", message: "Couldn’t send your message. Try again." });
-          return;
-        }
-        const updatedTitle = !turnAbort.signal.aborted
-          ? await maybeAutoTitleThread({ apiKey, db, uid, threadId, thread, historyChrono, text, assistantText: persistedText, signal: turnAbort.signal })
-          : undefined;
+        // Emit `done` immediately after persistence so the UI settles with zero wait for auto-titling.
         await send({
           type: "done",
-          ...(updatedTitle ? { updatedTitle } : {}),
           turn: {
             id: turnId, threadId, userText: text, attachments: attachmentKeys,
             ref: ref && ref.sourceTurnId ? ref : undefined,
@@ -1011,6 +1077,26 @@ export async function onRequest(context: any) {
             assistantText: persistedText, card: finalCard || undefined, status: "complete", attempt: attemptBase,
           },
         });
+        // Quiet post-turn background memory pass (like Claude): files durable user-stated facts without interrupting replies.
+        if (userSettings.autoSaveMemory && !ledgerPatch?.length && text.trim().length >= 2) {
+          const bgJob = maybeExtractBackgroundMemory({
+            apiKey,
+            db,
+            uid,
+            threadId,
+            priorAssistantText: String(historyChrono.at(-1)?.assistant_text || "").slice(0, 300),
+            userText: text.slice(0, 1200),
+            assistantText: persistedText.slice(0, 600),
+          }).catch(() => {});
+          if (typeof context?.waitUntil === "function") context.waitUntil(bgJob);
+        }
+        // Generate/refresh thread title after `done` so Turn 1 never hangs 1-2.8s at the end of a reply.
+        if (!turnAbort.signal.aborted) {
+          const updatedTitle = await maybeAutoTitleThread({ apiKey, db, uid, threadId, thread, historyChrono, text, assistantText: persistedText, signal: turnAbort.signal });
+          if (updatedTitle) {
+            await send({ type: "title", threadId, title: updatedTitle });
+          }
+        }
       }
     } catch (e: any) {
       const msg = String(e?.message || "upstream");
@@ -1041,6 +1127,7 @@ export async function onRequest(context: any) {
     kind: "full" | "revision"; currentText: string; attachmentKeys: string[];
     ref?: ThreadRef; refCard?: any; imageParts: Array<{ mimeType: string; data: string }>;
     styleHints: string; threadNote: string; draftGoal?: string; signal: AbortSignal;
+    relationshipStage?: string; privateGoal?: string;
     effort?: string; excerpts?: string[];
   }): Promise<{ ok: boolean; card?: any; preamble?: string; code?: string; message?: string; modelUsed?: string }> {
     try {
@@ -1099,13 +1186,12 @@ export async function onRequest(context: any) {
         return { ok: true, card, modelUsed };
       }
       const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
-      // Recent thread context travels with the request; the current message
-      // itself is the goal unless the tool gave a narrower one. No stored
-      // private goal exists in Chat v1, so the request doubles as the goal.
-      const excerpts = [...(args.excerpts || []), args.currentText.trim()].filter(Boolean).slice(-4, -1);
+      const excerpts = (args.excerpts || []).map((s) => s.trim()).filter(Boolean).slice(-4);
       const userData = buildDraftUserData({
         currentRequest: args.currentText.trim() || (args.draftGoal || "What should I text back?"),
         draftGoal: args.draftGoal,
+        privateGoal: args.privateGoal,
+        relationshipStage: args.relationshipStage,
         threadNote: args.threadNote || undefined,
         exchangeExcerpts: excerpts,
         styleHints: args.styleHints,
@@ -1169,10 +1255,12 @@ export async function onRequest(context: any) {
       const dbUserId = row?.id;
       if (!dbUserId) return;
       for (const item of items.slice(0, 3)) {
-        const rating = item?.sentiment === "positive" ? 1 : item?.sentiment === "negative" ? -1 : 0;
+        const s = item?.sentiment;
+        const rating = s === "helpful" || s === "positive" ? 1 : s === "off" || s === "negative" ? -1 : 0;
         if (!rating) continue;
         const tone = typeof item?.tone === "string" && item.tone.trim() ? item.tone.trim().slice(0, 32) : "general";
-        const reason = typeof item?.reason === "string" ? item.reason.trim().slice(0, 240) : "";
+        const noteRaw = typeof item?.note === "string" ? item.note : typeof item?.reason === "string" ? item.reason : "";
+        const reason = noteRaw.trim().slice(0, 240);
         await d1
           .prepare(`INSERT INTO feedback (user_id, source, suggestion_type, rating, metadata) VALUES (?, 'chat_conversation', ?, ?, ?)`)
           .bind(dbUserId, tone, rating, reason ? JSON.stringify({ reason }) : null)
@@ -1237,6 +1325,79 @@ export async function onRequest(context: any) {
     }
   }
 
+  /** Background post-turn memory extractor: quietly files durable user-stated facts into chat_ledgers. */
+  async function maybeExtractBackgroundMemory(opts: {
+    apiKey: string; db: any; uid: string; threadId: string;
+    priorAssistantText: string; userText: string; assistantText: string;
+  }): Promise<void> {
+    const bgAbort = new AbortController();
+    const timer = setTimeout(() => bgAbort.abort(), 4500);
+    try {
+      const { entries: existing, revision } = await loadLedger(opts.db, opts.uid);
+      if (existing.length >= 40) return;
+      const existingList = existing.length
+        ? existing.map((e) => `- [${e.id}${e.source === "user" ? " (protected)" : ""}] ${e.text}`).join("\n")
+        : "(none yet)";
+      const prompt = [
+        `Existing memories:\n${existingList}`,
+        opts.priorAssistantText ? `Previous assistant message: ${opts.priorAssistantText}` : "",
+        `User message: ${opts.userText}`,
+        `Assistant reply: ${opts.assistantText}`,
+      ].filter(Boolean).join("\n\n");
+      let raw = "";
+      await callConversationalStream({
+        apiKey: opts.apiKey,
+        sessionTag: `rizzbot-mem-${opts.threadId}`,
+        candidates: [
+          { model: SPARK_ID, effort: "minimal" },
+          { model: DEEPSEEK_ID, effort: "none" },
+          { model: HY4_ID, effort: "high" },
+        ],
+        system: `Extract ONLY genuinely new or corrected durable facts the user directly stated about themselves, someone important in their dating life, or a standing preference (e.g. their name, a crush's name + context, relationship goal).
+Do NOT extract temporary moods, guesses, assistant advice, or anything already covered in Existing memories.
+To update an existing non-protected memory when the user corrects it, include its exact "id"; otherwise omit "id".
+Return strict JSON only: {"upserts":[{"id":"optional existing id","text":"concise fact","label":"1-2 word label"}]}.
+If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 items.`,
+        messages: [{ role: "user", content: prompt.slice(0, 2600) }],
+        signal: bgAbort.signal,
+        onText: async (t) => { raw += t; },
+      });
+      const parsed = cleanJsonObject(raw) as any;
+      const upserts = Array.isArray(parsed?.upserts) ? parsed.upserts.slice(0, 2) : [];
+      if (!upserts.length) return;
+      const lowerExisting = new Set(existing.map((e) => e.text.trim().toLowerCase()));
+      const merged = [...existing];
+      let changed = 0;
+      for (const u of upserts) {
+        const fact = typeof u?.text === "string" ? u.text.trim().slice(0, 250) : "";
+        if (!fact) continue;
+        const label = typeof u?.label === "string" && u.label.trim() ? u.label.trim().slice(0, 40) : undefined;
+        const targetId = typeof u?.id === "string" && u.id.trim() ? u.id.trim() : undefined;
+        const idx = targetId ? merged.findIndex((e) => e.id === targetId && e.source !== "user") : -1;
+        if (idx >= 0) {
+          if (merged[idx].text.trim().toLowerCase() === fact.toLowerCase()) continue;
+          merged[idx] = { ...merged[idx], text: fact, label: label ?? merged[idx].label };
+          lowerExisting.add(fact.toLowerCase());
+          changed++;
+        } else if (!lowerExisting.has(fact.toLowerCase()) && merged.length < 40) {
+          merged.push({ id: crypto.randomUUID(), text: fact, label, source: "agent" });
+          lowerExisting.add(fact.toLowerCase());
+          changed++;
+        }
+      }
+      if (!changed) return;
+      await opts.db
+        .prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=chat_ledgers.revision+1, updated_at=excluded.updated_at`)
+        .bind(opts.uid, JSON.stringify(merged), revision + 1, utcNowIso())
+        .run();
+    } catch {
+      /* non-blocking background pass */
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   function replayCompletedTurn(row: any, corsHdrs: Record<string, string>) {
     const { readable: r2, writable: w2 } = new TransformStream();
     const wr = w2.getWriter();
@@ -1295,6 +1456,7 @@ export async function onRequest(context: any) {
           .map((t) => ({
             role: t.role as "user" | "assistant",
             text: String(t.text).slice(0, 1500),
+            ...(typeof t.cardSummary === "string" && t.cardSummary.trim() ? { cardSummary: t.cardSummary.slice(0, 1800) } : {}),
             ...(t.replyQuote && typeof t.replyQuote === "object" && typeof t.replyQuote.text === "string"
               ? { replyQuote: { author: String(t.replyQuote.author || "Message").slice(0, 40), text: String(t.replyQuote.text).slice(0, 400) } }
               : {}),
@@ -1417,7 +1579,8 @@ export async function onRequest(context: any) {
             await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: "", card: revCard, status: "complete" } });
             return;
           }
-          const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: [text.trim()].filter(Boolean), styleHints, screenshotCount: parts.length });
+          const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
+          const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: priorUserExcerpts, styleHints, screenshotCount: parts.length });
           const { json: raw } = await callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal });
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: "", card: { kind: "deck", ...(raw as object) }, status: "complete" } });
@@ -1428,15 +1591,20 @@ export async function onRequest(context: any) {
         const conv = await callConversationalStream({
           apiKey: key, sessionTag: incSessionTag,
           candidates: [{ model: DEEPSEEK_ID, effort: "none" }, { model: HY4_ID, effort: "high" }],
-          system: CHAT_SI_V1, messages: openAiMessages, tools: [DRAFT_REPLIES_TOOL],
+          system: CHAT_SI_V1, messages: openAiMessages, tools: [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
         });
         telemetry(context, db, { endpoint: "opencode/thread", model: conv.model, latencyMs: Date.now() - t0, ok: true, uid: incUid });
         const draftCall = conv.toolCalls.find((c) => c.name === "draft_replies");
+        const incThinkCall = conv.toolCalls.find((c) => c.name === "think_deeper");
         if (draftCall) {
           const scope = (draftCall.args as any)?.scope === "revision" ? "revision" : "full";
           const goal = typeof (draftCall.args as any)?.draft_goal === "string" ? (draftCall.args as any).draft_goal : undefined;
+          const relationshipStage = sanitizeRelationshipStage((draftCall.args as any)?.relationship_stage);
+          const privateGoal = typeof (draftCall.args as any)?.private_goal === "string" && (draftCall.args as any).private_goal.trim()
+            ? (draftCall.args as any).private_goal.trim().slice(0, 500)
+            : undefined;
           await send({ type: "status", code: scope === "revision" ? "refining" : "drafting" });
           if (scope === "revision" && b?.ref?.card) {
             const revCard = await runIncRevision(b.ref, turnAbort.signal, goal);
@@ -1444,11 +1612,50 @@ export async function onRequest(context: any) {
             return;
           }
           const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
-          const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", draftGoal: goal, exchangeExcerpts: [text.trim()].filter(Boolean), styleHints, screenshotCount: parts.length });
+          const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
+          const userData = buildDraftUserData({
+            currentRequest: text.trim() || "What should I text back?",
+            draftGoal: goal,
+            privateGoal,
+            relationshipStage,
+            exchangeExcerpts: priorUserExcerpts,
+            styleHints,
+            screenshotCount: parts.length,
+          });
           const { json: raw } = await callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal });
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
+        }
+        if (incThinkCall) {
+          await send({ type: "status", code: "thinking" });
+          let firstDeeperDelta = true;
+          await callConversationalStream({
+            apiKey: key,
+            sessionTag: `${incSessionTag}-deeper`,
+            candidates: [{ model: DEEPSEEK_ID, effort: "high" }, { model: HY4_ID, effort: "high" }],
+            system: CHAT_SI_V1,
+            messages: full.trim()
+              ? [
+                  ...openAiMessages,
+                  { role: "assistant", content: full },
+                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into 1–3 natural short bubbles separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
+                ]
+              : [...openAiMessages, { role: "assistant", content: "(thinking it through — now answer directly)" }],
+            signal: turnAbort.signal,
+            onText: async (t) => {
+              if (firstDeeperDelta) {
+                const { emit, started } = formatContinuationStart(full, t);
+                if (!started) return;
+                firstDeeperDelta = false;
+                full += emit;
+                await send({ type: "delta", text: emit });
+                return;
+              }
+              full += t;
+              await send({ type: "delta", text: t });
+            },
+          });
         }
         // Reject any incognito memory write attempt server-side (tool not advertised, but double-guard)
         await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, status: "complete" } });

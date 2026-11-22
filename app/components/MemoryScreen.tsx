@@ -106,7 +106,7 @@ export function MemoryScreen() {
           <h1 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 22, fontWeight: 700, color: "#1A1208" }}>Memory</h1>
         </div>
         <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8, lineHeight: 1.5 }}>
-          Things Rizzbot can remember across your chats. You can change or remove any of them.
+          Things Kai remembers across your chats. You can edit or remove any of them.
         </p>
 
         {notice && <p role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#58745A", marginTop: 8 }}>{notice}</p>}
@@ -134,16 +134,20 @@ export function MemoryScreen() {
         ) : (
           <div className="flex flex-col gap-2 mt-4">
             {entries.map((e) => (
-              <div key={e.id} style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid #E8E0D4", padding: "14px 16px" }}>
-                {e.label && <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.1em", textTransform: "uppercase", color: "rgba(26,18,8,0.45)", marginBottom: 4 }}>{e.label}</p>}
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", lineHeight: 1.5, overflowWrap: "anywhere" }}>{e.text}</p>
-                <div className="flex gap-2 mt-3">
-                  <button type="button" onClick={() => setEditing({ id: e.id, text: e.text, label: e.label })} aria-label={`Edit memory ${e.text.slice(0, 30)}`} className="cursor-pointer flex items-center gap-1.5" style={{ height: 44, padding: "0 14px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
-                    <Pencil size={14} /> Edit memory
-                  </button>
-                  <button type="button" onClick={() => setConfirmDelete(e)} aria-label={`Delete memory ${e.text.slice(0, 30)}`} className="cursor-pointer flex items-center gap-1.5" style={{ height: 44, padding: "0 14px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#A8401C" }}>
-                    <Trash2 size={14} /> Delete memory
-                  </button>
+              <div key={e.id} style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid rgba(26,18,8,0.09)", padding: "12px 14px" }}>
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    {e.label && <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 600, letterSpacing: "0.08em", textTransform: "uppercase", color: "rgba(26,18,8,0.45)", marginBottom: 3 }}>{e.label}</p>}
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", lineHeight: 1.48, overflowWrap: "anywhere", margin: 0 }}>{e.text}</p>
+                  </div>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button type="button" onClick={() => setEditing({ id: e.id, text: e.text, label: e.label })} aria-label={`Edit memory ${e.text.slice(0, 30)}`} title="Edit" className="cursor-pointer flex items-center justify-center rounded-lg hover:bg-[#EFE6DA]" style={{ width: 32, height: 32, border: "none", background: "none", color: "rgba(26,18,8,0.52)" }}>
+                      <Pencil size={14} />
+                    </button>
+                    <button type="button" onClick={() => setConfirmDelete(e)} aria-label={`Delete memory ${e.text.slice(0, 30)}`} title="Delete" className="cursor-pointer flex items-center justify-center rounded-lg hover:bg-[#FDF0F0]" style={{ width: 32, height: 32, border: "none", background: "none", color: "#A8401C" }}>
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

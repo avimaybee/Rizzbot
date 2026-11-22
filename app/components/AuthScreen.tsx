@@ -197,7 +197,7 @@ export function AuthScreen() {
               lineHeight: 1.5
             }}
           >
-            Your personal AI dating coach is ready to help.
+            Sign in to keep your chats, memories, and texting style in sync.
           </p>
 
           <div className="w-full mt-5 flex flex-col gap-2">

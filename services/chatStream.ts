@@ -12,7 +12,7 @@ export interface SendTurnInput {
   action?: "draft" | "refine";
   // incognito-only
   images?: Array<{ data: string; mimeType: string }>;
-  priorTurns?: Array<{ role: "user" | "assistant"; text: string; replyQuote?: ReplyQuote }>;
+  priorTurns?: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuote }>;
   sessionId?: string;
 }
 
@@ -21,6 +21,7 @@ export interface StreamCallbacks {
   onStatus?: (code: string, message: string) => void;
   onDelta?: (text: string) => void;
   onDone?: (turn: any, updatedTitle?: string) => void;
+  onTitle?: (title: string) => void;
   onError?: (code: string, message: string) => void;
   signal?: AbortSignal;
 }
@@ -87,6 +88,7 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
     else if (evt.type === "status") cb.onStatus?.(evt.code || "thinking", typeof evt.message === "string" ? evt.message : "");
     else if (evt.type === "delta" && typeof evt.text === "string") cb.onDelta?.(evt.text);
     else if (evt.type === "done") cb.onDone?.(evt.turn, typeof evt.updatedTitle === "string" ? evt.updatedTitle : undefined);
+    else if (evt.type === "title" && typeof evt.title === "string" && evt.title.trim()) cb.onTitle?.(evt.title.trim());
     else if (evt.type === "error") cb.onError?.(evt.code || "upstream", evt.message || "Couldn’t finish that reply.");
   };
 

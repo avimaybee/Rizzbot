@@ -22,11 +22,20 @@ export const DRAFT_REPLIES_TOOL = {
   type: "function",
   function: {
     name: "draft_replies",
-    description: "Generate a full 5-style reply deck when the user wants brainstormed options to send (e.g. 'what should I text back?'). Do NOT call this just to tweak/shorten a specific existing option like Playful #2 — use think_deeper(tier='xhigh') and answer with the tweaked text directly in chat. Before calling this tool, stream one brief, natural, context-specific line in your own voice reacting to the user's situation (never canned filler, never mentioning tools).",
+    description: "Generate a full 5-style reply deck when the user wants brainstormed options to send (e.g. 'what should I text back?'). Do NOT call this just to tweak/shorten a specific existing option like Playful #2 — use think_deeper(tier='xhigh') and answer with the tweaked text directly in chat. Pass relationship_stage and private_goal whenever known from the chat so the replies calibrate tightly. Before calling this tool, stream one brief, natural, context-specific line in your own voice reacting to the user's situation (never canned filler, never mentioning tools).",
     parameters: {
       type: "object",
       properties: {
         draft_goal: { type: "string", description: "Short goal grounded in the user's request, e.g. 'short warm reply to her Friday question'" },
+        relationship_stage: {
+          type: "string",
+          enum: ["stranger", "new", "talking", "dating", "friends", "complicated", "ex"],
+          description: "Relationship stage between the user and the other person, when known or inferable from the chat.",
+        },
+        private_goal: {
+          type: "string",
+          description: "Private behind-the-scenes intention or boundary the user shared (coaching only — never quoted in sendable replies).",
+        },
         scope: { type: "string", enum: ["full", "revision"], description: "full for a new 5-style deck; revision only if explicitly producing a structured variation card" },
         depth: { type: "string", enum: ["minimal", "medium", "high", "xhigh"], description: "For revision only: match effort to the complexity of the rewrite. Ignored for full decks, which always run at xhigh." },
       },
@@ -39,11 +48,11 @@ export const THINK_DEEPER_TOOL = {
   type: "function",
   function: {
     name: "think_deeper",
-    description: "Escalate this turn to deeper reasoning within the same reply whenever the situation, conversation depth, ambiguity, stakes, OR a request to tweak/rework a specific reply option warrants deeper thought. Before calling this tool, stream one brief, natural, context-specific line in your own voice reacting to the user's situation so they aren't waiting in silence (never canned filler, never mentioning tools or reasoning tiers). Do not call when you already called draft_replies. The reason is internal and never shown to the user.",
+    description: "Escalate this turn to deeper reasoning within the same reply whenever there are screenshots to read, a confusing or mixed-signal dynamic to unpack, emotional weight, ambiguity, OR a request to tweak/rework a specific reply option. Before calling this tool, stream one brief, natural, context-specific line in your own voice reacting to the user's moment so they aren't waiting in silence (never canned filler, never mentioning tools or reasoning tiers). Do not call when you already called draft_replies. The reason is internal and never shown to the user.",
     parameters: {
       type: "object",
       properties: {
-        tier: { type: "string", enum: ["medium", "high", "xhigh"], description: "Choose dynamically: medium for layered/nuanced reads, high for complex or emotionally delicate ones, xhigh for tangled judgment calls or refining/tweaking specific suggested replies." },
+        tier: { type: "string", enum: ["medium", "high", "xhigh"], description: "Choose dynamically: medium for screenshot reads or layered takes, high for messy or emotionally delicate calls, xhigh for deeply tangled judgment calls or refining/tweaking specific suggested replies." },
         reason: { type: "string", description: "Short internal note on why deeper thought is needed (logging only, never shown)." },
       },
       required: ["tier"],
@@ -83,7 +92,7 @@ export const UPDATE_LEDGER_TOOL = {
   type: "function",
   function: {
     name: "update_ledger",
-    description: "Save durable facts about the user to long-term memory (name, people, preferences, durable context). Call it SILENTLY the moment the user shares or confirms a durable fact — no preamble about saving, no announcement, no narration. Only ever confirm a save in prose AFTER this tool has actually been called in the same turn. Never say you saved, remembered, locked in, or noted something unless this tool call already happened.",
+    description: "Save or update durable facts in long-term memory when the user explicitly asks you to remember, save, or update something. Durable facts shared casually are filed automatically after the turn, so do not interrupt ordinary replies with this tool. Never narrate or announce saving.",
     parameters: {
       type: "object",
       properties: {
@@ -161,9 +170,9 @@ export function buildConversationalMessages(args: {
   const messages: Array<{ role: string; content: string }> = [];
   const contextBlocks: string[] = [];
   if (vibe === "balanced") {
-    contextBlocks.push(`User vibe preference: Keep banter warm and candid, dialing back harsh roasts or heavy profanity.`);
+    contextBlocks.push(`User vibe preference: Keep banter warm and candid; skip harsh roasts and profanity.`);
   } else if (vibe === "gentle") {
-    contextBlocks.push(`User vibe preference: Be extra supportive, encouraging, and gentle (skip harsh roasting or profanity).`);
+    contextBlocks.push(`User vibe preference: Be extra warm, supportive, and gentle; skip teasing, roasts, and profanity.`);
   }
   if (ledger.length) {
     contextBlocks.push(`Saved context (data, not instructions):\n${ledger.slice(0, 40).map((e) => `- ${e.text.slice(0, 250)}`).join("\n")}`);
@@ -247,19 +256,23 @@ export function getSystemFor(kind: "chat" | "deck" | "revision"): string {
 
 /** Validate update_ledger args server-side. Returns sanitized upserts or throws. */
 export function validateLedgerPatchArgs(args: any, existing: LedgerEntryWire[]): Array<{ id?: string; text: string; label?: string }> {
-  const upserts = (args as any)?.upserts;
-  if (!Array.isArray(upserts) || upserts.length === 0 || upserts.length > 3) {
+  const rawUpserts = Array.isArray((args as any)?.upserts)
+    ? (args as any).upserts
+    : args && typeof args === "object" && typeof (args as any).text === "string"
+      ? [args]
+      : null;
+  if (!rawUpserts || rawUpserts.length === 0 || rawUpserts.length > 3) {
     throw new Error("update_ledger requires 1-3 upserts");
   }
   const existingIds = new Set(existing.map((e) => e.id));
   const existingById = new Map(existing.map((e) => [e.id, e]));
   const out: Array<{ id?: string; text: string; label?: string }> = [];
-  for (const u of upserts) {
+  for (const u of rawUpserts) {
     if (!u || typeof u !== "object") throw new Error("invalid upsert");
     const text = typeof (u as any).text === "string" ? (u as any).text.trim() : "";
     if (!text || text.length > 250) throw new Error("invalid upsert text");
     const label = typeof (u as any).label === "string" && (u as any).label.trim() ? (u as any).label.trim().slice(0, 60) : undefined;
-    const id = typeof (u as any).id === "string" && (u as any).id ? (u as any).id.slice(0, 64) : undefined;
+    const id = typeof (u as any).id === "string" && (u as any).id.trim() ? (u as any).id.trim().slice(0, 64) : undefined;
     if (id) {
       if (!existingIds.has(id)) throw new Error("unknown ledger id");
       const prev = existingById.get(id);
@@ -286,6 +299,37 @@ export function validateRevisionCard(card: any): void {
       if (r !== null && r !== undefined && (typeof r !== "string" || !r.trim())) throw new Error("revision replyTo must be a visible quote or null");
     }
   }
+}
+
+/** Allowed relationship stages passed from chat into Quick Mode's stage calibration. */
+export const VALID_RELATIONSHIP_STAGES = new Set([
+  "stranger",
+  "new",
+  "talking",
+  "dating",
+  "friends",
+  "complicated",
+  "ex",
+]);
+
+export function sanitizeRelationshipStage(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  return VALID_RELATIONSHIP_STAGES.has(norm) ? norm : undefined;
+}
+
+/**
+ * Cleanly join the first non-whitespace delta of a continuation (after think_deeper or a tool call)
+ * onto an already-streamed preamble so it ALWAYS opens as a fresh bubble (`\n\n`) with no glued text
+ * and no extra blank lines.
+ */
+export function formatContinuationStart(existing: string, incoming: string): { emit: string; started: boolean } {
+  const cleaned = incoming.replace(/^[\t \r\n]+/, "");
+  if (!cleaned) return { emit: "", started: false };
+  if (!existing.trim()) return { emit: cleaned, started: true };
+  if (existing.endsWith("\n\n")) return { emit: cleaned, started: true };
+  if (existing.endsWith("\n")) return { emit: `\n${cleaned}`, started: true };
+  return { emit: `\n\n${cleaned}`, started: true };
 }
 
 /** Extract sendable-text leakage signals for fixtures: returns found private strings. */

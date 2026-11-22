@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { useReducedMotion } from "motion/react";
 import { Check, Copy, Reply } from "lucide-react";
 import { ReplyHeroCard } from "./ReplyHeroCard";
 import { ToneRail, type Tone } from "./ToneRail";
@@ -62,6 +63,7 @@ function toRevision(card: any): { variations: Array<{ bubbles: Array<{ text: str
 
 export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatReplyCardProps) {
   const { authUser, userId } = useAppContext();
+  const prefersReducedMotion = useReducedMotion();
   const deck = toDeck(card);
   const revision = toRevision(card);
   const [activeTone, setActiveTone] = useState<Tone>("Real");
@@ -232,10 +234,9 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
         aria-label="Reply options"
         style={{
           backgroundColor: "#FDFAF5",
-          border: "1px solid #E8E0D4",
-          borderRadius: 20,
+          border: "1px solid rgba(26, 18, 8, 0.09)",
+          borderRadius: 18,
           padding: "12px 14px 14px",
-          boxShadow: "0 2px 10px rgba(26,18,8,0.04)",
         }}
       >
         <ToneRail
@@ -253,7 +254,7 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
           activeTone={resolvedTone}
           cursor={cur}
           copiedKey={copiedKey}
-          prefersReducedMotion={false}
+          prefersReducedMotion={prefersReducedMotion}
           hideCopyAllBar
           onCopy={(text, key) => void copyText(text, key)}
           onTogglePick={(idx, text) => handleTogglePick(idx, text)}

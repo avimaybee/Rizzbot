@@ -3,7 +3,9 @@ import {
   buildConversationalMessages,
   buildDraftUserData,
   buildRevisionUserData,
+  formatContinuationStart,
   getSystemFor,
+  sanitizeRelationshipStage,
   validateLedgerPatchArgs,
   validateRevisionCard,
   validateThinkDeeperArgs,
@@ -247,5 +249,24 @@ describe("015B acceptance fixtures (synthetic)", () => {
     });
     expect(data).toContain("PRIVATE DIRECTION");
     expect(data).toContain("never quote in sendable text");
+  });
+
+  test("draft_replies advertises relationship_stage & private_goal and sanitizes stages", () => {
+    const props = (DRAFT_REPLIES_TOOL as any).function.parameters.properties;
+    expect(props.relationship_stage.enum).toEqual(["stranger", "new", "talking", "dating", "friends", "complicated", "ex"]);
+    expect(props.private_goal.type).toBe("string");
+    expect(sanitizeRelationshipStage("Talking")).toBe("talking");
+    expect(sanitizeRelationshipStage("ex")).toBe("ex");
+    expect(sanitizeRelationshipStage("situationship")).toBeUndefined();
+    expect(sanitizeRelationshipStage(null)).toBeUndefined();
+  });
+
+  test("formatContinuationStart guarantees clean bubble breaks across whitespace edges", () => {
+    expect(formatContinuationStart("that's a weird shift.", "looking closer...")).toEqual({ emit: "\n\nlooking closer...", started: true });
+    expect(formatContinuationStart("that's a weird shift. ", " looking closer...")).toEqual({ emit: "\n\nlooking closer...", started: true });
+    expect(formatContinuationStart("that's a weird shift.\n", "looking closer...")).toEqual({ emit: "\nlooking closer...", started: true });
+    expect(formatContinuationStart("that's a weird shift.\n\n", "\n  looking closer...")).toEqual({ emit: "looking closer...", started: true });
+    expect(formatContinuationStart("that's a weird shift.", "  \n ")).toEqual({ emit: "", started: false });
+    expect(formatContinuationStart("", "\n  hello")).toEqual({ emit: "hello", started: true });
   });
 });

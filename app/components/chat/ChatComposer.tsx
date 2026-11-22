@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { CornerDownRight, ImagePlus, Mic, Plus, Reply, Send, Square, Trash2, X } from "lucide-react";
+import { AnimatePresence, motion } from "motion/react";
+import { CornerDownRight, ImagePlus, Mic, Plus, Send, Square, Trash2, X } from "lucide-react";
 import { MAX_QUICK_SCREENSHOTS, optimizeImageFile } from "../../utils/imageOptimize";
 import { getSupportedMimeType } from "../../hooks/useVoiceRecorder";
 import { transcribeAudio } from "../../../services/voiceService";
@@ -395,58 +396,17 @@ export function ChatComposer(props: ChatComposerProps) {
 
   return (
     <div>
-      {props.quoteReply && (
-        <div
-          className="flex items-center gap-2.5 mb-2 px-3 py-2 rounded-2xl"
-          style={{
-            backgroundColor: "#FBF5EE",
-            border: "1px solid #EAD7CA",
-            borderLeft: "3px solid #C8522A",
-          }}
-        >
-          <Reply size={14} strokeWidth={2.2} color="#C8522A" className="shrink-0" />
-          <div className="min-w-0 flex-1">
-            <p
-              className="truncate"
-              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 700, color: "#9E3B1A", margin: 0 }}
-            >
-              Replying to {props.quoteReply.author}
-            </p>
-            <p
-              className="truncate"
-              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.68)", margin: 0 }}
-            >
-              {props.quoteReply.text}
-            </p>
-          </div>
-          {props.onClearQuote && (
-            <button
-              type="button"
-              onClick={props.onClearQuote}
-              aria-label="Clear quoted reply"
-              className="cursor-pointer shrink-0 rounded-full p-1 hover:bg-black/5"
-              style={{ background: "none", border: "none", color: "rgba(26,18,8,0.5)", display: "flex" }}
-            >
-              <X size={14} />
-            </button>
-          )}
-        </div>
-      )}
-      {props.refineLabel && (
-        <div className="flex items-center gap-2 mb-2 flex-wrap">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#EAD7CA] bg-[#F5E8E0] px-3 py-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#1A1208" }}>
-            <CornerDownRight size={13} strokeWidth={2.2} color="#C8522A" />
-            {props.refineLabel}
-            {props.onClearRefine && (
-              <button type="button" onClick={props.onClearRefine} aria-label="Clear refinement reference" className="cursor-pointer ml-0.5 rounded-full hover:bg-black/5 p-0.5" style={{ background: "none", border: "none", color: "rgba(26,18,8,0.55)", display: "flex" }}>
-                <X size={13} />
-              </button>
-            )}
-          </span>
-        </div>
-      )}
-      {attachments.length > 0 && (
-        <div className="mb-1.5">
+      <AnimatePresence initial={false}>
+        {attachments.length > 0 && (
+          <motion.div
+            key="attachments-strip"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            style={{ overflow: "hidden" }}
+            className="mb-1.5"
+          >
           <div className="flex items-center justify-between px-0.5 mb-1.5">
             <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.55)" }}>
               {attachments.length} / {MAX_QUICK_SCREENSHOTS} image{attachments.length > 1 ? "s" : ""} attached
@@ -501,8 +461,9 @@ export function ChatComposer(props: ChatComposerProps) {
               </button>
             )}
           </div>
-        </div>
-      )}
+        </motion.div>
+        )}
+      </AnimatePresence>
       {props.skippedNote && (
         <div role="status" className="flex items-center justify-between gap-2 mb-1.5 px-1">
           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", margin: 0 }}>{props.skippedNote}</p>
@@ -516,9 +477,89 @@ export function ChatComposer(props: ChatComposerProps) {
             props.textareaRef.current?.focus();
           }
         }}
-        className="transition-all border border-[#E8E0D4] focus-within:border-[#C8522A]/50 focus-within:shadow-[0_0_0_3px_rgba(200,82,42,0.08)] shadow-[0_2px_10px_rgba(26,18,8,0.04)]"
-        style={{ backgroundColor: "#FDFAF5", borderRadius: 22, padding: "9px 10px" }}
+        className="transition-colors duration-150 border border-[#E4D9CB] focus-within:border-[#C8522A]/45"
+        style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: "8px 10px" }}
       >
+        <AnimatePresence initial={false}>
+          {props.refineLabel && !props.quoteReply && (
+            <motion.div
+              key="refine-strip"
+              initial={{ opacity: 0, height: 0, marginBottom: 0 }}
+              animate={{ opacity: 1, height: "auto", marginBottom: 6 }}
+              exit={{ opacity: 0, height: 0, marginBottom: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              style={{ overflow: "hidden" }}
+            >
+              <div
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl"
+                style={{
+                  backgroundColor: "#F5EFE6",
+                  borderLeft: "2.5px solid #C8522A",
+                }}
+              >
+                <CornerDownRight size={13} strokeWidth={2.2} color="#C8522A" className="shrink-0" />
+                <span className="truncate flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#1A1208" }}>
+                  {props.refineLabel}
+                </span>
+                {props.onClearRefine && (
+                  <button
+                    type="button"
+                    onClick={props.onClearRefine}
+                    aria-label="Clear refinement reference"
+                    className="cursor-pointer shrink-0 rounded-full p-1 hover:bg-black/5"
+                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", display: "flex" }}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          )}
+          {props.quoteReply && (
+            <motion.div
+              key="quote-strip"
+              initial={{ opacity: 0, height: 0, marginBottom: 0 }}
+              animate={{ opacity: 1, height: "auto", marginBottom: 6 }}
+              exit={{ opacity: 0, height: 0, marginBottom: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              style={{ overflow: "hidden" }}
+            >
+              <div
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl"
+                style={{
+                  backgroundColor: "#F5EFE6",
+                  borderLeft: "2.5px solid #C8522A",
+                }}
+              >
+                <div className="min-w-0 flex-1">
+                  <p
+                    className="truncate"
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#9E3B1A", margin: 0, lineHeight: 1.25 }}
+                  >
+                    {props.quoteReply.author}
+                  </p>
+                  <p
+                    className="truncate"
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.66)", margin: 0, lineHeight: 1.3 }}
+                  >
+                    {props.quoteReply.text}
+                  </p>
+                </div>
+                {props.onClearQuote && (
+                  <button
+                    type="button"
+                    onClick={props.onClearQuote}
+                    aria-label="Clear quoted reply"
+                    className="cursor-pointer shrink-0 rounded-full p-1 hover:bg-black/5"
+                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", display: "flex" }}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
         <label htmlFor="chat-composer-input" className="sr-only">Message Kai</label>
         <textarea
           id="chat-composer-input"
@@ -567,8 +608,18 @@ export function ChatComposer(props: ChatComposerProps) {
           className="border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0"
           style={{ width: "100%", resize: "none", overflowY: "auto", background: "transparent", border: "none", outline: "none", boxShadow: "none", padding: "3px 6px", fontFamily: "'DM Sans', sans-serif", fontSize: 16, color: "#1A1208", minHeight: 24, maxHeight: 160, lineHeight: 1.5 }}
         />
-        {showVoiceBar ? (
-          <div className="flex items-center gap-2.5 pt-1.5 px-1" role="status" aria-live="polite">
+        <AnimatePresence mode="wait" initial={false}>
+          {showVoiceBar ? (
+            <motion.div
+              key="voice-bar"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.14 }}
+              className="flex items-center gap-2.5 pt-1.5 px-1"
+              role="status"
+              aria-live="polite"
+            >
             {transcribing ? (
               <div className="flex items-center gap-2 flex-1">
                 <span className="w-4 h-4 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
@@ -620,9 +671,16 @@ export function ChatComposer(props: ChatComposerProps) {
                 Transcribe
               </button>
             )}
-          </div>
-        ) : (
-          <div className="flex items-center gap-1 pt-1">
+            </motion.div>
+          ) : (
+            <motion.div
+              key="action-bar"
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.14 }}
+              className="flex items-center gap-1 pt-1"
+            >
             <input
               ref={fileRef}
               type="file"
@@ -684,8 +742,9 @@ export function ChatComposer(props: ChatComposerProps) {
                 <Send size={17} />
               </button>
             )}
-          </div>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
         {optimizing && (
           <div role="status" className="flex items-center gap-2 px-1.5 pt-1.5">
             <span className="w-3.5 h-3.5 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
@@ -700,38 +759,55 @@ export function ChatComposer(props: ChatComposerProps) {
           </div>
         )}
       </div>
-      {lightbox !== null && attachments[lightbox] && (
-        <div role="dialog" aria-modal="true" aria-label={`Image ${lightbox + 1} of ${attachments.length}`}
-          style={{ position: "fixed", inset: 0, backgroundColor: "rgba(26,18,8,0.7)", zIndex: 90, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
-          onClick={() => { setLightbox(null); lightboxReturnRef.current?.focus(); }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") { setLightbox(null); lightboxReturnRef.current?.focus(); }
-            if (e.key === "ArrowRight" && lightbox < attachments.length - 1) setLightbox(lightbox + 1);
-            if (e.key === "ArrowLeft" && lightbox > 0) setLightbox(lightbox - 1);
-          }}
-        >
-          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: "90vw", maxHeight: "85vh", backgroundColor: "#FDFAF5", borderRadius: 16, padding: 12 }}>
-            <img src={attachments[lightbox].preview} alt={`Attached image ${lightbox + 1}`} style={{ maxWidth: "100%", maxHeight: "65vh", objectFit: "contain", borderRadius: 12 }} />
-            <div className="flex items-center justify-between mt-2">
-              <button type="button" disabled={lightbox === 0} onClick={() => setLightbox(lightbox - 1)} aria-label="Previous image" className="cursor-pointer" style={{ width: 42, height: 42, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === 0 ? "#F5EFE6" : "#fff", opacity: lightbox === 0 ? 0.4 : 1 }}>‹</button>
-              <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.6)" }}>Image {lightbox + 1} of {attachments.length}</span>
-              <button type="button" disabled={lightbox === attachments.length - 1} onClick={() => setLightbox(lightbox + 1)} aria-label="Next image" className="cursor-pointer" style={{ width: 42, height: 42, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === attachments.length - 1 ? "#F5EFE6" : "#fff", opacity: lightbox === attachments.length - 1 ? 0.4 : 1 }}>›</button>
-            </div>
-            <div className="flex gap-2 mt-2">
-              <button
-                type="button"
-                onClick={() => removeAttachmentAt(lightbox)}
-                aria-label={`Remove image ${lightbox + 1}`}
-                className="cursor-pointer flex items-center justify-center gap-1.5"
-                style={{ height: 44, padding: "0 14px", borderRadius: 12, border: "1px solid #E8E0D4", backgroundColor: "#FDF0F0", color: "#A8401C", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}
-              >
-                <Trash2 size={15} /> Remove
-              </button>
-              <button type="button" onClick={() => { setLightbox(null); lightboxReturnRef.current?.focus(); }} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Close</button>
-            </div>
-          </div>
-        </div>
-      )}
+      <AnimatePresence>
+        {lightbox !== null && attachments[lightbox] && (
+          <motion.div
+            key="composer-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Image ${lightbox + 1} of ${attachments.length}`}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            style={{ position: "fixed", inset: 0, backgroundColor: "rgba(26,18,8,0.7)", zIndex: 90, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+            onClick={() => { setLightbox(null); lightboxReturnRef.current?.focus(); }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") { setLightbox(null); lightboxReturnRef.current?.focus(); }
+              if (e.key === "ArrowRight" && lightbox < attachments.length - 1) setLightbox(lightbox + 1);
+              if (e.key === "ArrowLeft" && lightbox > 0) setLightbox(lightbox - 1);
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              style={{ maxWidth: "90vw", maxHeight: "85vh", backgroundColor: "#FDFAF5", borderRadius: 16, padding: 12 }}
+            >
+              <img src={attachments[lightbox].preview} alt={`Attached image ${lightbox + 1}`} style={{ maxWidth: "100%", maxHeight: "65vh", objectFit: "contain", borderRadius: 12 }} />
+              <div className="flex items-center justify-between mt-2">
+                <button type="button" disabled={lightbox === 0} onClick={() => setLightbox(lightbox - 1)} aria-label="Previous image" className="cursor-pointer" style={{ width: 42, height: 42, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === 0 ? "#F5EFE6" : "#fff", opacity: lightbox === 0 ? 0.4 : 1 }}>‹</button>
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.6)" }}>Image {lightbox + 1} of {attachments.length}</span>
+                <button type="button" disabled={lightbox === attachments.length - 1} onClick={() => setLightbox(lightbox + 1)} aria-label="Next image" className="cursor-pointer" style={{ width: 42, height: 42, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === attachments.length - 1 ? "#F5EFE6" : "#fff", opacity: lightbox === attachments.length - 1 ? 0.4 : 1 }}>›</button>
+              </div>
+              <div className="flex gap-2 mt-2">
+                <button
+                  type="button"
+                  onClick={() => removeAttachmentAt(lightbox)}
+                  aria-label={`Remove image ${lightbox + 1}`}
+                  className="cursor-pointer flex items-center justify-center gap-1.5"
+                  style={{ height: 44, padding: "0 14px", borderRadius: 12, border: "1px solid #E8E0D4", backgroundColor: "#FDF0F0", color: "#A8401C", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}
+                >
+                  <Trash2 size={15} /> Remove
+                </button>
+                <button type="button" onClick={() => { setLightbox(null); lightboxReturnRef.current?.focus(); }} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Close</button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
