@@ -1,6 +1,6 @@
 import { expect, test, describe } from "bun:test";
 import { parseNdjsonLines } from "./chatStream";
-import { chatErrorCopy } from "./chatApi";
+import { chatErrorCopy, normalizeSettingsResponse } from "./chatApi";
 import { classifyExistingTurn, fingerprintTurnInput } from "../functions/lib/chatStore";
 
 describe("chat NDJSON framing (015A adapter contract)", () => {
@@ -40,6 +40,23 @@ describe("chat NDJSON framing (015A adapter contract)", () => {
       { type: "status", code: "drafting" },
       { type: "status", code: "thinking" },
     ]);
+  });
+
+  test("settings envelope unwraps to the wire shape with safe defaults", () => {
+    const full = normalizeSettingsResponse({
+      settings: { vibe: "balanced", autoLearnVoice: false, autoSaveMemory: true, hapticsEnabled: false },
+      stats: { memoryCount: 3, memoryCap: 40, threadCount: 2 },
+    });
+    expect(full).toMatchObject({ vibe: "balanced", autoLearnVoice: false, autoSaveMemory: true, hapticsEnabled: false, memoryCount: 3, memoryCap: 40, threadCount: 2 });
+    // Envelope with missing fields must default ON (never render all-off)
+    const bare = normalizeSettingsResponse({ settings: {}, stats: {} });
+    expect(bare.autoSaveMemory).toBe(true);
+    expect(bare.autoLearnVoice).toBe(true);
+    expect(bare.hapticsEnabled).toBe(true);
+    expect(bare.vibe).toBe("unfiltered");
+    // Legacy bare shape still tolerated
+    const legacy = normalizeSettingsResponse({ autoSaveMemory: false });
+    expect(legacy.autoSaveMemory).toBe(false);
   });
 });
 

@@ -138,7 +138,7 @@ export async function getAppSettings(): Promise<AppSettingsWire> {
   const res = await authed(`/api/chat/settings`);
   if (res.status === 401) throw new Error("unauthorized");
   if (!res.ok) throw new Error("unavailable");
-  return res.json();
+  return normalizeSettingsResponse(await res.json());
 }
 
 export async function updateAppSettings(
@@ -147,7 +147,22 @@ export async function updateAppSettings(
   const res = await authed(`/api/chat/settings`, { method: "PUT", body: JSON.stringify(patch) });
   if (res.status === 401) throw new Error("unauthorized");
   if (!res.ok) throw new Error("unavailable");
-  return res.json();
+  return normalizeSettingsResponse(await res.json());
+}
+
+/** Server wraps settings as { settings, stats }; flatten to the wire shape the UI consumes. */
+export function normalizeSettingsResponse(data: any): AppSettingsWire {
+  const s = data?.settings ?? data ?? {};
+  const stats = data?.stats ?? {};
+  return {
+    vibe: s.vibe === "balanced" || s.vibe === "gentle" ? s.vibe : "unfiltered",
+    autoLearnVoice: s.autoLearnVoice !== false,
+    autoSaveMemory: s.autoSaveMemory !== false,
+    hapticsEnabled: s.hapticsEnabled !== false,
+    memoryCount: typeof stats.memoryCount === "number" ? stats.memoryCount : typeof s.memoryCount === "number" ? s.memoryCount : 0,
+    memoryCap: typeof stats.memoryCap === "number" ? stats.memoryCap : typeof s.memoryCap === "number" ? s.memoryCap : 40,
+    threadCount: typeof stats.threadCount === "number" ? stats.threadCount : typeof s.threadCount === "number" ? s.threadCount : 0,
+  };
 }
 
 export async function deleteAllChats(): Promise<void> {

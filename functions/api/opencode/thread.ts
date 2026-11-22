@@ -83,6 +83,52 @@ function errJson(code: string, message: string, status: number, cors: Record<str
 
 const VALID_REV_DEPTHS = new Set(["minimal", "medium", "high", "xhigh"]);
 
+/** Explicit user memory requests that must never silently fail. */
+export const EXPLICIT_MEMORY_RE = /remember|don't forget|dont forget|do not forget|call me |my name is|note (it |this )?down|save (it|this|that)|keep in mind|for future reference|don't forget|memorise|memorize/i;
+
+/**
+ * Deterministic fallback: extract durable user facts as structured JSON when
+ * the user explicitly asked to remember something but the conversational turn
+ * produced no valid ledger patch. Text-only, single cheap call.
+ */
+async function callMemoryExtract(args: {
+  apiKey: string;
+  sessionTag: string;
+  signal: AbortSignal;
+  excerpts: string[];
+}): Promise<Array<{ text: string; label?: string }>> {
+  const headers = {
+    Authorization: `Bearer ${args.apiKey}`,
+    "Content-Type": "application/json",
+    "User-Agent": "Rizzbot/1.0",
+    "x-opencode-session": args.sessionTag,
+  };
+  const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
+    method: "POST",
+    headers,
+    signal: args.signal,
+    body: JSON.stringify({
+      model: SPARK_ID,
+      instructions:
+        "Extract durable user facts from this chat excerpt for long-term memory. Return ONLY JSON matching {\"upserts\": [{\"text\": \"...\", \"label\": \"...\"?}]}. Include ONLY durable facts the user stated about themselves or their life (their name, important people, preferences, durable context) — paraphrased briefly, max 3, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If no durable fact was stated, return {\"upserts\": []}.",
+      input: [{ role: "user", content: [{ type: "input_text", text: `CHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(0, 2000)}` }] }],
+      reasoning: { effort: "minimal" },
+      text: { format: { type: "json_object" } },
+    }),
+  });
+  if (!res.ok) throw new Error(`memory extract HTTP ${res.status}`);
+  const data = (await res.json()) as any;
+  let raw = typeof data.output_text === "string" ? data.output_text : "";
+  if (!raw && Array.isArray(data.output)) {
+    raw = data.output.flatMap((o: any) => (o.type === "message" ? (o.content || []).map((c: any) => c.text || "") : [])).join("");
+  }
+  if (!raw.trim()) throw new Error("empty memory extract");
+  const parsed = cleanJsonObject(raw);
+  const upserts = (parsed as any)?.upserts;
+  if (!Array.isArray(upserts)) throw new Error("no upserts");
+  return upserts;
+}
+
 async function loadLedger(db: any, uid: string): Promise<{ entries: LedgerEntryWire[]; revision: number }> {
   try {
     const row = (await db.prepare(`SELECT entries_json, revision FROM chat_ledgers WHERE uid=?`).bind(uid).first()) as any;
@@ -768,6 +814,29 @@ export async function onRequest(context: any) {
         try {
           ledgerPatch = validateLedgerPatchArgs(ledgerCall.args, ledgerEntries);
         } catch { ledgerPatch = null; }
+      }
+
+      // Safety net: explicit memory requests ("remember this", "my name is X",
+      // "save it", "call me X") must never silently fail. If the conversational
+      // model talked about saving without producing a valid patch, extract
+      // deterministically with one cheap structured call.
+      if (!ledgerPatch && userSettings.autoSaveMemory && EXPLICIT_MEMORY_RE.test(text)) {
+        try {
+          const extracted = await callMemoryExtract({
+            apiKey,
+            sessionTag: `${sessionBase}-memory`,
+            signal: turnAbort.signal,
+            excerpts: [
+              ...historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
+              text,
+            ].filter(Boolean),
+          });
+          const validated = validateLedgerPatchArgs({ upserts: extracted }, ledgerEntries);
+          if (validated.length > 0) {
+            ledgerPatch = validated;
+            telemetry(context, db, { endpoint: "opencode/thread-memory-fallback", model: SPARK_ID, latencyMs: 0, ok: true, uid });
+          }
+        } catch { /* fall through with no patch — never break the turn */ }
       }
 
       if (draftCall) {

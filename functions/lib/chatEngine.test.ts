@@ -15,7 +15,7 @@ import {
 import { CHAT_SI_V1, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompts";
 import { validateQuickV2Payload } from "../api/opencode/quick";
 import { checkChatAllowlist } from "./chatStore";
-import { pickModels } from "../api/opencode/thread";
+import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
 
 test("Chat allowlist is open by default and strict only when explicitly configured", () => {
   expect(checkChatAllowlist({}, "anySignedInUid")).toBe(true);
@@ -36,6 +36,29 @@ test("pickModels routes regular users to Muse (xhigh full decks) and incognito t
   expect(incognito.chat).toEqual({ id: "deepseek-v4.1-flash", effort: "none" });
   expect(incognito.draftFull).toEqual({ id: "deepseek-v4.1-flash", effort: "high" });
   expect(incognito.draftRev).toEqual({ id: "deepseek-v4.1-flash", effort: "high" });
+});
+
+test("explicit memory requests are detected for the save safety net", () => {
+  const yes = [
+    "remember this",
+    "please remember that i like coffee",
+    "don't forget my birthday",
+    "my name is avi",
+    "call me kai",
+    "note this down",
+    "save it",
+    "save this for later",
+    "keep in mind i work nights",
+    "just memorise this",
+  ];
+  for (const t of yes) expect(EXPLICIT_MEMORY_RE.test(t)).toBe(true);
+  const no = [
+    "what did i tell you before?",
+    "what is the memory thing in this app?",
+    "that backend is a mess",
+    "tell me about yourself",
+  ];
+  for (const t of no) expect(EXPLICIT_MEMORY_RE.test(t)).toBe(false);
 });
 
 describe("think_deeper escalation", () => {

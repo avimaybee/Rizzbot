@@ -1,12 +1,10 @@
-import { Clock, MessageSquare, Settings, Zap } from "lucide-react";
+import { MessageSquare, Zap } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { haptics } from "../utils/haptics";
 
 const tabs = [
   { label: "Chat", icon: MessageSquare, path: "/chat" },
   { label: "Quick", icon: Zap, path: "/quick" },
-  { label: "History", icon: Clock, path: "/history" },
-  { label: "Settings", icon: Settings, path: "/settings" },
 ];
 
 export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
@@ -34,9 +32,7 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
           const isActive =
             tab.path === "/chat"
               ? location.pathname.startsWith("/chat")
-              : tab.path === "/settings"
-                ? location.pathname.startsWith("/settings") || location.pathname === "/voice"
-                : location.pathname === tab.path;
+              : location.pathname === tab.path;
           const Icon = tab.icon;
           return (
             <button

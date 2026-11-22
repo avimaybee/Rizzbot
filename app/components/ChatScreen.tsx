@@ -175,10 +175,11 @@ function AssistantBubbles({
   hasCard?: boolean;
   settled?: boolean;
   createdAt?: string;
-  onQuote?: () => void;
+  onQuote?: (quotedText: string) => void;
 }) {
   const bubbles = splitAssistantBubbles(text);
   const [copied, setCopied] = useState(false);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   if (!bubbles.length) return null;
 
   const handleCopyAll = async () => {
@@ -187,6 +188,15 @@ function AssistantBubbles({
       setCopied(true);
       haptics.light();
       window.setTimeout(() => setCopied(false), 1500);
+    } catch { /* ignore */ }
+  };
+
+  const handleCopyBubble = async (chunk: string, idx: number) => {
+    try {
+      await navigator.clipboard.writeText(chunk);
+      setCopiedIdx(idx);
+      haptics.light();
+      window.setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1400);
     } catch { /* ignore */ }
   };
 
@@ -205,9 +215,8 @@ function AssistantBubbles({
               : isLast
                 ? "6px 18px 18px 5px"
                 : "6px 18px 18px 6px";
-        return (
+        const bubble = (
           <div
-            key={i}
             style={{
               maxWidth: "86%",
               width: "fit-content",
@@ -224,31 +233,52 @@ function AssistantBubbles({
             </p>
           </div>
         );
+        return (
+          <div key={i} className="group/bubble" style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", width: "100%" }}>
+            {settled && onQuote ? (
+              <SwipeReplyWrap onQuote={() => onQuote(chunk)}>{bubble}</SwipeReplyWrap>
+            ) : (
+              bubble
+            )}
+            {settled && onQuote && (
+              <div className="flex items-center gap-2 opacity-0 group-hover/bubble:opacity-100 focus-within:opacity-100 transition-opacity mt-0.5">
+                <button
+                  type="button"
+                  onClick={() => onQuote(chunk)}
+                  aria-label={`Reply to this message: ${chunk.slice(0, 60)}`}
+                  className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
+                  style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: "rgba(26,18,8,0.48)" }}
+                >
+                  <Reply size={12} />
+                  Reply
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBubble(chunk, i)}
+                  aria-label="Copy this message"
+                  className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
+                  style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: copiedIdx === i ? "#58745A" : "rgba(26,18,8,0.48)" }}
+                >
+                  {copiedIdx === i ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedIdx === i ? "Copied" : "Copy"}
+                </button>
+              </div>
+            )}
+          </div>
+        );
       })}
       {settled && !hasCard && (
-        <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity mt-0.5">
+        <div className="flex items-center gap-2 mt-0.5">
           <button
             type="button"
             onClick={() => void handleCopyAll()}
-            aria-label="Copy reply"
+            aria-label="Copy full reply"
             className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
             style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: copied ? "#58745A" : "rgba(26,18,8,0.45)" }}
           >
             {copied ? <Check size={12} /> : <Copy size={12} />}
-            {copied ? "Copied" : "Copy"}
+            {copied ? "Copied all" : "Copy all"}
           </button>
-          {onQuote && (
-            <button
-              type="button"
-              onClick={onQuote}
-              aria-label="Reply to Kai"
-              className="cursor-pointer flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-[#EFE6DA]"
-              style={{ border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 500, color: "rgba(26,18,8,0.45)" }}
-            >
-              <Reply size={12} />
-              Reply
-            </button>
-          )}
           {ts && (
             <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.38)" }}>
               {ts}
@@ -938,11 +968,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     return "New chat";
   }, [isIncognito, activeThread]);
 
-  const starters = [
-    { label: "Decode what she meant", prompt: "Can you help me read what's going on here? " },
-    { label: "Help me write a reply", prompt: "What should I text back here?" },
-    { label: "She's been pulling back", prompt: "Someone I'm talking to has been pulling back lately — " },
-  ];
+  // First visit: full intro. After that (or incognito): one short line. Never persisted.
+  const isFirstTimer = !isIncognito && !threadsLoading && threads.length === 0;
+  const introText = isFirstTimer
+    ? "yo, i'm kai — your texting wingman.\n\ndrop screenshots of a chat and i'll tell you what's really going on, or just vent and we'll figure it out together.\n\nwhen it's time to reply, i'll write it with you — lines you can actually send. tap reply on any of my messages to answer that exact part."
+    : "what's good? drop screenshots or just talk.";
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (!e.dataTransfer?.types?.includes("Files")) return;
@@ -1116,60 +1146,17 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                 <div className="self-start h-16 w-64 rounded-2xl bg-[#FDFAF5] border border-[#E8E0D4] animate-pulse" />
               </div>
             ) : turns.length === 0 && !sending ? (
-              <div style={{ paddingTop: 44, paddingBottom: 24, textAlign: "center" }}>
-                <span
-                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full mb-3"
-                  style={{
-                    backgroundColor: "#F5E8E0",
-                    border: "1px solid #EAD7CA",
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 11.5,
-                    fontWeight: 700,
-                    letterSpacing: "0.06em",
-                    textTransform: "uppercase",
-                    color: "#9E3B1A",
-                  }}
-                >
-                  {isIncognito ? "Kai · Off the record" : "Kai · 23"}
-                </span>
-                <h2 style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: isDesktop ? 40 : 35, fontWeight: 700, color: "#1A1208", lineHeight: 1.08 }}>
-                  Hey, I’m Kai.
-                </h2>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8, maxWidth: 420, marginLeft: "auto", marginRight: "auto" }}>
-                  {isIncognito
-                    ? "Off the record — I still know your saved context, but nothing in this chat gets saved."
-                    : "Drop screenshots, send a voice note, or vent about someone. I’ll tell you what’s really going on and help you text back."}
-                </p>
-                {isIncognito && (
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)", marginTop: 6 }}>
-                    When Kai replies, message content is processed with zero-data retention where supported.
-                  </p>
-                )}
-                <div className="flex flex-wrap justify-center gap-2 mt-6">
-                  {starters.map((s) => (
-                    <button
-                      key={s.label}
-                      type="button"
-                      onClick={() => {
-                        setDraft(s.prompt);
-                        requestAnimationFrame(() => textareaRef.current?.focus());
-                      }}
-                      className="cursor-pointer transition-all hover:bg-[#F5E8E0] hover:border-[#C8522A]/40 active:scale-95"
-                      style={{
-                        borderRadius: 999,
-                        padding: "9px 15px",
-                        border: "1px solid #E8E0D4",
-                        backgroundColor: "#FDFAF5",
-                        fontFamily: "'DM Sans', sans-serif",
-                        fontSize: 13,
-                        fontWeight: 500,
-                        color: "#1A1208",
-                      }}
-                    >
-                      {s.label}
-                    </button>
-                  ))}
-                </div>
+              <div style={{ paddingTop: 44, paddingBottom: 24, maxWidth: 560, margin: "0 auto", width: "100%" }}>
+                {!threadsLoading || isIncognito ? (
+                  <>
+                    <AssistantBubbles text={introText} />
+                    {isIncognito && (
+                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)", marginTop: 10 }}>
+                        Off the record — nothing in this chat gets saved.
+                      </p>
+                    )}
+                  </>
+                ) : null}
               </div>
             ) : (
               <div>
@@ -1187,10 +1174,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                     setQuoteReply({ author: "You", text: snippet.slice(0, 400), turnId: t.id });
                     textareaRef.current?.focus();
                   };
-                  const quoteAssistant = () => {
-                    const firstText = t.assistantText.trim();
-                    if (!firstText) return;
-                    setQuoteReply({ author: "Kai", text: firstText.slice(0, 400), turnId: t.id });
+                  const quoteAssistantBubble = (chunk: string) => {
+                    const snippet = chunk.trim();
+                    if (!snippet) return;
+                    setQuoteReply({ author: "Kai", text: snippet.slice(0, 400), turnId: t.id });
                     textareaRef.current?.focus();
                   };
                   const snapOnImageLoad = () => {
@@ -1368,15 +1355,13 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       ) : (
                         <div style={{ maxWidth: "65ch" }}>
                           {t.assistantText ? (
-                            <SwipeReplyWrap onQuote={quoteAssistant}>
                               <AssistantBubbles
                                 text={t.assistantText}
                                 hasCard={Boolean(t.card)}
                                 settled={t.status === "complete"}
                                 createdAt={t.createdAt}
-                                onQuote={quoteAssistant}
+                                onQuote={quoteAssistantBubble}
                               />
-                            </SwipeReplyWrap>
                           ) : null}
                           {t.card ? (
                             <ChatReplyCard

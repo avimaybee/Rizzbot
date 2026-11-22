@@ -40,6 +40,23 @@ export async function loadUserSettings(db: any, uid: string): Promise<AppSetting
   }
 }
 
+async function loadSettingsStats(db: any, uid: string): Promise<{ memoryCount: number; memoryCap: number; threadCount: number }> {
+  let memoryCount = 0;
+  let threadCount = 0;
+  try {
+    const ledgerRow = (await db.prepare(`SELECT entries_json FROM chat_ledgers WHERE uid=?`).bind(uid).first()) as any;
+    if (ledgerRow?.entries_json) {
+      const parsed = JSON.parse(ledgerRow.entries_json);
+      if (Array.isArray(parsed)) memoryCount = parsed.length;
+    }
+  } catch { /* ignore */ }
+  try {
+    const tRow = (await db.prepare(`SELECT COUNT(*) AS cnt FROM chat_threads WHERE uid=? AND deleting_at IS NULL`).bind(uid).first()) as any;
+    threadCount = typeof tRow?.cnt === "number" ? tRow.cnt : Number(tRow?.cnt) || 0;
+  } catch { /* ignore */ }
+  return { memoryCount, memoryCap: 40, threadCount };
+}
+
 export async function onRequest(context: any) {
   const { env, request, data } = context;
   const cors = { ...corsHeadersFor(request), "Content-Type": "application/json" };
@@ -54,20 +71,8 @@ export async function onRequest(context: any) {
 
   if (request.method === "GET") {
     const settings = await loadUserSettings(db, uid);
-    let memoryCount = 0;
-    let threadCount = 0;
-    try {
-      const ledgerRow = (await db.prepare(`SELECT entries_json FROM chat_ledgers WHERE uid=?`).bind(uid).first()) as any;
-      if (ledgerRow?.entries_json) {
-        const parsed = JSON.parse(ledgerRow.entries_json);
-        if (Array.isArray(parsed)) memoryCount = parsed.length;
-      }
-    } catch { /* ignore */ }
-    try {
-      const tRow = (await db.prepare(`SELECT COUNT(*) AS cnt FROM chat_threads WHERE uid=? AND deleting_at IS NULL`).bind(uid).first()) as any;
-      threadCount = typeof tRow?.cnt === "number" ? tRow.cnt : Number(tRow?.cnt) || 0;
-    } catch { /* ignore */ }
-    return new Response(JSON.stringify({ settings, stats: { memoryCount, memoryCap: 40, threadCount } }), {
+    const stats = await loadSettingsStats(db, uid);
+    return new Response(JSON.stringify({ settings, stats }), {
       status: 200,
       headers: cors,
     });
@@ -99,7 +104,8 @@ export async function onRequest(context: any) {
       )
       .bind(uid, next.vibe, next.autoLearnVoice ? 1 : 0, next.autoSaveMemory ? 1 : 0, next.hapticsEnabled ? 1 : 0, now)
       .run();
-    return new Response(JSON.stringify({ settings: next }), { status: 200, headers: cors });
+    const stats = await loadSettingsStats(db, uid);
+    return new Response(JSON.stringify({ settings: next, stats }), { status: 200, headers: cors });
   }
 
   if (request.method === "DELETE") {

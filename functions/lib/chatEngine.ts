@@ -83,7 +83,7 @@ export const UPDATE_LEDGER_TOOL = {
   type: "function",
   function: {
     name: "update_ledger",
-    description: "Propose up to 3 durable memory upserts from this turn. Paraphrase briefly. Never store transcripts, guesses, or temporary moods.",
+    description: "Save durable facts about the user to long-term memory (name, people, preferences, durable context). Call it SILENTLY the moment the user shares or confirms a durable fact — no preamble about saving, no announcement, no narration. Only ever confirm a save in prose AFTER this tool has actually been called in the same turn. Never say you saved, remembered, locked in, or noted something unless this tool call already happened.",
     parameters: {
       type: "object",
       properties: {
