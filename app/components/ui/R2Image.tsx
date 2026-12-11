@@ -44,6 +44,7 @@ export const R2Image: React.FC<R2ImageProps> = ({ srcOrKey, alt = 'Screenshot', 
     return (
       <div
         className={`flex items-center justify-center bg-[#181617] text-[#8E8A84] text-xs ${className || ''}`}
+        style={rest.style} role="img" aria-label={alt}
       >
         Image unavailable
       </div>
@@ -51,8 +52,8 @@ export const R2Image: React.FC<R2ImageProps> = ({ srcOrKey, alt = 'Screenshot', 
   }
 
   if (!resolvedSrc) {
-    return <div className={`animate-pulse bg-[#1E1C1D] ${className || ''}`} />;
+    return <div style={rest.style} aria-label="Loading image" className={`animate-pulse bg-[#1E1C1D] ${className || ''}`} />;
   }
 
-  return <img src={resolvedSrc} alt={alt} className={className} loading="lazy" decoding="async" {...rest} />;
+  return <img src={resolvedSrc} alt={alt} className={className} loading="lazy" decoding="async" {...rest} onError={(event) => { setFailed(true); rest.onError?.(event); }} />;
 };

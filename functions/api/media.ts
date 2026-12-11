@@ -1,4 +1,4 @@
-import { base64ToBytes } from "../lib/json";
+import { decodeImageUpload, MediaInputError } from "../lib/mediaUpload";
 import { corsHeadersFor } from "../lib/cors";
 import { checkChatAllowlist, resolveChatDb } from "../lib/chatStore";
 
@@ -31,8 +31,6 @@ export async function onRequest(context: any) {
     });
   }
 
-  const MAX_UPLOAD_IMAGES = 10;
-  const MAX_SINGLE_IMAGE_BYTES = 2 * 1024 * 1024;
 
   const stripR2Prefix = (rawKey: string): string =>
     rawKey.startsWith('r2:') ? rawKey.slice(3) : rawKey;
@@ -44,7 +42,6 @@ export async function onRequest(context: any) {
 
   const isChatKey = (cleanKey: string): boolean => cleanKey.startsWith("chat/");
 
-  const base64ToUint8Array = (base64: string): Uint8Array => base64ToBytes(base64);
 
   if (request.method === 'POST') {
     let body: { images?: Array<{ data: string; mimeType?: string }> };
@@ -57,42 +54,19 @@ export async function onRequest(context: any) {
       });
     }
 
-    const images = Array.isArray(body.images) ? body.images.slice(0, MAX_UPLOAD_IMAGES) : [];
-    if (images.length === 0) {
-      return new Response(JSON.stringify({ keys: [] }), { status: 200, headers: corsHeaders });
-    }
-
-    const now = Date.now();
+    let images: ReturnType<typeof decodeImageUpload>;
+    try { images = decodeImageUpload(body?.images ?? []); }
+    catch (error) { return new Response(JSON.stringify({ error: error.message }), { status: error instanceof MediaInputError ? error.status : 400, headers: corsHeaders }); }
     const keys: string[] = [];
-
-    for (let i = 0; i < images.length; i++) {
-      const img = images[i];
-      if (!img || typeof img.data !== 'string' || !img.data.trim()) continue;
-
-      const bytes = base64ToUint8Array(img.data);
-      if (bytes.byteLength > MAX_SINGLE_IMAGE_BYTES) {
-        return new Response(
-          JSON.stringify({ error: `Image at index ${i} exceeds 2MB compressed limit` }),
-          { status: 413, headers: corsHeaders }
-        );
+    try {
+      for (const image of images) {
+        const key = `quick/${uid}/${crypto.randomUUID()}.${image.extension}`;
+        await bucket.put(key, image.bytes, { httpMetadata: { contentType: image.mimeType, cacheControl: 'private, max-age=31536000, immutable' } });
+        keys.push(`r2:${key}`);
       }
-
-      const mimeType =
-        img.mimeType === 'image/png' || img.mimeType === 'image/jpeg' || img.mimeType === 'image/webp'
-          ? img.mimeType
-          : 'image/webp';
-      const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/jpeg' ? 'jpg' : 'webp';
-      const rand = crypto.randomUUID().slice(0, 8);
-      const objectKey = `quick/${uid}/${now}-${i}-${rand}.${ext}`;
-
-      await bucket.put(objectKey, bytes, {
-        httpMetadata: {
-          contentType: mimeType,
-          cacheControl: 'private, max-age=31536000, immutable',
-        },
-      });
-
-      keys.push(`r2:${objectKey}`);
+    } catch {
+      await Promise.all(keys.map((key) => bucket.delete(key.slice(3)).catch(() => {})));
+      return new Response(JSON.stringify({ error: "Couldn’t upload images. Try again." }), { status: 503, headers: corsHeaders });
     }
 
     return new Response(JSON.stringify({ keys }), { status: 200, headers: corsHeaders });
@@ -149,7 +123,8 @@ export async function onRequest(context: any) {
       headers.set('Content-Type', 'image/webp');
     }
     headers.set('Cache-Control', isChatKey(cleanKey) ? 'private, no-store' : 'private, max-age=31536000, immutable');
-    headers.set('Access-Control-Allow-Origin', '*');
+    for (const [name, value] of Object.entries(corsHeadersFor(request))) headers.set(name, value);
+    headers.set('X-Content-Type-Options', 'nosniff');
 
     return new Response(obj.body, { status: 200, headers });
   }

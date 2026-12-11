@@ -121,7 +121,7 @@ function SwitchToggle({
 
 export function SettingsScreen() {
   const navigate = useNavigate();
-  const { authUser, userProfile, appSettings, refreshAppSettings, saveAppSettings, signOut } = useAppContext();
+  const { authUser, userProfile, appSettings, settingsError, refreshAppSettings, saveAppSettings, signOut } = useAppContext();
   const [confirmScope, setConfirmScope] = useState<"memory" | "chats" | "voice" | null>(null);
   const [busyScope, setBusyScope] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -222,6 +222,7 @@ export function SettingsScreen() {
           </div>
         </header>
 
+        {settingsError && <p role="alert" style={{ color: "#A8401C", margin: "12px 0" }}>{settingsError}</p>}
         <AnimatePresence>
           {notice && (
             <motion.div

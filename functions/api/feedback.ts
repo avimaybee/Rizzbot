@@ -111,7 +111,7 @@ export async function onRequest(context: any) {
         .bind(dbUserId, source, suggestion_type, Number(rating), metadata ? JSON.stringify(metadata) : null)
         .run();
 
-      return new Response(JSON.stringify({ success: true, id: result?.meta?.last_rowid }), {
+      return new Response(JSON.stringify({ success: true, id: result?.meta?.last_row_id ?? result?.meta?.last_rowid }), {
         headers: corsHeaders,
       });
     }

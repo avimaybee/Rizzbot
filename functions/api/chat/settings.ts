@@ -1,5 +1,5 @@
 import { corsHeadersFor } from "../../lib/cors";
-import { ensureChatSchema, resolveChatDb, utcNowIso } from "../../lib/chatStore";
+import { ensureChatSchema, resolveChatDb, utcNowIso, deleteChatMedia } from "../../lib/chatStore";
 
 export type AssistantVibe = "unfiltered" | "balanced" | "gentle";
 
@@ -96,16 +96,20 @@ export async function onRequest(context: any) {
         `INSERT INTO user_settings (uid, vibe, auto_learn_voice, auto_save_memory, haptics_enabled, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(uid) DO UPDATE SET
-           vibe=excluded.vibe,
-           auto_learn_voice=excluded.auto_learn_voice,
-           auto_save_memory=excluded.auto_save_memory,
-           haptics_enabled=excluded.haptics_enabled,
+           vibe=CASE WHEN ? THEN excluded.vibe ELSE user_settings.vibe END,
+           auto_learn_voice=CASE WHEN ? THEN excluded.auto_learn_voice ELSE user_settings.auto_learn_voice END,
+           auto_save_memory=CASE WHEN ? THEN excluded.auto_save_memory ELSE user_settings.auto_save_memory END,
+           haptics_enabled=CASE WHEN ? THEN excluded.haptics_enabled ELSE user_settings.haptics_enabled END,
            updated_at=excluded.updated_at`
       )
-      .bind(uid, next.vibe, next.autoLearnVoice ? 1 : 0, next.autoSaveMemory ? 1 : 0, next.hapticsEnabled ? 1 : 0, now)
+      .bind(uid, next.vibe, next.autoLearnVoice ? 1 : 0, next.autoSaveMemory ? 1 : 0, next.hapticsEnabled ? 1 : 0, now,
+        ["unfiltered", "balanced", "gentle"].includes(body?.vibe) ? 1 : 0,
+        typeof body?.autoLearnVoice === "boolean" ? 1 : 0,
+        typeof body?.autoSaveMemory === "boolean" ? 1 : 0,
+        typeof body?.hapticsEnabled === "boolean" ? 1 : 0)
       .run();
     const stats = await loadSettingsStats(db, uid);
-    return new Response(JSON.stringify({ ...next, ...stats }), { status: 200, headers: cors });
+    return new Response(JSON.stringify({ ...await loadUserSettings(db, uid), ...stats }), { status: 200, headers: cors });
   }
 
   if (request.method === "DELETE") {
@@ -121,37 +125,22 @@ export async function onRequest(context: any) {
             .bind(utcNowIso(), uRow.id)
             .run();
         }
-      } catch { /* ignore */ }
+      } catch { return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors }); }
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: cors });
     }
 
     if (scope === "chats") {
-      const now = utcNowIso();
       try {
-        await db.prepare(`UPDATE chat_threads SET deleting_at=? WHERE uid=?`).bind(now, uid).run();
-      } catch { /* ignore */ }
-      const bucket = (env as any).RIZZBOT_MEDIA;
-      const prefix = `chat/${uid}/`;
-      if (bucket) {
-        try {
-          let cursor: string | undefined = undefined;
-          for (let i = 0; i < 25; i++) {
-            const listed: any = await bucket.list({ prefix, limit: 500, cursor });
-            const objs: any[] = listed?.objects || [];
-            if (objs.length) {
-              await Promise.all(objs.map((o: any) => bucket.delete(o.key).catch(() => {})));
-            }
-            if (listed?.truncated && listed?.cursor) cursor = listed.cursor;
-            else break;
-          }
-        } catch {
-          return new Response(JSON.stringify({ error: "unavailable", message: "Couldn’t delete all media. Try again." }), { status: 503, headers: cors });
-        }
+        await db.prepare(`UPDATE chat_threads SET deleting_at=COALESCE(deleting_at, ?) WHERE uid=?`).bind(utcNowIso(), uid).run();
+        const doomed = (await db.prepare(`SELECT id FROM chat_threads WHERE uid=? AND deleting_at IS NOT NULL`).bind(uid).all()).results || [];
+        for (const thread of doomed) await deleteChatMedia(env.RIZZBOT_MEDIA, uid, thread.id);
+        await db.batch([
+          db.prepare(`DELETE FROM chat_turns WHERE uid=? AND thread_id IN (SELECT id FROM chat_threads WHERE uid=? AND deleting_at IS NOT NULL)`).bind(uid, uid),
+          db.prepare(`DELETE FROM chat_threads WHERE uid=? AND deleting_at IS NOT NULL`).bind(uid),
+        ]);
+      } catch {
+        return new Response(JSON.stringify({ error: "unavailable", message: "Couldn’t finish deleting chats. Try again." }), { status: 503, headers: cors });
       }
-      await db.batch([
-        db.prepare(`DELETE FROM chat_turns WHERE uid=?`).bind(uid),
-        db.prepare(`DELETE FROM chat_threads WHERE uid=?`).bind(uid),
-      ]);
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: cors });
     }
 

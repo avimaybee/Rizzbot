@@ -114,7 +114,7 @@ export async function onRequest(context: any) {
         VALUES (?, ?, ?, ?, ?)
       `).bind(dbUserId, session_id || null, type, content, creator || 'USER').run();
 
-            return new Response(JSON.stringify({ success: true, id: res.meta?.last_rowid }), { headers: corsHeaders });
+            return new Response(JSON.stringify({ success: true, id: res.meta?.last_row_id ?? res.meta?.last_rowid }), { headers: corsHeaders });
         }
 
         // PUT update memory

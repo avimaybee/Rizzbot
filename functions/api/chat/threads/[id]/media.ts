@@ -1,9 +1,7 @@
 import { corsHeadersFor } from "../../../../lib/cors";
-import { checkChatAllowlist, ensureChatSchema, resolveChatDb, utcNowIso } from "../../../../lib/chatStore";
-import { base64ToBytes } from "../../../../lib/json";
+import { checkChatAllowlist, ensureChatSchema, resolveChatDb, utcNowIso, isUuidLike } from "../../../../lib/chatStore";
+import { decodeImageUpload, MediaInputError } from "../../../../lib/mediaUpload";
 
-const MAX_IMAGES = 10;
-const MAX_SINGLE_IMAGE_BYTES = 2 * 1024 * 1024;
 
 function threadIdFromUrl(urlStr: string): string {
   try {
@@ -40,40 +38,28 @@ export async function onRequest(context: any) {
     return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
   }
   const turnId = typeof body?.turnId === "string" ? body.turnId.trim() : "";
-  if (!turnId) return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
-  const images = Array.isArray(body?.images) ? body.images.slice(0, MAX_IMAGES) : [];
+  if (!isUuidLike(turnId)) return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
+  let images: ReturnType<typeof decodeImageUpload>;
+  try { images = decodeImageUpload(body?.images ?? []); }
+  catch (error) { return new Response(JSON.stringify({ error: error.message }), { status: error instanceof MediaInputError ? error.status : 400, headers: cors }); }
   if (images.length === 0) return new Response(JSON.stringify({ keys: [] }), { status: 200, headers: cors });
 
   const bucket = (env as any).RIZZBOT_MEDIA;
   if (!bucket) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
 
+  const existingTurn = await db.prepare(`SELECT status FROM chat_turns WHERE id=? AND thread_id=? AND uid=?`).bind(turnId, threadId, uid).first();
+  if (existingTurn && ["complete", "pending"].includes(existingTurn.status)) return new Response(JSON.stringify({ error: "conflict" }), { status: 409, headers: cors });
   const keys: string[] = [];
-  const now = Date.now();
-  for (let i = 0; i < images.length; i++) {
-    const img = images[i];
-    if (!img || typeof img.data !== "string" || !img.data.trim()) continue;
-    if (img.data.length > 8 * 1024 * 1024) {
-      return new Response(JSON.stringify({ error: "invalid_input", message: "Image data too large" }), { status: 413, headers: cors });
+  try {
+    for (const [index, image] of images.entries()) {
+      const attachmentId = image.id || crypto.randomUUID();
+      const key = `chat/${uid}/${threadId}/${encodeURIComponent(turnId)}/${index}-${attachmentId}.${image.extension}`;
+      await bucket.put(key, image.bytes, { httpMetadata: { contentType: image.mimeType, cacheControl: "private, no-store" } });
+      keys.push(`r2:${key}`);
     }
-    let bytes: Uint8Array;
-    try { bytes = base64ToBytes(img.data); } catch {
-      return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
-    }
-    if (bytes.byteLength > MAX_SINGLE_IMAGE_BYTES) {
-      return new Response(JSON.stringify({ error: "invalid_input", message: `Image at index ${i} exceeds 2MB compressed limit` }), { status: 413, headers: cors });
-    }
-    const mimeType = img.mimeType === "image/png" || img.mimeType === "image/jpeg" || img.mimeType === "image/webp" ? img.mimeType : "image/webp";
-    const ext = mimeType === "image/png" ? "png" : mimeType === "image/jpeg" ? "jpg" : "webp";
-    // Deterministic per (turn, index, attachment id) so retries reuse bytes. Include random suffix only when attachmentId missing.
-    const attachmentId = typeof img.id === "string" && img.id ? img.id.replace(/[^a-zA-Z0-9-_]/g, "").slice(0, 24) : `${now}-${i}-${crypto.randomUUID().slice(0, 6)}`;
-    const objectKey = `chat/${uid}/${threadId}/${turnId}/${i}-${attachmentId}.${ext}`;
-    // Re-check thread still active after (potential) slow upload loop start
-    try {
-      await bucket.put(objectKey, bytes, { httpMetadata: { contentType: mimeType, cacheControl: "private, no-store" } });
-    } catch {
-      return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
-    }
-    keys.push(`r2:${objectKey}`);
+  } catch {
+    await Promise.all(keys.map((key) => bucket.delete(key.slice(3)).catch(() => {})));
+    return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
   }
 
   // If thread was deleted mid-upload, remove what we just wrote

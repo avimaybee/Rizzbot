@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from "./authHeaders";
 
 export interface ChatThreadSummary {
@@ -52,7 +53,7 @@ export interface AppSettingsWire {
 
 async function authed(path: string, init?: RequestInit): Promise<Response> {
   const headers = await getAuthHeaders();
-  return fetch(path, {
+  return authenticatedFetch(path, {
     ...init,
     headers: {
       "Content-Type": "application/json",

@@ -1,3 +1,5 @@
+import { modelTimeoutMs } from "../../lib/chatTiming";
+import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
 import { toDataUrl, cleanJsonObject } from "../../lib/json";
 import { corsHeadersFor } from "../../lib/cors";
 import { telemetry } from "../../lib/telemetry";
@@ -14,7 +16,7 @@ function cleanJson(raw: string): string {
   try {
     return JSON.stringify(cleanJsonObject(raw));
   } catch {
-    return raw;
+    throw new Error("Model returned invalid JSON");
   }
 }
 
@@ -35,15 +37,17 @@ export async function onRequest(context: any) {
   } catch {
     return new Response(JSON.stringify({ error: "Invalid JSON" }), { status: 400, headers: cors });
   }
-  if (!body.prompt || !body.systemInstruction) {
+  if (typeof body?.prompt !== "string" || typeof body?.systemInstruction !== "string" || !body.prompt.trim() || !body.systemInstruction.trim()) {
     return new Response(JSON.stringify({ error: "Missing prompt/systemInstruction" }), { status: 400, headers: cors });
   }
 
-  const images = Array.isArray(body.images) ? body.images.slice(0, 10) : [];
+  const images = Array.isArray(body.images) ? body.images : [];
+  if (body.prompt.length + body.systemInstruction.length > 100_000) return new Response(JSON.stringify({ error: "Input is too long" }), { status: 413, headers: cors });
+  try { decodeImageUpload(images); } catch (error) { return new Response(JSON.stringify({ error: error.message }), { status: error instanceof MediaInputError ? error.status : 400, headers: cors }); }
   const effort = body.effort || "medium";
 
   const chain = [
-    { id: "muse-spark-1.3-contributor", format: "responses" as const, effort, timeoutMs: 55_000, structured: true },
+    { id: "muse-spark-1.3-contributor", format: "responses" as const, effort, timeoutMs: Math.max(55_000, modelTimeoutMs("muse-spark-1.3-contributor", effort)), structured: true },
     { id: "deepseek-v4.1-flash", format: "chat" as const, effort: "high" as const, timeoutMs: 55_000, structured: true },
     { id: "hy4-flash-free", format: "chat" as const, effort: "high" as const, timeoutMs: 60_000, structured: false },
   ];
@@ -58,6 +62,7 @@ export async function onRequest(context: any) {
   let lastError = "";
   const db = (env as any).RIZZBOT_DATA;
   for (const spec of chain) {
+    if (request.signal.aborted) throw new DOMException("Request cancelled", "AbortError");
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), spec.timeoutMs);
     const t0 = Date.now();
@@ -70,7 +75,7 @@ export async function onRequest(context: any) {
         const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
           method: "POST",
           headers: headers(),
-          signal: controller.signal,
+          signal: AbortSignal.any([controller.signal, request.signal]),
           body: JSON.stringify({
             model: spec.id,
             instructions: body.systemInstruction,
@@ -100,7 +105,7 @@ export async function onRequest(context: any) {
         const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
           method: "POST",
           headers: headers(),
-          signal: controller.signal,
+          signal: AbortSignal.any([controller.signal, request.signal]),
           body: JSON.stringify(payload),
         });
         if (!res.ok) throw new Error(`${spec.id} HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);

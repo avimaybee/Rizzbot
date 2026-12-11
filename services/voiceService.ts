@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from "./authHeaders";
 
 export interface TranscriptionResponse {
@@ -35,7 +36,7 @@ export const transcribeAudio = async (
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 45_000);
   try {
-    const response = await fetch('/api/voice/transcribe', {
+    const response = await authenticatedFetch('/api/voice/transcribe', {
       method: 'POST',
       headers: Object.keys(authHeaders).length > 0 ? authHeaders : undefined,
       body: formData,

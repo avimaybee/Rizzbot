@@ -16,10 +16,11 @@ import {
   updateThreadNote,
   uploadChatImages,
   type ChatThreadSummary,
+  type ChatRef,
   type ChatTurnWire,
   type ReplyQuote,
 } from "../../services/chatApi";
-import { reconcileTurn, sendChatTurn } from "../../services/chatStream";
+import { reconcileTurn, sendChatTurn, type SendTurnInput, type StreamCallbacks } from "../../services/chatStream";
 import { triggerPassiveVoiceLearning } from "../../services/voiceLearningService";
 import { ChatComposer, type ComposerAttachment } from "./chat/ChatComposer";
 import { ThreadDrawer } from "./chat/ThreadDrawer";
@@ -35,6 +36,8 @@ interface ChatScreenProps {
 type UiTurn = ChatTurnWire & {
   localKey: string;
   failedCode?: string;
+  localImages?: ComposerAttachment[];
+  draftStartedAt?: number;
   pendingUpload?: ComposerAttachment[];
 };
 
@@ -327,6 +330,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [turns, setTurns] = useState<UiTurn[]>([]);
   const [turnsCursor, setTurnsCursor] = useState<string | null>(null);
   const [loadingThread, setLoadingThread] = useState(false);
+  const [threadReload, setThreadReload] = useState(0);
+  const olderLoadRef = useRef(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
 
   const draftBucketKey = isIncognito ? "__incognito__" : routeThreadId || "__new__";
@@ -350,6 +356,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [threadNoteDraft, setThreadNoteDraft] = useState("");
 
   const [sending, setSending] = useState(false);
+  const [waitingSeconds, setWaitingSeconds] = useState(0);
   const [pendingText, setPendingText] = useState("");
   const [pendingStatusCode, setPendingStatusCode] = useState("");
   const [pendingTurnId, setPendingTurnId] = useState<string | null>(null);
@@ -367,6 +374,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const followRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const turnAbortRef = useRef<AbortController | null>(null);
+  const backgroundStreamsRef = useRef(new Map<string, AbortController>());
+  const viewAliveRef = useRef(true);
   const activeSendInfoRef = useRef<{ threadId?: string; turnId: string; isIncognito: boolean } | null>(null);
   const lastVoiceLearnRef = useRef<number>(0);
   const candidateIds = useRef<{ threadId: string; turnId: string } | null>(null);
@@ -391,6 +400,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setActiveThread((a) => (a && a.id === tid ? { ...a, title: clean } : a));
     setThreads((p) => p.map((th) => (th.id === tid ? { ...th, title: clean } : th)));
   }, []);
+
+  useEffect(() => {
+    setWaitingSeconds(0);
+    if (!sending) return;
+    const started = Date.now();
+    const timer = window.setInterval(() => setWaitingSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [sending, pendingTurnId]);
 
   // Load thread list (regular only)
   const loadThreads = useCallback(async (cursor?: string | null) => {
@@ -438,6 +455,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
   // Load active thread transcript
   useEffect(() => {
+    // Keep the first send alive when its new thread receives a URL.
+    if (!isIncognito && routeThreadId && createdInViewRef.current === routeThreadId) {
+      setLoadingThread(false);
+      return;
+    }
     turnAbortRef.current?.abort();
     turnAbortRef.current = null;
     if (isIncognito) {
@@ -454,6 +476,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setSkippedNote(null);
       return;
     }
+    olderLoadRef.current = false;
+    setLoadingOlder(false);
     const tid = routeThreadId;
     if (!tid) {
       createdInViewRef.current = null;
@@ -485,13 +509,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setPendingTurnId(null);
     setRefine(null);
     setSkippedNote(null);
+    setActiveThread(null);
+    setTurns([]);
+    setAttachments([]);
     setLoadingThread(true);
     setThreadError(null);
     getThread(tid)
       .then((res) => {
         if (!alive) return;
         setActiveThread(res.thread);
-        setTurns((res.turns || []).map((t) => ({ ...t, localKey: t.id })));
+        setTurns((res.turns || []).map((t) => ({ ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id })));
         setTurnsCursor(res.nextCursor || null);
         requestAnimationFrame(() => scrollToBottom(false));
       })
@@ -502,7 +529,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       })
       .finally(() => { if (alive) setLoadingThread(false); });
     return () => { alive = false; };
-  }, [isIncognito, routeThreadId, authUser]);
+  }, [isIncognito, routeThreadId, authUser, threadReload]);
+
+  useEffect(() => {
+    viewAliveRef.current = true;
+    return () => {
+      viewAliveRef.current = false;
+      turnAbortRef.current?.abort();
+      if (isIncognito) for (const controller of backgroundStreamsRef.current.values()) controller.abort();
+    };
+  }, [isIncognito]);
 
   // Clear incognito on unmount
   useEffect(() => () => {
@@ -570,20 +606,95 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     else fn();
   };
 
+  const streamTurn = async (input: SendTurnInput, callbacks: StreamCallbacks) => {
+    const controller = turnAbortRef.current;
+    const localKey = input.turnId;
+    if (!controller || !localKey) return;
+    backgroundStreamsRef.current.set(localKey, controller);
+    const ownsStream = () => backgroundStreamsRef.current.get(localKey) === controller;
+    const route = routeUidRef.current;
+    const visible = () => viewAliveRef.current && (input.mode === "incognito" ? routeUidRef.current === route : activeThreadIdRef.current === input.threadId);
+    let background = false;
+    let text = "";
+    const backgroundError = (code: string, message: string) => {
+      if (!ownsStream()) return;
+      backgroundStreamsRef.current.delete(localKey);
+      if (!visible()) return;
+      setTurns((previous) => previous.map((turn) => turn.localKey === localKey ? { ...turn, status: "draft_failed", assistantText: text || turn.assistantText, failedCode: code } : turn));
+      setAnnounce(message);
+    };
+    try {
+      await sendChatTurn(input, {
+        ...callbacks,
+        onAccepted: (id) => { if (ownsStream() && turnAbortRef.current === controller) callbacks.onAccepted?.(id); },
+        onDraftStarted: (turn, reconnecting) => {
+          if (!ownsStream()) return;
+          background = true;
+          text = turn.assistantText || text;
+          if (reconnecting) backgroundStreamsRef.current.delete(localKey);
+          else backgroundStreamsRef.current.set(localKey, controller);
+          if (!visible()) return;
+          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, assistantText: text, status: "drafting", draftStartedAt: Date.now() } : existing));
+          if (turnAbortRef.current === controller) {
+            turnAbortRef.current = null;
+            activeSendInfoRef.current = null;
+            setSending(false);
+            setPendingText("");
+            setPendingTurnId(null);
+            setPendingStatusCode("");
+          }
+          setAnnounce("Options are generating. You can keep chatting.");
+          if (input.mode === "regular") void loadThreads(null);
+        },
+        onStatus: (code, message) => { if (!background && ownsStream() && turnAbortRef.current === controller) callbacks.onStatus?.(code, message); },
+        onDelta: (delta) => {
+          if (!ownsStream()) return;
+          text += delta;
+          if (!background) { if (turnAbortRef.current === controller) callbacks.onDelta?.(delta); return; }
+          if (visible()) setTurns((previous) => previous.map((turn) => turn.localKey === localKey ? { ...turn, assistantText: text } : turn));
+        },
+        onDone: (turn, title) => {
+          if (!ownsStream()) return;
+          if (!background) { if (turnAbortRef.current === controller) callbacks.onDone?.(turn, title); return; }
+          backgroundStreamsRef.current.delete(localKey);
+          if (!visible()) return;
+          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, ...turn, localKey, status: "complete", pendingUpload: undefined } : existing));
+          if (title && input.threadId) applyThreadTitle(input.threadId, title);
+          if (turn.memoryNotice) setSkippedNote(turn.memoryNotice);
+          setAnnounce("Your options are ready");
+          haptics.success();
+          if (input.mode === "regular") void loadThreads(null);
+        },
+        onError: (code, message) => {
+          if (background) backgroundError(code, message);
+          else if (ownsStream() && turnAbortRef.current === controller) callbacks.onError?.(code, message);
+        },
+      });
+    } catch (error) {
+      if (!background) throw error;
+      backgroundError(controller.signal.aborted ? "aborted" : "interrupted", controller.signal.aborted ? "Stopped generating options." : "Connection interrupted. Retry your options.");
+    } finally {
+      if (ownsStream()) backgroundStreamsRef.current.delete(localKey);
+    }
+  };
+
   const executeSend = async (params?: {
     overrideText?: string;
     overrideAttachments?: ComposerAttachment[];
     preservedKeys?: string[];
     overrideQuote?: ReplyQuote | null;
     overrideThreadId?: string;
+    priorTurns?: UiTurn[];
+    overrideTurnKey?: string;
+    overrideRefine?: ChatRef;
     clearComposer?: boolean;
   }) => {
-    if (sending || preparing) return;
+    if (sending || preparing || activeSendInfoRef.current || turns.some((turn) => turn.status === "pending") || loadingThread || threadError) return;
     const text = params?.overrideText ?? draft;
     const localAttachments = params?.overrideAttachments ?? [...attachments];
     const preservedKeys = params?.preservedKeys ?? [];
     const activeQuote = params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
-    const activeRefine = params?.overrideText !== undefined ? null : refine;
+    const activeRefine = params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
     const clearComposer = params?.clearComposer ?? true;
 
     if (!text.trim() && localAttachments.length === 0 && preservedKeys.length === 0) return;
@@ -606,6 +717,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       if (isIncognito) {
         const summarizeIncCard = (card: any): string => {
           const sug = card?.suggestions;
+          if (Array.isArray(card?.variations)) return card.variations.map((v: any, i: number) => `variation ${i + 1}: ${v.bubbles?.map((b: any) => b.text).join(" / ") || ""}`).join("\n").slice(0, 1600);
           if (!sug || typeof sug !== "object") return "";
           const parts: string[] = [];
           for (const tone of ["real", "smooth", "playful", "bold", "yourStyle"]) {
@@ -618,26 +730,30 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           }
           return parts.join("\n").slice(0, 1600);
         };
-        const prior = turns.slice(-10).flatMap((t) => {
+        const incHistory = params?.priorTurns ?? turns;
+        const prior = incHistory.slice(-10).flatMap((t) => {
           const arr: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuote }> = [];
           if (t.userText) arr.push({ role: "user", text: t.userText, ...(t.replyQuote ? { replyQuote: t.replyQuote } : {}) });
-          const cSum = t.card ? summarizeIncCard(t.card) : "";
+          const cSum = t.card ? summarizeIncCard(t.card) : t.status === "drafting" ? "[Reply options for this message are still generating in the background.]" : "";
           if (t.assistantText || cSum) arr.push({ role: "assistant", text: t.assistantText || "(reply card)", ...(cSum ? { cardSummary: cSum } : {}) });
           return arr;
         });
-        const turnKey = `local-${Date.now()}`;
+        const turnKey = params?.overrideTurnKey || `local-${crypto.randomUUID()}`;
         activeSendInfoRef.current = { turnId: turnKey, isIncognito: true };
         const userTurn: UiTurn = {
           id: turnKey,
           localKey: turnKey,
           userText: text,
           attachments: localAttachments.map((a) => a.preview),
+          localImages: localAttachments,
+          ref: activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex } : undefined,
+          action: activeRefine ? "refine" : undefined,
           replyQuote: activeQuote || undefined,
           assistantText: "",
           status: "pending",
           createdAt: new Date().toISOString(),
         };
-        setTurns((p) => [...p, userTurn]);
+        setTurns((previous) => previous.some((turn) => turn.localKey === turnKey) ? previous.map((turn) => turn.localKey === turnKey ? userTurn : turn) : [...previous, userTurn]);
         if (clearComposer) {
           setDraft("");
           setAttachments([]);
@@ -645,18 +761,24 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           setRefine(null);
           setSkippedNote(null);
         }
-        const imgs = localAttachments.map((a) => ({ data: a.data, mimeType: a.mimeType }));
+        const historicalImages = incHistory.flatMap((turn) => turn.attachments).filter((key) => key.startsWith("data:image/"));
+        const imgs = [
+          ...historicalImages.slice(-Math.max(0, 10 - localAttachments.length)).map((data) => ({ data, mimeType: data.slice(5, data.indexOf(";")) })),
+          ...localAttachments.map((a) => ({ data: a.data, mimeType: a.mimeType })),
+        ].slice(-10);
         setPendingTurnId(turnKey);
         scrollToBottom(false);
-        await sendChatTurn(
+        await streamTurn(
           {
             mode: "incognito",
+            turnId: turnKey,
+            draftInProgress: turns.some((turn) => turn.status === "drafting"),
             text,
             images: imgs,
             priorTurns: prior,
             sessionId: incognitoSession.current,
             replyQuote: activeQuote || undefined,
-            ref: activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex } : undefined,
+            ref: activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex, card: incHistory.find((turn) => turn.id === activeRefine.sourceTurnId)?.card } : undefined,
             action: activeRefine ? "refine" : undefined,
           },
           {
@@ -692,8 +814,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       }
 
       // Regular: candidate IDs for safe retry + immediate optimistic bubble
-      const threadId = params?.overrideThreadId || routeThreadId || candidateIds.current?.threadId || newThreadId();
-      const turnId = candidateIds.current?.turnId || newTurnId();
+      const threadId = params?.overrideThreadId || activeThread?.id || routeThreadId || candidateIds.current?.threadId || newThreadId();
+      const turnId = newTurnId();
       candidateIds.current = { threadId, turnId };
       activeThreadIdRef.current = threadId;
       activeSendInfoRef.current = { threadId, turnId, isIncognito: false };
@@ -730,6 +852,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         const title = text.trim() ? text.split("\n")[0].trim().slice(0, 56) || "New chat" : "New chat";
         try {
           const created = await createThread({ id: threadId, title, initialText: text });
+          if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
           setActiveThread(created.thread);
         } catch {
           setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: "upstream", pendingUpload: localAttachments } : x)));
@@ -750,6 +873,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         setPendingStatusCode("uploading");
         try {
           keys = await uploadChatImages(threadId, turnId, localAttachments.map((a) => ({ id: a.id, data: a.data, mimeType: a.mimeType })));
+          if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
           setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, attachments: keys, pendingUpload: undefined } : x)));
         } catch {
           setPreparing(false);
@@ -774,7 +898,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         }
       }
 
-      await sendChatTurn(
+      if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
+      await streamTurn(
         { mode: "regular", threadId, turnId, text, attachmentKeys: keys, ref: refPayload, replyQuote: activeQuote || undefined, action: actionPayload },
         {
           signal: ctrl.signal,
@@ -798,6 +923,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               }
               return p.map((x) => (x.localKey === turnId ? { ...x, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? x.replyQuote, assistantText: turn.assistantText || "", card: turn.card, status: "complete", attempt: turn.attempt, pendingUpload: undefined } : x));
             });
+            setSkippedNote(turn.memoryNotice || null);
             if (updatedTitle) {
               applyThreadTitle(threadId, updatedTitle);
             }
@@ -829,6 +955,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         }
       );
     } catch {
+      if (turnAbortRef.current !== ctrl) return;
       const aborted = ctrl.signal.aborted;
       turnAbortRef.current = null;
       activeSendInfoRef.current = null;
@@ -840,6 +967,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         setTurns((p) => p.map((x) => (x.status === "pending" ? { ...x, status: "failed", failedCode: "aborted" } : x)));
         setAnnounce("Stopped.");
       } else {
+        setTurns((p) => p.map((x) => (x.status === "pending" ? { ...x, status: "failed", failedCode: "upstream" } : x)));
         setAnnounce("Couldn’t finish that reply.");
       }
     }
@@ -871,13 +999,15 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (sending || preparing) return;
     setEditingTurnKey(null);
     setEditingDraft("");
+    for (const removed of turns.slice(idx)) backgroundStreamsRef.current.get(removed.localKey)?.abort();
     const r2Keys = turn.attachments.filter((a) => a.startsWith("r2:") || a.startsWith("chat/"));
     if (isIncognito) {
       setTurns((p) => p.slice(0, idx));
       await executeSend({
         overrideText: nextText,
-        overrideAttachments: [],
+        overrideAttachments: turn.localImages || [],
         overrideQuote: turn.replyQuote || null,
+        priorTurns: turns.slice(0, idx),
         clearComposer: false,
       });
       return;
@@ -902,10 +1032,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   };
 
   const retryTurn = async (turn: UiTurn) => {
+    if (sending || preparing || activeSendInfoRef.current) return;
     const latestFailed = turns.at(-1);
-    if (latestFailed?.status === "failed" && latestFailed.localKey === turn.localKey && !isIncognito) {
-      const tid = activeThreadId;
-      if (!tid) return;
+    if (!isIncognito && (turn.status === "draft_failed" || (latestFailed?.status === "failed" && latestFailed.localKey === turn.localKey))) {
+      const tid = turn.threadId || activeThreadId;
+      if (!tid || sending || activeSendInfoRef.current) return;
       const ctrl = new AbortController();
       turnAbortRef.current?.abort();
       turnAbortRef.current = ctrl;
@@ -915,6 +1046,21 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending" } : x)));
       setPendingTurnId(turn.id);
 
+      try {
+        if (!activeThread) {
+          const created = await createThread({ id: tid, title: turn.userText.slice(0, 56) || "New chat" });
+          if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
+          setActiveThread(created.thread);
+          activeThreadIdRef.current = tid;
+        }
+      } catch {
+        turnAbortRef.current = null;
+        activeSendInfoRef.current = null;
+        setSending(false);
+        setPendingTurnId(null);
+        setTurns((p) => p.map((x) => x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: "upstream" } : x));
+        return;
+      }
       let keys = turn.attachments.filter((a) => a.startsWith("r2:") || a.startsWith("chat/"));
       if (turn.pendingUpload?.length) {
         setPreparing(true);
@@ -936,10 +1082,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
       setPendingStatusCode("thinking");
       try {
-        await sendChatTurn(
+        await streamTurn(
           { mode: "regular", threadId: tid, turnId: turn.id, text: turn.userText, attachmentKeys: keys, ref: turn.ref, replyQuote: turn.replyQuote, action: turn.action },
           {
             signal: ctrl.signal,
+            onAccepted: () => {
+              if (!routeThreadId) {
+                createdInViewRef.current = tid;
+                navigate(`/chat/${tid}`, { replace: true });
+              }
+            },
             onStatus: (c) => { if (activeThreadIdRef.current !== tid) return; setPendingStatusCode(c); },
             onDelta: (t) => { if (activeThreadIdRef.current !== tid) return; setPendingText((p) => p + t); },
             onDone: (done, updatedTitle) => {
@@ -947,6 +1099,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
               setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: done.assistantText || "", card: done.card, status: "complete", pendingUpload: undefined } : x)));
+              setSkippedNote(done.memoryNotice || null);
               if (updatedTitle) {
                 applyThreadTitle(tid, updatedTitle);
               }
@@ -960,6 +1113,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               if (activeThreadIdRef.current !== tid) return;
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
+              if (code === "active") {
+                setSending(false);
+                setPendingStatusCode("checking");
+                return;
+              }
               setSending(false); setPendingText(""); setPendingTurnId(null);
               setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: code } : x)));
               setAnnounce(message);
@@ -972,6 +1130,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         setSending(false); setPendingText(""); setPendingTurnId(null);
         setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: ctrl.signal.aborted ? "aborted" : "upstream" } : x)));
       }
+    } else if (isIncognito && (turn.status === "draft_failed" || latestFailed?.localKey === turn.localKey)) {
+      const priorTurns = turns.slice(0, turns.findIndex((existing) => existing.localKey === turn.localKey));
+      await executeSend({ overrideText: turn.userText, overrideTurnKey: turn.localKey, overrideRefine: turn.ref, priorTurns, clearComposer: false,
+        overrideAttachments: turn.localImages || [],
+        overrideQuote: turn.replyQuote || null });
     } else {
       if (!draft) setDraft(turn.userText);
       textareaRef.current?.focus();
@@ -996,6 +1159,81 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setTurns((p) => p.map((x) => (x.localKey === pendingTurnId ? { ...x, status: "failed", failedCode: "upstream" } : x)));
       setPendingText(""); setSending(false); setPendingTurnId(null);
     }
+  };
+
+  useEffect(() => {
+    if (isIncognito || loadingThread || !activeThreadId || turnAbortRef.current) return;
+    const pending = turns.find((turn) => turn.status === "pending");
+    if (!pending) return;
+    let alive = true;
+    const check = async () => {
+      try {
+        const saved = await reconcileTurn(activeThreadId, pending.id);
+        if (!alive || !saved) return;
+        if (saved.status !== "pending") {
+          setTurns((previous) => previous.map((turn) => turn.id === pending.id
+            ? { ...turn, ...saved, status: saved.status === "expired" ? "failed" : saved.status } : turn));
+          setSending(false);
+          setPendingTurnId(null);
+          setPendingText("");
+        }
+      } catch { /* A later poll recovers temporary network failures. */ }
+    };
+    setSending(true);
+    setPendingTurnId(pending.id);
+    setPendingStatusCode("checking");
+    void check();
+    const timer = window.setInterval(check, 3000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [turns, isIncognito, loadingThread, activeThreadId, sending]);
+
+  const recoveringDraftIds = turns.filter((turn) => turn.status === "drafting" && !backgroundStreamsRef.current.has(turn.localKey)).map((turn) => turn.id).join(",");
+  useEffect(() => {
+    if (isIncognito || !activeThreadId || !recoveringDraftIds) return;
+    let alive = true;
+    const check = async () => {
+      await Promise.all(recoveringDraftIds.split(",").map(async (id) => {
+        try {
+          const saved = await reconcileTurn(activeThreadId, id);
+          if (!alive || !saved) return;
+          setTurns((previous) => previous.map((turn) => turn.id === id ? { ...turn, ...saved, localKey: turn.localKey } : turn));
+        } catch { /* Retry the persisted state on the next poll. */ }
+      }));
+    };
+    void check();
+    const timer = window.setInterval(check, 3000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [recoveringDraftIds, isIncognito, activeThreadId]);
+
+  const cancelDraft = async (turn: UiTurn) => {
+    try {
+      if (!isIncognito && activeThreadId) await abortTurn(activeThreadId, turn.id);
+      backgroundStreamsRef.current.get(turn.localKey)?.abort();
+      backgroundStreamsRef.current.delete(turn.localKey);
+      setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? { ...existing, status: "draft_failed", failedCode: "aborted" } : existing));
+      if (!isIncognito && activeThreadId) {
+        const saved = await reconcileTurn(activeThreadId, turn.id);
+        if (saved) setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? { ...existing, ...saved, localKey: existing.localKey, failedCode: saved.status === "complete" ? undefined : "aborted" } : existing));
+      }
+    } catch { setSkippedNote("Couldn’t stop those options. Try again."); }
+  };
+
+  const loadOlderMessages = async () => {
+    const tid = activeThreadId;
+    if (!tid || !turnsCursor || olderLoadRef.current) return;
+    olderLoadRef.current = true;
+    setLoadingOlder(true);
+    const height = scrollRef.current?.scrollHeight || 0;
+    const top = scrollRef.current?.scrollTop || 0;
+    try {
+      const result = await getThread(tid, { cursor: turnsCursor });
+      if (activeThreadIdRef.current !== tid) return;
+      followRef.current = false;
+      setTurns((previous) => [...(result.turns || []).filter((turn) => !previous.some((existing) => existing.id === turn.id)).map((turn) => ({ ...turn, status: turn.status === "expired" ? "failed" : turn.status, localKey: turn.id })), ...previous]);
+      setTurnsCursor(result.nextCursor || null);
+      requestAnimationFrame(() => { if (scrollRef.current && activeThreadIdRef.current === tid) scrollRef.current.scrollTop = top + scrollRef.current.scrollHeight - height; });
+    } catch { if (activeThreadIdRef.current === tid) setSkippedNote("Couldn’t load older messages. Try again."); }
+    finally { if (activeThreadIdRef.current === tid) { olderLoadRef.current = false; setLoadingOlder(false); } }
   };
 
   const title = useMemo(() => {
@@ -1178,7 +1416,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               <div style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid #E8E0D4", padding: 20, textAlign: "center" }}>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>{threadError}</p>
                 <div className="flex gap-2 justify-center mt-3">
-                  <button type="button" onClick={() => window.location.reload()} className="cursor-pointer" style={{ height: 44, padding: "0 18px", borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Retry</button>
+                  <button type="button" onClick={() => { createdInViewRef.current = null; setThreadReload((value) => value + 1); }} className="cursor-pointer" style={{ height: 44, padding: "0 18px", borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Retry</button>
                   <button type="button" onClick={() => navigate("/chat")} className="cursor-pointer" style={{ height: 44, padding: "0 18px", borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Back to chats</button>
                 </div>
               </div>
@@ -1203,8 +1441,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             ) : (
               <div>
                 {turnsCursor && (
-                  <button type="button" onClick={() => activeThreadId && getThread(activeThreadId, { cursor: turnsCursor }).then((r) => { setTurns((p) => [...(r.turns || []).map((t) => ({ ...t, localKey: t.id })), ...p]); setTurnsCursor(r.nextCursor || null); })} className="cursor-pointer w-full mb-3 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
-                    Load older messages
+                  <button type="button" onClick={() => void loadOlderMessages()} disabled={loadingOlder} className="cursor-pointer w-full mb-3 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
+                    {loadingOlder ? "Loading…" : "Load older messages"}
                   </button>
                 )}
                 {turns.map((t, turnIdx) => {
@@ -1355,7 +1593,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                               </div>
                               <div
                                 onClick={(e) => { e.stopPropagation(); setSelectedUserKey((cur) => (cur === t.localKey ? null : t.localKey)); }}
-                                style={{ maxWidth: "85%", width: "fit-content", backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere", cursor: "pointer" }}
+                                style={{ maxWidth: "100%", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere", cursor: "pointer" }}
                               >
                                 {t.replyQuote && (
                                   <div
@@ -1393,20 +1631,25 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                           </div>
                         </SwipeReplyWrap>
                       )}
-                      {t.status === "failed" ? (
+                      {t.status === "failed" || t.status === "draft_failed" ? (
                         <div style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 16, padding: "12px 14px", maxWidth: "85%" }}>
+                          {t.status === "draft_failed" && t.assistantText && <p style={{ whiteSpace: "pre-wrap", marginBottom: 12 }}>{t.assistantText}</p>}
                           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
                             {t.failedCode === "allowance"
                               ? "Chat is at its usage limit. Try again later."
                               : t.failedCode === "aborted"
                                 ? "Stopped."
+                                 : t.failedCode === "timeout"
+                                  ? "That reply took too long. Try again."
+                                : t.failedCode === "interrupted"
+                                  ? "Connection interrupted. Retry to recover your reply."
                                 : t.failedCode === "upload"
                                   ? "Couldn’t upload those images."
                                   : "Couldn’t finish that reply."}
                           </p>
                           <div className="flex gap-2 mt-2">
-                            {turns[turns.length - 1]?.localKey === t.localKey ? (
-                              <button type="button" onClick={() => void retryTurn(t)} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>Retry</button>
+                            {t.status === "draft_failed" || turns[turns.length - 1]?.localKey === t.localKey ? (
+                              <button type="button" onClick={() => void retryTurn(t)} disabled={sending || turns.some((turn) => turn.status === "drafting")} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>Retry</button>
                             ) : (
                               <button type="button" onClick={() => void retryTurn(t)} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>Send again</button>
                             )}
@@ -1415,7 +1658,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       ) : (() => {
                         const isThisTurnPending = Boolean(pendingTurnId) && (t.localKey === pendingTurnId || t.id === pendingTurnId);
                         const displayAssistantText = isThisTurnPending ? (pendingText || t.assistantText) : t.assistantText;
-                        const whisper = isThisTurnPending ? statusWhisperFor(pendingStatusCode) : null;
+                        const statusLabel = statusWhisperFor(pendingStatusCode);
+                        const whisper = isThisTurnPending ? (waitingSeconds >= 20 ? `${statusLabel || "Still thinking…"} · ${waitingSeconds}s` : statusLabel) : null;
                         return (
                           <div style={{ maxWidth: "65ch" }} aria-busy={isThisTurnPending && sending ? true : undefined}>
                             {displayAssistantText ? (
@@ -1460,6 +1704,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 Check again
                               </button>
                             )}
+                            {t.status === "drafting" && <DraftProgress startedAt={t.draftStartedAt} onCancel={() => void cancelDraft(t)} />}
                             {t.card ? (
                               <ChatReplyCard
                                 turnId={t.id}
@@ -1547,7 +1792,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           </div>
 
           <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "8px 24px calc(8px + env(safe-area-inset-bottom))" : "8px 16px calc(8px + env(safe-area-inset-bottom))" }}>
-            <ChatComposer
+            <ChatComposer key={draftBucketKey}
               draft={draft}
               onDraftChange={setDraft}
               attachments={attachments}
@@ -2046,3 +2291,23 @@ export function useSignOutClear() {
   return signOut;
 }
 void useSignOutClear;
+
+
+function DraftProgress({ startedAt, onCancel }: { startedAt?: number; onCancel: () => void }) {
+  const start = useRef(startedAt || Date.now());
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - start.current) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div style={{ marginTop: 10, padding: "12px 14px", border: "1px solid #E8E0D4", borderRadius: 16, backgroundColor: "#FDFAF5" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <TypingDots label="Generating reply options" />
+        <span style={{ fontSize: 13 }}>Writing your options{elapsed >= 10 ? ` · ${elapsed}s` : "…"}</span>
+        <button type="button" onClick={onCancel} style={{ marginLeft: "auto", border: "none", background: "transparent", padding: "8px 10px", cursor: "pointer", color: "#A8401C" }}>Cancel options</button>
+      </div>
+      <p style={{ marginTop: 5, fontSize: 12, color: "rgba(26,18,8,0.55)" }}>You can keep chatting while these generate.</p>
+    </div>
+  );
+}

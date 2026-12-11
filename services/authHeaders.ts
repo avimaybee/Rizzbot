@@ -1,4 +1,28 @@
-import { getFirebaseToken } from "./firebaseService";
+import { getCurrentUser, getFirebaseToken } from "./firebaseService";
+
+/** Retry an expired credential once. Account changes invalidate the whole request. */
+export async function authenticatedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const uid = getCurrentUser()?.uid;
+  const token = await getFirebaseToken();
+  const request = input instanceof Request ? input.clone() : input;
+  const send = (credential: string | null) => {
+    if (getCurrentUser()?.uid !== uid) throw new Error("account_changed");
+    const headers = new Headers(input instanceof Request ? input.headers : undefined);
+    new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
+    if (credential) headers.set("Authorization", `Bearer ${credential}`);
+    return fetch(request instanceof Request ? request.clone() : request, { ...init, headers });
+  };
+  let response = await send(token);
+  if (response.status === 401 && token && getCurrentUser()?.uid === uid && !init?.signal?.aborted) {
+    const refreshed = await getFirebaseToken(true);
+    if (refreshed) {
+      await response.body?.cancel();
+      response = await send(refreshed);
+    }
+  }
+  if (getCurrentUser()?.uid !== uid) throw new Error("account_changed");
+  return response;
+}
 
 /** Single source for authenticated JSON fetch headers. Replaces the
  *  copy-pasted `token ? { Authorization } : {}` blocks across services. */

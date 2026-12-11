@@ -90,6 +90,7 @@ export async function onRequest(context: { env: any; request: Request; data?: an
       for (let i = 0; i < bin.length; i++) audioBytes[i] = bin.charCodeAt(i);
     }
 
+    if (audioBytes && audioBytes.length > MAX_AUDIO_BYTES) return new Response(JSON.stringify({ error: "Audio recording is too large (max 25MB)" }), { status: 413, headers: corsHeaders });
     if (!audioBytes || audioBytes.length < 32) {
       return new Response(JSON.stringify({ error: "No speech detected in recording." }), { status: 400, headers: corsHeaders });
     }

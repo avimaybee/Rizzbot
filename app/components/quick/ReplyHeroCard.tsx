@@ -1,6 +1,7 @@
-import type React from "react";
+import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";
-import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, Plus, Reply, ThumbsDown, ThumbsUp } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, Plus, Reply, MoreHorizontal, ThumbsDown, ThumbsUp } from "lucide-react";
 import type { SuggestionOption } from "../../../types";
 
 interface ReplyHeroCardProps {
@@ -23,8 +24,7 @@ interface ReplyHeroCardProps {
   copiedAll?: boolean;
   /** Hide the internal full-width Copy All bar when the parent card provides its own footer actions. */
   hideCopyAllBar?: boolean;
-  /** Rate a single bubble. Rendered as tiny quiet thumbs on each bubble,
-      since picks are made bubble-by-bubble across tones. */
+  /** Rate a single bubble from its action menu. */
   onFeedback?: (rating: "helpful" | "off", bubbleIndex: number) => void;
   feedbackVotes?: Record<string, "helpful" | "off">;
   /** Toggle a bubble into the picked-lines tray. */
@@ -56,6 +56,48 @@ export function ReplyHeroCard({
   pickedKeys,
   onQuoteBubble,
 }: ReplyHeroCardProps) {
+  const [menu, setMenu] = useState<{ index: number; left: number; top: number } | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuId = useId();
+  const hasLineActions = Boolean(onFeedback || onTogglePick || onQuoteBubble);
+
+  useEffect(() => { setMenu(null); }, [activeTone, cursor]);
+  useEffect(() => {
+    if (!menu) return;
+    menuRef.current?.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+    const outside = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node) && !triggerRef.current?.contains(event.target as Node)) setMenu(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" || event.key === "Tab") { setMenu(null); triggerRef.current?.focus({ preventScroll: true }); }
+    };
+    const close = () => setMenu(null);
+    const scroll = (event: Event) => { if (!(event.target instanceof Node) || !menuRef.current?.contains(event.target)) setMenu(null); };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    window.addEventListener("resize", close);
+    window.addEventListener("wheel", scroll, { capture: true, passive: true });
+    window.addEventListener("touchmove", scroll, { capture: true, passive: true });
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("wheel", scroll, true);
+      window.removeEventListener("touchmove", scroll, true);
+    };
+  }, [menu]);
+
+  const openMenu = (index: number, event: MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (menu?.index === index) { setMenu(null); return; }
+    triggerRef.current = event.currentTarget;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const height = 52 + (onQuoteBubble ? 40 : 0) + (onTogglePick ? 40 : 0) + (onFeedback ? 89 : 0);
+    setMenu({ index, left: Math.max(8, Math.min(rect.right - 196, window.innerWidth - 204)),
+      top: Math.max(8, rect.bottom + height + 8 <= window.innerHeight ? rect.bottom + 6 : rect.top - height - 6) });
+  };
+
   const effectiveOption = selectedOption ?? (options && typeof selectedIndex === 'number' ? options[selectedIndex] : null);
   const effectiveCount = options ? options.length : optionCount;
 
@@ -176,9 +218,10 @@ export function ReplyHeroCard({
               <div className="space-y-2.5">
                 {bubbles.map((bubble, idx) => {
                   const replyKey = `bubble-${activeTone}-${cursor}-${idx}`;
-                  const isCopied = copiedKey === replyKey;
+                  const isCopied = copiedKey === replyKey || (bubbles.length === 1 && isAllCopied);
                   const voteKey = `fb-${activeTone}-${cursor}-${idx}`;
                   const vote = feedbackVotes?.[voteKey];
+                  const isPicked = Boolean(pickedKeys?.[`pick-${activeTone}-${cursor}-${idx}`]);
                   return (
                     <div key={idx}>
                       {bubble.replyTo && (
@@ -187,112 +230,61 @@ export function ReplyHeroCard({
                           <span className="truncate italic" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12 }}>&quot;{bubble.replyTo}&quot;</span>
                         </div>
                       )}
-                      <div className="flex items-center justify-end gap-1">
-                        {(onFeedback || onTogglePick || onQuoteBubble) && (
-                          <div className="flex flex-col items-center gap-0.5 shrink-0" aria-label={`Rate bubble ${idx + 1}`}>
-                            {onQuoteBubble && (
-                              <button
-                                type="button"
-                                onClick={() => onQuoteBubble(bubble.text, idx)}
-                                aria-label={`Quote bubble ${idx + 1} to Kai`}
-                                title="Quote in chat"
-                                className="cursor-pointer flex items-center justify-center transition-colors hover:bg-[#F5E8E0]"
-                                style={{
-                                  width: 28,
-                                  height: 28,
-                                  borderRadius: 8,
-                                  border: "none",
-                                  background: "none",
-                                  color: "rgba(200,82,42,0.72)",
-                                }}
-                              >
-                                <Reply size={13} strokeWidth={2.2} />
-                              </button>
-                            )}
-                            {onTogglePick && (() => {
-                              const pickKey = `pick-${activeTone}-${cursor}-${idx}`;
-                              const isPicked = Boolean(pickedKeys?.[pickKey]);
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() => onTogglePick(idx, bubble.text)}
-                                  aria-label={isPicked ? `Remove bubble ${idx + 1} from picked lines` : `Pick bubble ${idx + 1}`}
-                                  title={isPicked ? "Picked — tap to remove" : "Pick this line"}
-                                  className="cursor-pointer flex items-center justify-center"
-                                  style={{
-                                    width: 30,
-                                    height: 30,
-                                    borderRadius: 8,
-                                    border: "none",
-                                    background: "none",
-                                    color: isPicked ? "#C8522A" : "rgba(26,18,8,0.28)",
-                                    opacity: isPicked ? 1 : 0.55,
-                                  }}
-                                >
-                                  <Plus size={14} strokeWidth={2.5} />
-                                </button>
-                              );
-                            })()}
-                            {onFeedback && (
-                              <button
-                                type="button"
-                                onClick={() => onFeedback("helpful", idx)}
-                                aria-label={`Bubble ${idx + 1} was helpful`}
-                                title="Helpful"
-                                className="cursor-pointer flex items-center justify-center"
-                                style={{
-                                  width: 30,
-                                  height: 30,
-                                  borderRadius: 8,
-                                  border: "none",
-                                  background: "none",
-                                  color: vote === "helpful" ? "#58745A" : "rgba(26,18,8,0.28)",
-                                  opacity: vote === "helpful" ? 1 : 0.55,
-                                }}
-                              >
-                                <ThumbsUp size={13} strokeWidth={2} fill={vote === "helpful" ? "#58745A" : "none"} />
-                              </button>
-                            )}
-                            {onFeedback && (
-                              <button
-                                type="button"
-                                onClick={() => onFeedback("off", idx)}
-                                aria-label={`Bubble ${idx + 1} was off`}
-                                title="Off"
-                                className="cursor-pointer flex items-center justify-center"
-                                style={{
-                                  width: 30,
-                                  height: 30,
-                                  borderRadius: 8,
-                                  border: "none",
-                                  background: "none",
-                                  color: vote === "off" ? "#A8401C" : "rgba(26,18,8,0.28)",
-                                  opacity: vote === "off" ? 1 : 0.55,
-                                }}
-                              >
-                                <ThumbsDown size={13} strokeWidth={2} fill={vote === "off" ? "#A8401C" : "none"} />
-                              </button>
-                            )}
-                          </div>
-                        )}
-                        <button
-                          onClick={() => (bubbles.length > 1 ? handleBubbleCopy(bubble.text, idx) : handleCopyAll())}
-                          className="cursor-pointer fade-press"
-                          style={{ maxWidth: "88%", border: "none", background: "none", padding: 0, textAlign: "left" }}
-                          aria-label={bubbles.length > 1 ? `Copy bubble ${idx + 1}` : "Copy this reply"}
-                        >
-                          <div
-                            className="flex items-start gap-2"
-                            style={{ backgroundColor: isCopied ? "#EAF0EA" : "#F5E8E0", borderRadius: 12, borderTopRightRadius: 4, padding: "10px 14px", transition: "background-color 0.15s ease" }}
+                      <div className="reply-line">
+                        <div className="reply-line-shell" data-copied={isCopied}>
+                          <button
+                            type="button"
+                            onClick={() => (bubbles.length > 1 ? handleBubbleCopy(bubble.text, idx) : handleCopyAll())}
+                            className="reply-line-copy"
+                            aria-label={bubbles.length > 1 ? `Copy bubble ${idx + 1}` : "Copy this reply"}
+                            title={isCopied ? "Copied" : "Copy reply"}
                           >
-                            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, color: "#1A1208", lineHeight: 1.45, flex: 1 }}>
-                              {bubble.text}
-                            </p>
-                            <span style={{ marginTop: 2, flexShrink: 0, color: isCopied ? "#58745A" : "rgba(200,82,42,0.55)" }}>
-                              {isCopied ? <Check size={16} strokeWidth={2.5} /> : <Copy size={14} strokeWidth={2} />}
-                            </span>
-                          </div>
-                        </button>
+                            <span className="reply-line-text">{bubble.text}</span>
+                            {(isCopied || !hasLineActions) && <span className="reply-line-copy-icon" aria-hidden="true">
+                              {isCopied ? <Check size={16} strokeWidth={2.5} /> : <Copy size={15} strokeWidth={1.8} />}
+                            </span>}
+                          </button>
+                          {hasLineActions && <button
+                            type="button"
+                            className="reply-line-more"
+                            aria-label={`Actions for reply line ${idx + 1}`}
+                            aria-haspopup="menu"
+                            aria-expanded={menu?.index === idx}
+                            aria-controls={menu?.index === idx ? menuId : undefined}
+                            onClick={(event) => openMenu(idx, event)}
+                          ><MoreHorizontal size={17} strokeWidth={1.8} /></button>}
+                        </div>
+                        {menu?.index === idx && createPortal(
+                          <div ref={menuRef} id={menuId} className="reply-line-menu" role="menu"
+                            aria-label={`Actions for reply line ${idx + 1}`}
+                            style={{ left: menu.left, top: menu.top }}
+                            onKeyDown={(event) => {
+                              if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+                              event.preventDefault();
+                              const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button"));
+                              const current = items.indexOf(document.activeElement as HTMLButtonElement);
+                              const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+                              items[next]?.focus();
+                            }}>
+                            <button type="button" role="menuitem" onClick={() => { setMenu(null); bubbles.length > 1 ? handleBubbleCopy(bubble.text, idx) : handleCopyAll(); }}>
+                              <Copy size={15} /> <span>Copy</span>
+                            </button>
+                            {onQuoteBubble && <button type="button" role="menuitem" onClick={() => { setMenu(null); onQuoteBubble(bubble.text, idx); }}>
+                              <Reply size={15} /> <span>Reply to Kai</span>
+                            </button>}
+                            {onTogglePick && <button type="button" role="menuitemcheckbox" aria-checked={isPicked} onClick={() => { setMenu(null); onTogglePick(idx, bubble.text); }}>
+                              {isPicked ? <Check size={15} /> : <Plus size={15} />} <span>{isPicked ? "Remove from picked" : "Pick line"}</span>
+                            </button>}
+                            {onFeedback && <div className="reply-line-menu-feedback">
+                              <button type="button" role="menuitemcheckbox" aria-checked={vote === "helpful"} onClick={() => { setMenu(null); onFeedback("helpful", idx); }}>
+                                <ThumbsUp size={15} /> <span>Helpful</span>
+                              </button>
+                              <button type="button" role="menuitemcheckbox" aria-checked={vote === "off"} onClick={() => { setMenu(null); onFeedback("off", idx); }}>
+                                <ThumbsDown size={15} /> <span>Off</span>
+                              </button>
+                            </div>}
+                          </div>, document.body
+                        )}
                       </div>
                     </div>
                   );

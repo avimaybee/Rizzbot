@@ -122,6 +122,8 @@ export async function onRequest(context: any) {
         }
       }
 
+      if (body.user_anon_id && body.user_anon_id !== verifiedUid) return new Response(JSON.stringify({ error: 'Forbidden' }), { status: 403, headers: corsHeaders });
+      const clientRequestId = typeof body.client_request_id === 'string' ? body.client_request_id.slice(0, 128) : null;
       const result = typeof body.result === 'string' ? body.result : JSON.stringify(body.result || {});
 
       // Extract metadata for quick display
@@ -132,10 +134,11 @@ export async function onRequest(context: any) {
       const messageCount = body.message_count ?? 0;
 
       const run = await db.prepare(
-        'INSERT INTO sessions (user_id, result, mode, persona_name, headline, ghost_risk, message_count) VALUES (?, ?, ?, ?, ?, ?, ?)'
-      ).bind(dbUserId, result, mode, personaName, headline, ghostRisk, messageCount).run();
+        'INSERT INTO sessions (user_id, result, mode, persona_name, headline, ghost_risk, message_count, client_request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, client_request_id) DO NOTHING'
+      ).bind(dbUserId, result, mode, personaName, headline, ghostRisk, messageCount, clientRequestId).run();
+      const saved = clientRequestId ? await db.prepare("SELECT id FROM sessions WHERE user_id=? AND client_request_id=?").bind(dbUserId, clientRequestId).first() : null;
 
-      return new Response(JSON.stringify({ success: run.success, lastInsertId: run.meta?.last_row_id || run.meta?.last_rowid }), {
+      return new Response(JSON.stringify({ success: run.success, lastInsertId: saved?.id || run.meta?.last_row_id || run.meta?.last_rowid }), {
         headers: corsHeaders,
       });
     }

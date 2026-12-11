@@ -67,7 +67,7 @@ export async function onRequest(context: any) {
 
       // Always fetch for the verified user
       const profile = await db
-        .prepare('SELECT * FROM style_profiles WHERE user_id = ? ORDER BY created_at DESC LIMIT 1')
+        .prepare('SELECT * FROM style_profiles WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1')
         .bind(dbUserId)
         .first();
 
@@ -146,7 +146,7 @@ export async function onRequest(context: any) {
         )
         .run();
 
-      return new Response(JSON.stringify({ success: true, id: result?.meta?.last_rowid }), {
+      return new Response(JSON.stringify({ success: true, id: result?.meta?.last_row_id ?? result?.meta?.last_rowid }), {
         headers: corsHeaders,
       });
     }

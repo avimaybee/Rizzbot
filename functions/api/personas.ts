@@ -134,7 +134,7 @@ export async function onRequest(context: any) {
         )
         .run();
 
-      return new Response(JSON.stringify({ success: true, id: result?.meta?.last_rowid }), {
+      return new Response(JSON.stringify({ success: true, id: result?.meta?.last_row_id ?? result?.meta?.last_rowid }), {
         headers: corsHeaders,
       });
     }

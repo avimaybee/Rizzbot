@@ -1,3 +1,4 @@
+import { CHAT_STALE_AFTER_MS } from "./chatTiming";
 import { ensureAppSchema } from "../api/schema";
 
 export function resolveChatDb(env: any): any {
@@ -13,6 +14,20 @@ export function resolveChatDb(env: any): any {
 
 export function utcNowIso(): string {
   return new Date().toISOString();
+}
+
+export async function deleteChatMedia(bucket: any, uid: string, threadId: string): Promise<void> {
+  if (!bucket) return;
+  let cursor: string | undefined;
+  for (let page = 0; page < 25; page++) {
+    const listed = await bucket.list({ prefix: `chat/${uid}/${threadId}/`, limit: 500, cursor });
+    const keys = (listed.objects || []).map((object: any) => object.key);
+    if (keys.length) await bucket.delete(keys);
+    if (!listed.truncated) return;
+    if (!listed.cursor) throw new Error("Media listing did not return a continuation cursor");
+    cursor = listed.cursor;
+  }
+  throw new Error("Media cleanup needs another attempt");
 }
 
 export async function ensureChatSchema(db: any): Promise<void> {
@@ -32,7 +47,7 @@ export function checkChatAllowlist(env: { CHAT_ALLOWLIST?: string }, uid: string
 }
 
 export function isUuidLike(v: unknown): boolean {
-  return typeof v === "string" && v.trim().length >= 8 && v.trim().length <= 128;
+  return typeof v === "string" && /^[a-zA-Z0-9_-]{8,128}$/.test(v.trim());
 }
 
 export function trimTitle(v: unknown): string | null {
@@ -128,20 +143,20 @@ export function notFound(): Response {
 }
 
 export async function expireStalePending(db: any, threadId: string, nowMs: number): Promise<void> {
-  const cutoff = new Date(nowMs - 105_000).toISOString();
+  const cutoff = new Date(nowMs - CHAT_STALE_AFTER_MS).toISOString();
   try {
     await db
-      .prepare(`UPDATE chat_turns SET status='expired' WHERE thread_id=? AND status='pending' AND started_at < ?`)
+      .prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'expired' END WHERE thread_id=? AND status IN ('pending','drafting') AND started_at < ?`)
       .bind(threadId, cutoff)
       .run();
   } catch { /* ignore */ }
 }
 
 export async function expireStalePendingForUser(db: any, uid: string, nowMs: number): Promise<void> {
-  const cutoff = new Date(nowMs - 105_000).toISOString();
+  const cutoff = new Date(nowMs - CHAT_STALE_AFTER_MS).toISOString();
   try {
     await db
-      .prepare(`UPDATE chat_turns SET status='expired' WHERE uid=? AND status='pending' AND started_at < ?`)
+      .prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'expired' END WHERE uid=? AND status IN ('pending','drafting') AND started_at < ?`)
       .bind(uid, cutoff)
       .run();
   } catch { /* ignore */ }

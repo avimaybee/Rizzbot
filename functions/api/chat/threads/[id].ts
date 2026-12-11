@@ -1,6 +1,7 @@
 import { corsHeadersFor } from "../../../lib/cors";
 import {
   checkChatAllowlist,
+  deleteChatMedia,
   ensureChatSchema,
   expireStalePending,
   notFound,
@@ -117,7 +118,7 @@ export async function onRequest(context: any) {
     const turnId = typeof body?.turnId === "string" ? body.turnId.trim() : "";
 
     if (action === "abort_pending" && turnId) {
-      await db.prepare(`UPDATE chat_turns SET status='failed' WHERE id=? AND thread_id=? AND uid=? AND status='pending'`).bind(turnId, threadId, uid).run().catch(() => {});
+      await db.prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND thread_id=? AND uid=? AND status IN ('pending','drafting')`).bind(turnId, threadId, uid).run().catch(() => {});
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: cors });
     }
 
@@ -129,25 +130,25 @@ export async function onRequest(context: any) {
         `SELECT id, attachments FROM chat_turns WHERE thread_id=? AND uid=? AND ((created_at > ?) OR (created_at = ? AND id >= ?))`
       ).bind(threadId, uid, anchor.created_at, anchor.created_at, anchor.id).all().catch(() => ({ results: [] }))).results || []) as any[];
 
-      const bucket = (env as any).RIZZBOT_MEDIA;
-      if (bucket && doomed.length) {
-        const keys: string[] = [];
-        for (const r of doomed) {
-          if (keepAnchorMedia && r.id === turnId) continue;
-          for (const k of parseAttachments(r.attachments)) {
-            const clean = k.startsWith("r2:") ? k.slice(3) : k;
-            if (clean.startsWith(`chat/${uid}/${threadId}/`)) keys.push(clean);
-          }
-        }
-        if (keys.length) {
-          await Promise.all(keys.map((k) => bucket.delete(k).catch(() => {})));
-        }
-      }
-
       await db.batch([
         db.prepare(`DELETE FROM chat_turns WHERE thread_id=? AND uid=? AND ((created_at > ?) OR (created_at = ? AND id >= ?))`).bind(threadId, uid, anchor.created_at, anchor.created_at, anchor.id),
         db.prepare(`UPDATE chat_threads SET updated_at=? WHERE id=? AND uid=?`).bind(utcNowIso(), threadId, uid),
       ]);
+      const bucket = env.RIZZBOT_MEDIA;
+      if (bucket && doomed.length) {
+        const cleanup = async () => {
+          const survivors = (await db.prepare(`SELECT attachments FROM chat_turns WHERE thread_id=? AND uid=?`).bind(threadId, uid).all()).results || [];
+          const retained = new Set<string>(survivors.flatMap((row: any) => parseAttachments(row.attachments).map((key) => key.replace(/^r2:/, ""))));
+          if (keepAnchorMedia) for (const key of parseAttachments(doomed.find((turn) => turn.id === turnId)?.attachments)) retained.add(key.replace(/^r2:/, ""));
+          const keys = [...new Set<string>(doomed.flatMap((turn) => parseAttachments(turn.attachments).map((key) => key.replace(/^r2:/, ""))))]
+            .filter((key) => key.startsWith(`chat/${uid}/${threadId}/`) && !retained.has(key));
+          if (keys.length) await bucket.delete(keys);
+        };
+        const job = cleanup().catch((error) => console.warn("[chat] Rewind media cleanup failed", String(error)));
+        if (context.waitUntil) context.waitUntil(job);
+        else await job;
+      }
+
       return new Response(JSON.stringify({ ok: true, deletedTurnIds: doomed.map((d) => d.id) }), { status: 200, headers: cors });
     }
 
@@ -158,26 +159,11 @@ export async function onRequest(context: any) {
     const now = utcNowIso();
     try {
       await db.prepare(`UPDATE chat_threads SET deleting_at=?, updated_at=? WHERE id=? AND uid=? AND deleting_at IS NULL`).bind(now, now, threadId, uid).run();
-    } catch { /* ignore */ }
-    // Best-effort R2 prefix delete
-    const bucket = (env as any).RIZZBOT_MEDIA;
-    const prefix = `chat/${uid}/${threadId}/`;
-    if (bucket) {
-      try {
-        let cursor: string | undefined = undefined;
-        for (let i = 0; i < 20; i++) {
-          const listed: any = await bucket.list({ prefix, limit: 500, cursor });
-          const objs: any[] = listed?.objects || [];
-          if (objs.length) {
-            await Promise.all(objs.map((o: any) => bucket.delete(o.key).catch(() => {})));
-          }
-          if (listed?.truncated && listed?.cursor) cursor = listed.cursor;
-          else break;
-        }
-      } catch (e: any) {
-        return new Response(JSON.stringify({ error: "unavailable", message: "Couldn’t finish deleting. Try again.", threadId }), { status: 503, headers: cors });
-      }
+    } catch {
+      return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
     }
+    try { await deleteChatMedia(env.RIZZBOT_MEDIA, uid, threadId); }
+    catch { return new Response(JSON.stringify({ error: "unavailable", message: "Couldn’t finish deleting. Try again." }), { status: 503, headers: cors }); }
     try {
       await db.batch([
         db.prepare(`DELETE FROM chat_turns WHERE thread_id=? AND uid=?`).bind(threadId, uid),

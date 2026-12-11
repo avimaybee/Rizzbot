@@ -84,7 +84,7 @@ const toOptimizedPreview = async (file: File): Promise<string> => {
 export function QuickModeScreen() {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const { authUser, userProfile, userId, applyLearnedProfile, runWellbeingCheck } = useAppContext();
+  const { authUser, userProfile, userId, appSettings, applyLearnedProfile, runWellbeingCheck } = useAppContext();
 
   const [showResults, setShowResults] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -111,6 +111,7 @@ export function QuickModeScreen() {
   const copyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const analysisAbortRef = useRef<AbortController | null>(null);
   const resultsTopRef = useRef<HTMLDivElement | null>(null);
   const [loadingElapsed, setLoadingElapsed] = useState(0);
   const [showDraftInput, setShowDraftInput] = useState(false);
@@ -155,6 +156,7 @@ export function QuickModeScreen() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      analysisAbortRef.current?.abort();
     };
   }, []);
 
@@ -228,12 +230,14 @@ export function QuickModeScreen() {
   };
 
   const handleAnalyze = async () => {
-    if (isLoading) return;
+    if (isLoading || analysisAbortRef.current) return;
     if (!theirMessage.trim() && screenshots.length === 0) {
       toast("Add a message or screenshot first", "error");
       return;
     }
 
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
     setIsLoading(true);
     setShowResults(false);
     setFeedbackVotes({});
@@ -252,6 +256,7 @@ export function QuickModeScreen() {
 
     try {
       const quickRequest: QuickAdviceRequest = {
+        signal: controller.signal,
         theirMessage: theirMessage.trim() || "Analyze the conversation screenshot",
         yourDraft: yourDraft.trim() || undefined,
         context,
@@ -284,7 +289,7 @@ export function QuickModeScreen() {
       runWellbeingCheck(); if (!(activeTone in toneMap)) setActiveTone("Real"); try { sessionStorage.removeItem("quick_screenshots"); if (authUser?.uid) sessionStorage.removeItem(`quick_screenshots_${authUser.uid}`); } catch {}
       haptics.success();
 
-      if (screenshots.length > 0) {
+      if (appSettings.autoLearnVoice && screenshots.length > 0) {
         const learnImages = screenshots.slice(0, 10).map((src) => {
           const m = src.match(/^data:([^;]+);base64,/);
           return {
@@ -302,77 +307,52 @@ export function QuickModeScreen() {
       }
 
       if (authUser?.uid) {
-        logSession(authUser.uid, "quick", undefined, derivedGhostRisk);
-        void recordActivity(authUser.uid).catch(() => {});
-        // Upload screenshots to R2 for durable history; fall back to inline data URLs offline
-        let storedImageRefs: string[] | undefined = undefined;
-        try {
-          if (screenshots.length > 0) {
-            const uploadable = screenshots.map((src) => {
-              const m = src.match(/^data:([^;]+);base64,/);
-              return {
-                mimeType: m ? m[1] : "image/webp",
-                data: src.includes(",") ? src.split(",")[1] : src,
-              };
-            });
-            storedImageRefs = await uploadQuickImagesToR2(uploadable);
+        void (async () => {
+          logSession(authUser.uid, "quick", undefined, derivedGhostRisk);
+          void recordActivity(authUser.uid).catch(() => {});
+          // Upload screenshots to R2 for durable history; fall back to inline data URLs offline
+          let storedImageRefs: string[] | undefined = undefined;
+          try {
+            if (screenshots.length > 0) {
+              const uploadable = screenshots.map((src) => {
+                const m = src.match(/^data:([^;]+);base64,/);
+                return {
+                  mimeType: m ? m[1] : "image/webp",
+                  data: src.includes(",") ? src.split(",")[1] : src,
+                };
+              });
+              storedImageRefs = await uploadQuickImagesToR2(uploadable);
+            }
+          } catch {
+            storedImageRefs = undefined;
           }
-        } catch {
-          storedImageRefs = undefined;
-        }
-        const historyScreenshots = storedImageRefs && storedImageRefs.length > 0 ? storedImageRefs : screenshots;
-        void createSession(
-          authUser.uid,
-          {
-            // Envelope v2: full normalized response nested under `response`.
-            // History must read suggestions/summary via `parsed.response`, never top-level.
+          const historyScreenshots = storedImageRefs && storedImageRefs.length > 0 ? storedImageRefs : screenshots;
+          const sessionResult = {
             v: 2,
-            request: {
-              screenshots: historyScreenshots,
-              theirMessage,
-              yourDraft,
-              context,
-            },
-            response,
-            vibeCheck: response.vibeCheck,
-            suggestions: response.suggestions,
-          },
-          {
-            mode: "quick",
+            request: { screenshots: historyScreenshots, theirMessage, yourDraft, context },
+            response, vibeCheck: response.vibeCheck, suggestions: response.suggestions,
+          };
+          const sessionOptions = {
+            client_request_id: crypto.randomUUID(), mode: "quick" as const,
             headline: response.summary || response.proTip || "Quick analysis",
             ghost_risk: derivedGhostRisk,
             message_count: response.extractedUnrepliedMessages?.length || 1,
-          }
-        ).catch((sessionErr) => {
-          console.error("Failed to save session:", sessionErr);
-          // Queue for retry on next load instead of silently losing it
-          queuePendingSession(
-            authUser.uid,
-            {
-              v: 2,
-              request: { screenshots: historyScreenshots, theirMessage, yourDraft, context },
-              response,
-              vibeCheck: response.vibeCheck,
-              suggestions: response.suggestions,
-            },
-            {
-              mode: "quick",
-              headline: response.summary || response.proTip || "Quick analysis",
-              ghost_risk: derivedGhostRisk,
-              message_count: response.extractedUnrepliedMessages?.length || 1,
-            }
-          );
-        });
+          };
+          await createSession(authUser.uid, sessionResult, sessionOptions)
+            .catch(() => queuePendingSession(authUser.uid, sessionResult, sessionOptions));
+        })().catch(() => {});
       }
 
       toast("Analysis complete", "success");
     } catch (error) {
+      if (controller.signal.aborted || !mountedRef.current) return;
       const message = error instanceof Error ? error.message : "Analysis failed";
       toast(message, "error");
       haptics.error();
     } finally {
       clearInterval(loadingTimer);
-      setIsLoading(false);
+      if (analysisAbortRef.current === controller) analysisAbortRef.current = null;
+      if (mountedRef.current) setIsLoading(false);
     }
   };
 
@@ -786,6 +766,7 @@ export function QuickModeScreen() {
                 ? `trying another angle · attempt ${modelStatus.attempt} · ${loadingElapsed}s`
                 : `${modelStatus?.effort === "xhigh" ? "deep thinking" : "thinking"} · ${loadingElapsed}s`}
             </p>
+            <button type="button" onClick={() => analysisAbortRef.current?.abort()} style={{ marginTop: 16, padding: "10px 18px", border: "1px solid #D8CCBC", borderRadius: 20 }}>Cancel analysis</button>
             <div className="flex gap-2 mt-4 overflow-hidden">
               <Skeleton className="h-10 w-24" style={{ borderRadius: 100 }} />
               <Skeleton className="h-10 w-16" style={{ borderRadius: 100 }} />

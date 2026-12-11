@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from "./authHeaders";
 import type { ChatRef, ReplyQuote } from "./chatApi";
 
@@ -7,17 +8,19 @@ export interface SendTurnInput {
   turnId?: string;
   text: string;
   attachmentKeys?: string[];
-  ref?: ChatRef;
+  ref?: ChatRef & { card?: any };
   replyQuote?: ReplyQuote;
   action?: "draft" | "refine";
   // incognito-only
   images?: Array<{ data: string; mimeType: string }>;
   priorTurns?: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuote }>;
   sessionId?: string;
+  draftInProgress?: boolean;
 }
 
 export interface StreamCallbacks {
   onAccepted?: (turnId: string) => void;
+  onDraftStarted?: (turn: any, reconnecting?: boolean) => void;
   onStatus?: (code: string, message: string) => void;
   onDelta?: (text: string) => void;
   onDone?: (turn: any, updatedTitle?: string) => void;
@@ -37,6 +40,8 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
           images: input.images || [],
           priorTurns: input.priorTurns || [],
           sessionId: input.sessionId,
+          turnId: input.turnId,
+          draftInProgress: input.draftInProgress,
           ref: input.ref,
           replyQuote: input.replyQuote,
           action: input.action,
@@ -52,7 +57,7 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
           action: input.action,
         };
 
-  const res = await fetch(`/api/opencode/thread`, {
+  const res = await authenticatedFetch(`/api/opencode/thread`, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
@@ -69,22 +74,54 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
       message = data?.message || message;
     } catch { /* keep defaults */ }
     if (res.status === 429) { code = "allowance"; message = "Chat is at its usage limit. Try again later."; }
-    else if (res.status === 409) { code = dataCode(code); message = messageFor(code); }
+    else if (res.status === 409) { if (code !== "draft_active") { code = dataCode(code); message = messageFor(code); } }
     else if (res.status === 401) { code = "unauthorized"; message = "Sign in to use Chat."; }
     else if (res.status === 404) { code = "not_found"; message = "This chat isn’t available."; }
+    if (code === "active" && input.mode === "regular" && input.threadId && input.turnId) {
+      const saved = await reconcileTurn(input.threadId, input.turnId).catch(() => null);
+      if (saved?.status === "drafting") { cb.onDraftStarted?.(saved, true); return; }
+      if (saved?.status === "complete") { cb.onDone?.(saved); return; }
+    }
     cb.onError?.(code, message);
     return;
   }
 
-  const reader = res.body.getReader();
+  const recover = async (code: string, message: string) => {
+    if (input.mode === "regular" && input.threadId && input.turnId && ["interrupted", "upstream", "active"].includes(code)) {
+      try {
+        const saved = await reconcileTurn(input.threadId, input.turnId);
+        if (saved?.status === "complete") { cb.onDone?.(saved); return; }
+        if (saved?.status === "drafting") { cb.onDraftStarted?.(saved, true); return; }
+        if (saved?.status === "pending") { cb.onError?.("active", "Checking your saved reply…"); return; }
+      } catch { /* Keep the original recoverable error. */ }
+    }
+    cb.onError?.(code, message);
+  };
+  // Error callbacks are synchronous. Await recovery after the reader settles.
+  let streamError: { code: string; message: string } | null = null;
+  try {
+    await readChatStream(res.body, { ...cb, onError: (code, message) => { streamError = { code, message }; } });
+  } catch (error) {
+    if (cb.signal?.aborted) throw error;
+    streamError = { code: "interrupted", message: "Connection interrupted. Retry to recover your reply." };
+  }
+  if (streamError) await recover(streamError.code, streamError.message);
+}
+
+export async function readChatStream(body: ReadableStream<Uint8Array>, cb: StreamCallbacks): Promise<void> {
+  const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminal = false;
 
   const handleLine = (line: string) => {
     if (!line.trim()) return;
     let evt: any;
     try { evt = JSON.parse(line); } catch { return; }
+    if (terminal && evt.type !== "title") return;
+    if (evt.type === "done" || evt.type === "error") terminal = true;
     if (evt.type === "accepted") cb.onAccepted?.(evt.turnId || "");
+    else if (evt.type === "draft_started") cb.onDraftStarted?.(evt.turn);
     else if (evt.type === "status") cb.onStatus?.(evt.code || "thinking", typeof evt.message === "string" ? evt.message : "");
     else if (evt.type === "delta" && typeof evt.text === "string") cb.onDelta?.(evt.text);
     else if (evt.type === "done") cb.onDone?.(evt.turn, typeof evt.updatedTitle === "string" ? evt.updatedTitle : undefined);
@@ -92,19 +129,27 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
     else if (evt.type === "error") cb.onError?.(evt.code || "upstream", evt.message || "Couldn’t finish that reply.");
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx = buffer.indexOf("\n");
-    while (idx !== -1) {
-      const line = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 1);
-      handleLine(line);
-      idx = buffer.indexOf("\n");
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx = buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        handleLine(line);
+        idx = buffer.indexOf("\n");
+      }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer);
+    if (!terminal) cb.onError?.("interrupted", "Connection interrupted. Retry to recover your reply.");
+  } catch (error) {
+    if (!terminal) throw error;
+  } finally {
+    reader.releaseLock();
   }
-  if (buffer.trim()) handleLine(buffer);
 }
 
 function dataCode(code: string): string {
@@ -118,7 +163,7 @@ function messageFor(code: string): string {
 
 export async function reconcileTurn(threadId: string, turnId: string): Promise<any | null> {
   const headers = await getAuthHeaders();
-  const res = await fetch(`/api/chat/threads/${encodeURIComponent(threadId)}?turnId=${encodeURIComponent(turnId)}`, { headers });
+  const res = await authenticatedFetch(`/api/chat/threads/${encodeURIComponent(threadId)}?turnId=${encodeURIComponent(turnId)}`, { headers });
   if (!res.ok) return null;
   const data: any = await res.json().catch(() => null);
   return data?.turn || null;

@@ -1,3 +1,5 @@
+import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
+import { modelTimeoutMs } from "../../lib/chatTiming";
 
 import { toDataUrl as buildDataUrl, cleanJsonObject } from "../../lib/json";
 import { corsHeadersFor } from "../../lib/cors";
@@ -88,7 +90,7 @@ const QUICK_MODEL_CHAIN: readonly ModelSpec[] = [
     format: "responses",
     effort: "xhigh",
     structuredOutput: true,
-    timeoutMs: 85_000,
+    timeoutMs: modelTimeoutMs("muse-spark-1.3-contributor", "xhigh"),
   },
   {
     id: "deepseek-v4.1-flash",
@@ -151,7 +153,8 @@ async function callOpenCodeModel(
   apiKey: string,
   uid: string,
   prompt: string,
-  images: ImagePart[]
+  images: ImagePart[],
+  signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), spec.timeoutMs);
@@ -174,7 +177,7 @@ async function callOpenCodeModel(
       const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
         method: "POST",
         headers,
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
         body: JSON.stringify({
           model: spec.id,
           instructions: QUICK_MODE_SI_V4_1,
@@ -239,7 +242,7 @@ async function callOpenCodeModel(
       const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
         method: "POST",
         headers,
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
         body: JSON.stringify(payload),
       });
 
@@ -314,7 +317,9 @@ export async function onRequest(context: any) {
     });
   }
 
-  const images = Array.isArray(body.images) ? body.images.slice(0, MAX_IMAGES) : [];
+  const images = Array.isArray(body?.images) ? body.images : [];
+  if (body.prompt.length > 24_000) return new Response(JSON.stringify({ error: "Message is too long. Shorten it and try again." }), { status: 413, headers: corsHeaders });
+  try { decodeImageUpload(images); } catch (error) { return new Response(JSON.stringify({ error: error.message }), { status: error instanceof MediaInputError ? error.status : 400, headers: corsHeaders }); }
   const uid =
     (data?.user?.uid as string | undefined) ||
     (data?.uid as string | undefined) ||
@@ -345,6 +350,7 @@ export async function onRequest(context: any) {
       const db = (env as any).RIZZBOT_DATA;
 
       for (let i = 0; i < QUICK_MODEL_CHAIN.length; i++) {
+        if (request.signal.aborted) return;
         const spec = QUICK_MODEL_CHAIN[i];
         await writeEvent({
           type: "status",
@@ -355,7 +361,7 @@ export async function onRequest(context: any) {
 
         const t0 = Date.now();
         try {
-          const result = await callOpenCodeModel(spec, apiKey, uid, body.prompt, images);
+          const result = await callOpenCodeModel(spec, apiKey, uid, body.prompt, images, request.signal);
           telemetry(context, db, {
             endpoint: "opencode/quick",
             model: spec.id,
@@ -388,7 +394,8 @@ export async function onRequest(context: any) {
 
       await writeEvent({
         type: "error",
-        message: "All OpenCode Go models failed to generate a valid response.",
+        code: errors.every((error) => /HTTP (402|429)/.test(error)) ? "allowance" : "upstream",
+        message: "Couldn’t finish the analysis. Please try again.",
         details: errors,
       });
     } finally {

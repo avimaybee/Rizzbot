@@ -1,3 +1,5 @@
+import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
+import { loadUserSettings } from "../chat/settings";
 import { ensureAppSchema } from "../schema";
 import { toDataUrl, cleanJsonObject } from "../../lib/json";
 import { corsHeadersFor } from "../../lib/cors";
@@ -140,13 +142,17 @@ export async function onRequest(context: any) {
   } catch {
     return new Response(JSON.stringify({ error: "Invalid JSON" }), { status: 400, headers: corsHeaders });
   }
-  const images = Array.isArray(body.images) ? body.images.slice(0, 10) : [];
+  const images = Array.isArray(body?.images) ? body.images : [];
+  try { decodeImageUpload(images); } catch (error) { return new Response(JSON.stringify({ error: error.message }), { status: error instanceof MediaInputError ? error.status : 400, headers: corsHeaders }); }
   if (images.length === 0) {
     return new Response(JSON.stringify({ updated: false, extractedMessages: [] }), { status: 200, headers: corsHeaders });
   }
 
   try {
     await ensureAppSchema(db);
+    if (!(await loadUserSettings(db, uid)).autoLearnVoice) {
+      return new Response(JSON.stringify({ updated: false }), { headers: corsHeaders });
+    }
     const userRow = (await db.prepare("SELECT id FROM users WHERE anon_id = ?").bind(uid).first()) as any;
     let dbUserId = userRow?.id;
     if (!dbUserId) {
@@ -154,7 +160,7 @@ export async function onRequest(context: any) {
       const row = (await db.prepare("SELECT id FROM users WHERE anon_id = ?").bind(uid).first()) as any;
       dbUserId = row?.id;
     }
-    const existing = (await db.prepare("SELECT * FROM style_profiles WHERE user_id = ? ORDER BY created_at DESC LIMIT 1").bind(dbUserId).first()) as any;
+    const existing = (await db.prepare("SELECT * FROM style_profiles WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1").bind(dbUserId).first()) as any;
 
     let priorSamples: string[] = [];
     try {
@@ -164,6 +170,7 @@ export async function onRequest(context: any) {
       priorSamples = [];
     }
 
+    priorSamples = Array.isArray(priorSamples) ? priorSamples.filter((sample) => typeof sample === "string") : [];
     const t0 = Date.now();
     const parsed = await callVoiceModel(apiKey, uid, images, priorSamples);
     telemetry(context, db, { endpoint: "voice/learn", model: "muse-spark-1.3-contributor+hy4", latencyMs: Date.now() - t0, ok: true, uid });
@@ -207,21 +214,26 @@ export async function onRequest(context: any) {
       sample_count: merged.length,
     };
 
-    if (shouldUpdateProfile || fresh.length > 0) {
-      await db.prepare(
+    let updated = false;
+    if ((shouldUpdateProfile || fresh.length > 0) && (await loadUserSettings(db, uid)).autoLearnVoice) {
+      const write = await db.prepare(
         `INSERT INTO style_profiles (user_id, emoji_usage, capitalization, punctuation, average_length, slang_level, signature_patterns, preferred_tone, raw_samples, ai_summary, favorite_emojis, response_speed, flirt_level, humor_style, energy, learned_samples, cadence_notes, sample_count, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')
+         WHERE (SELECT id FROM style_profiles WHERE user_id=? ORDER BY created_at DESC, id DESC LIMIT 1) IS ?
+           AND COALESCE((SELECT updated_at FROM style_profiles WHERE id=?), '') = ?`
       ).bind(
         dbUserId,
         profile.emoji_usage, profile.capitalization, profile.punctuation, profile.average_length,
         profile.slang_level, profile.signature_patterns, profile.preferred_tone, profile.raw_samples,
         profile.ai_summary, profile.favorite_emojis, profile.response_speed, profile.flirt_level,
-        profile.humor_style, profile.energy, profile.learned_samples, profile.cadence_notes, profile.sample_count
+        profile.humor_style, profile.energy, profile.learned_samples, profile.cadence_notes, profile.sample_count,
+        dbUserId, existing?.id ?? null, existing?.id ?? null, existing?.updated_at || ""
       ).run();
+      updated = Boolean(write.meta?.changes);
     }
 
     return new Response(JSON.stringify({
-      updated: fresh.length > 0,
+      updated,
       newMessages: fresh.length,
       extractedMessages: fresh,
       profile: {

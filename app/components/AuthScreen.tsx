@@ -52,7 +52,7 @@ export function AuthScreen() {
   useEffect(() => {
     if (authUser) {
       const state = location.state as any;
-      const from = typeof state?.from === "string" && state.from.startsWith("/") && !state.from.startsWith("/auth") ? state.from : null;
+      const from = typeof state?.from === "string" && state.from.startsWith("/") && !state.from.startsWith("/auth") && !state.from.startsWith("//") ? state.from : null;
       const startVoiceQuiz = state?.startVoiceQuiz;
       navigate(startVoiceQuiz ? "/voice" : from || "/chat", { replace: true });
     }

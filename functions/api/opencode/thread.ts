@@ -1,3 +1,4 @@
+import { CHAT_TURN_TIMEOUT_MS, modelTimeoutMs } from "../../lib/chatTiming";
 import { corsHeadersFor } from "../../lib/cors";
 import { telemetry } from "../../lib/telemetry";
 import { base64ToBytes, cleanJsonObject } from "../../lib/json";
@@ -37,7 +38,7 @@ import {
 const MAX_TEXT = 12_000;
 const MAX_IMAGES = 10;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const GENERATION_DEADLINE_MS = 90_000;
+const GENERATION_DEADLINE_MS = CHAT_TURN_TIMEOUT_MS;
 
 type Mode = "regular" | "incognito";
 
@@ -83,6 +84,8 @@ function errJson(code: string, message: string, status: number, cors: Record<str
   return new Response(JSON.stringify({ error: code, message }), { status, headers: cors });
 }
 
+const BACKGROUND_DRAFT_CUE = `[INTERNAL: Reply options are generating independently from this conversation. Add one useful observation or a focused question only if it would help the user now. Otherwise return an empty response. Do not repeat your previous message, invent draft contents, announce completion, describe progress, or fill the wait with chatter. The user can keep chatting and the options will arrive separately.]`;
+
 const VALID_REV_DEPTHS = new Set(["minimal", "medium", "high", "xhigh"]);
 
 /** Explicit user memory requests that must never silently fail. */
@@ -113,7 +116,7 @@ async function callMemoryExtract(args: {
       model: SPARK_ID,
       instructions:
         "Extract durable user facts from this chat excerpt for long-term memory. Return ONLY JSON matching {\"upserts\": [{\"text\": \"...\", \"label\": \"...\"?}]}. Include ONLY durable facts the user stated about themselves or their life (their name, important people, preferences, durable context) — paraphrased briefly, max 3, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If no durable fact was stated, return {\"upserts\": []}.",
-      input: [{ role: "user", content: [{ type: "input_text", text: `CHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(0, 2000)}` }] }],
+      input: [{ role: "user", content: [{ type: "input_text", text: `CHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(-4000)}` }] }],
       reasoning: { effort: "minimal" },
       text: { format: { type: "json_object" } },
     }),
@@ -148,7 +151,7 @@ async function loadStyleHints(db: any, uid: string): Promise<string> {
   try {
     const userRow = (await db.prepare(`SELECT id FROM users WHERE anon_id=?`).bind(uid).first()) as any;
     if (!userRow?.id) return "";
-    const prof = (await db.prepare(`SELECT capitalization, punctuation, emoji_usage, average_length, slang_level, preferred_tone, energy, response_speed, flirt_level, humor_style, ai_summary, cadence_notes FROM style_profiles WHERE user_id=? ORDER BY created_at DESC LIMIT 1`).bind(userRow.id).first()) as any;
+    const prof = (await db.prepare(`SELECT capitalization, punctuation, emoji_usage, average_length, slang_level, preferred_tone, energy, response_speed, flirt_level, humor_style, ai_summary, cadence_notes FROM style_profiles WHERE user_id=? ORDER BY created_at DESC, id DESC LIMIT 1`).bind(userRow.id).first()) as any;
     if (!prof) return "";
     const lines = [
       `- Caps style: ${prof.capitalization || "lowercase"}`,
@@ -172,7 +175,7 @@ async function r2KeysToImageParts(env: any, keys: string[], uid: string): Promis
   if (!bucket) return { parts, totalBytes: 0, unavailable: keys.length };
   for (const raw of keys.slice(0, MAX_IMAGES)) {
     const clean = raw.startsWith("r2:") ? raw.slice(3) : raw;
-    if (clean.includes("..") || !clean.startsWith(`chat/${uid}/`)) { unavailable++; continue; }
+    if (clean.includes("..") || !(clean.startsWith(`chat/${uid}/`) || clean.startsWith(`quick/${uid}/`))) { unavailable++; continue; }
     try {
       const obj = await bucket.get(clean);
       if (!obj) { unavailable++; continue; }
@@ -264,8 +267,8 @@ async function callConversationalStreamOnce(args: {
   const flushText = async (t: string) => { if (t) await args.onText(t); };
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
+    if (done && !buf.trim()) break;
+    buf += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
     const lines = buf.split("\n");
     buf = lines.pop() || "";
     for (const line of lines) {
@@ -331,6 +334,7 @@ async function callConversationalStreamOnce(args: {
         }
       }
     }
+    if (done) break;
   }
   if (!completed) throw new Error("upstream stream interrupted");
   const calls: Array<{ name: string; args: any }> = [];
@@ -432,6 +436,7 @@ async function callConversationalStream(args: {
     try {
       return await callConversationalStreamOnce({
         ...args,
+        signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
         model: cand.model,
         effort: cand.effort,
         onText: async (t) => { streamedAny = true; await args.onText(t); },
@@ -453,6 +458,7 @@ async function callDraftJson(args: {
   userData: string;
   imageParts: Array<{ mimeType: string; data: string }>;
   signal: AbortSignal;
+  validate?: (json: any) => void;
 }): Promise<{ json: any; modelUsed: string }> {
   let lastError: any = null;
   for (const cand of args.candidates) {
@@ -460,9 +466,11 @@ async function callDraftJson(args: {
     try {
       const json = await callDraftJsonOnce({
         ...args,
+        signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
         model: cand.model,
         effort: cand.effort,
       });
+      args.validate?.(json);
       return { json, modelUsed: cand.model };
     } catch (e: any) {
       lastError = e;
@@ -610,8 +618,15 @@ export async function onRequest(context: any) {
     });
     if (savedFingerprint !== inputFingerprint) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
     if (existingTurn.status === "complete") return replayCompletedTurn(existingTurn, cors);
-    if (existingTurn.status === "pending") return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
+    if (existingTurn.status === "pending" || existingTurn.status === "drafting") return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
   }
+
+  let savedDraft: any = null;
+  if (existingTurn?.draft_request) {
+    try { savedDraft = JSON.parse(existingTurn.draft_request); } catch { /* Legacy or corrupt snapshot can be regenerated normally. */ }
+  }
+  const runningDraft = await db.prepare(`SELECT id, user_text FROM chat_turns WHERE thread_id=? AND uid=? AND status='drafting'`).bind(threadId, uid).first();
+  if (runningDraft && (action || savedDraft)) return errJson("draft_active", "Reply options are already generating. You can keep chatting or cancel those options first.", 409, { ...corsBase, "Content-Type": "application/json" });
 
   // Enforce one pending per thread
   const pendingOther = (await db.prepare(`SELECT id FROM chat_turns WHERE thread_id=? AND status='pending' AND id != ?`).bind(threadId, turnId).first().catch(() => null)) as any;
@@ -625,42 +640,24 @@ export async function onRequest(context: any) {
     try { refCard = JSON.parse(src.card_json); } catch { return errJson("invalid_input", "That reply is no longer available.", 400, { ...corsBase, "Content-Type": "application/json" }); }
   }
 
-  const now = utcNowIso();
-  const attemptBase = existingTurn ? (Number(existingTurn.attempt) || 1) + 1 : 1;
-  try {
-    if (existingTurn) {
-      const r: any = await db.prepare(`UPDATE chat_turns SET status='pending', attempt=?, started_at=? WHERE id=? AND thread_id=? AND uid=? AND status IN ('failed','expired') AND NOT EXISTS (
-        SELECT 1 FROM chat_turns later WHERE later.thread_id=chat_turns.thread_id
-          AND (later.created_at, later.id) > (chat_turns.created_at, chat_turns.id)
-      )`).bind(attemptBase, now, turnId, threadId, uid).run();
-      const changed = (r as any)?.changes ?? (r as any)?.meta?.changes ?? 1;
-      if (!changed) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
-    } else {
-      await db.prepare(`INSERT INTO chat_turns (id, thread_id, uid, user_text, attachments, ref_source_turn_id, ref_tone, ref_option_index, ref_bubble_index, request_action, reply_quote, assistant_text, card_json, status, attempt, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, 'pending', ?, ?, ?)`)
-        .bind(turnId, threadId, uid, text, JSON.stringify(attachmentKeys), ref?.sourceTurnId || null, ref?.tone || null, ref?.optionIndex ?? null, ref?.bubbleIndex ?? null, action ?? null, replyQuote ? JSON.stringify(replyQuote) : null, attemptBase, now, now).run();
-    }
-  } catch (e: any) {
-    const msg = String(e?.message || "");
-    if (msg.includes("UNIQUE") && msg.includes("pending")) return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
-    return errJson("unavailable", "Couldn’t send your message. Try again.", 503, { ...corsBase, "Content-Type": "application/json" });
-  }
-
-  // Build context: latest completed turns (up to 8 turns / ~8k text tokens) with per-turn attachments & quotes
-  const histRows = ((await db.prepare(`SELECT id, user_text, attachments, reply_quote, assistant_text, card_json FROM chat_turns WHERE thread_id=? AND uid=? AND status='complete' ORDER BY created_at DESC, id DESC LIMIT 12`).bind(threadId, uid).all().catch(() => ({ results: [] }))).results || []) as any[];
-  const historyChrono = histRows.reverse();
+  // Build context: latest completed turns (up to 12 turns / ~8k text tokens) with per-turn attachments & quotes
+  const histRows = ((await db.prepare(`SELECT id, user_text, attachments, reply_quote, assistant_text, card_json, status FROM chat_turns WHERE thread_id=? AND uid=? AND status IN ('complete','drafting','draft_failed') ORDER BY created_at DESC, id DESC LIMIT 12`).bind(threadId, uid).all().catch(() => ({ results: [] }))).results || []) as any[];
+  const historyChrono = [...histRows].reverse();
   const historyForCtx: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuoteWire; imageKeys?: string[] }> = [];
   let latestHistoryCard: any = null;
   let latestHistoryCardTurnId: string | null = null;
   let budget = 8000;
-  for (const r of historyChrono.slice(-8)) {
+  for (const r of histRows) {
     const uText = String(r.user_text || "").slice(0, 1500);
-    const aText = String(r.assistant_text || "").slice(0, 1500);
+    const aText = String(r.assistant_text || "").slice(0, 1500) + (r.status === "drafting" ? "\n[Reply options for this request are still generating in the background. Continue chatting normally. The options are not available to inspect yet.]" : r.status === "draft_failed" ? "\n[The reply generation for this message failed. The user can retry it.]" : "");
     let cardSummary = "";
     if (r.card_json) {
       try {
         const parsedCard = JSON.parse(r.card_json);
-        latestHistoryCard = parsedCard;
-        latestHistoryCardTurnId = r.id;
+        if (!latestHistoryCard) {
+          latestHistoryCard = parsedCard;
+          latestHistoryCardTurnId = r.id;
+        }
         cardSummary = summarizeCardForContext(parsedCard);
       } catch { cardSummary = ""; }
     }
@@ -671,17 +668,19 @@ export async function onRequest(context: any) {
     if (budget - cost < 0) break;
     budget -= cost;
     if (uText || turnAtt.length > 0) {
-      historyForCtx.push({
+      historyForCtx.unshift({ role: "assistant", text: aText || "(reply card)", cardSummary: cardSummary || undefined });
+      historyForCtx.unshift({
         role: "user",
         text: uText || "(screenshots attached)",
         replyQuote: parsedQuote,
         imageKeys: turnAtt,
       });
     }
-    if (aText || cardSummary) {
-      historyForCtx.push({ role: "assistant", text: aText || "(reply card)", cardSummary: cardSummary || undefined });
-    }
+
   }
+
+  const olderImageRows = ((await db.prepare(`SELECT user_text, attachments FROM chat_turns WHERE thread_id=? AND uid=? AND status='complete' AND attachments != '[]' ORDER BY created_at DESC, id DESC LIMIT 10`).bind(threadId, uid).all()).results || []) as any[];
+  const historicalImageKeys = olderImageRows.flatMap((row) => parseAttachments(row.attachments));
 
   const [{ entries: ledgerEntries, revision: ledgerRevision }, styleHints, userSettings] = await Promise.all([
     loadLedger(db, uid),
@@ -696,11 +695,13 @@ export async function onRequest(context: any) {
   const pushKey = (k: string) => {
     if (allocatedKeys.length < MAX_PER_CALL && !allocatedKeys.includes(k)) allocatedKeys.push(k);
   };
+  if (Array.isArray(savedDraft?.imageKeys)) for (const key of savedDraft.imageKeys) pushKey(key);
   for (const k of attachmentKeys) pushKey(k);
   for (let i = historyForCtx.length - 1; i >= 0 && allocatedKeys.length < MAX_PER_CALL; i--) {
     const keys = historyForCtx[i].imageKeys || [];
     for (const k of keys) pushKey(k);
   }
+  for (const key of historicalImageKeys) pushKey(key);
   const hydratedPartsByKey = new Map<string, { mimeType: string; data: string }>();
   let totalImageBytes = 0;
   let unavailable = 0;
@@ -709,15 +710,14 @@ export async function onRequest(context: any) {
     if (!bucket) {
       unavailable = allocatedKeys.length;
     } else {
-      for (const raw of allocatedKeys) {
+      const loadedImages = await Promise.all(allocatedKeys.map(async (raw) => {
         const clean = raw.startsWith("r2:") ? raw.slice(3) : raw;
-        if (clean.includes("..") || !clean.startsWith(`chat/${uid}/`)) { unavailable++; continue; }
+        if (clean.includes("..") || !(clean.startsWith(`chat/${uid}/`) || clean.startsWith(`quick/${uid}/`))) return null;
         try {
           const obj = await bucket.get(clean);
-          if (!obj) { unavailable++; continue; }
+          if (!obj) return null;
           const buf = await obj.arrayBuffer();
-          if (totalImageBytes + buf.byteLength > MAX_IMAGE_BYTES) break;
-          totalImageBytes += buf.byteLength;
+          if (buf.byteLength > MAX_IMAGE_BYTES) return null;
           const bytes = new Uint8Array(buf);
           let bin = "";
           const CH = 0x8000;
@@ -726,8 +726,13 @@ export async function onRequest(context: any) {
           try { if ((obj as any).httpMetadata?.contentType) mime = (obj as any).httpMetadata.contentType; } catch { /* ignore */ }
           if (clean.endsWith(".png")) mime = "image/png";
           else if (clean.endsWith(".jpg") || clean.endsWith(".jpeg")) mime = "image/jpeg";
-          hydratedPartsByKey.set(raw, { mimeType: mime, data: btoa(bin) });
-        } catch { unavailable++; }
+          return { raw, byteLength: buf.byteLength, part: { mimeType: mime, data: btoa(bin) } };
+        } catch { return null; }
+      }));
+      for (const loaded of loadedImages) {
+        if (!loaded || totalImageBytes + loaded.byteLength > MAX_IMAGE_BYTES) { unavailable++; continue; }
+        totalImageBytes += loaded.byteLength;
+        hydratedPartsByKey.set(loaded.raw, loaded.part);
       }
     }
   }
@@ -745,7 +750,31 @@ export async function onRequest(context: any) {
     const part = hydratedPartsByKey.get(k);
     if (part && (!historyForCtx.some((h) => h.imageKeys?.includes(k)))) imageParts.push(part);
   }
+  const olderParts = allocatedKeys.filter((key) => !attachmentKeys.includes(key) && !historyForCtx.some((h) => h.imageKeys?.includes(key)))
+    .map((key) => hydratedPartsByKey.get(key)).filter((part): part is { mimeType: string; data: string } => Boolean(part));
+  imageParts.unshift(...olderParts);
   const currentTurnParts = attachmentKeys.map((k) => hydratedPartsByKey.get(k)).filter((x): x is { mimeType: string; data: string } => Boolean(x));
+
+  const now = utcNowIso();
+  const attemptBase = existingTurn ? (Number(existingTurn.attempt) || 1) + 1 : 1;
+  try {
+    if (existingTurn) {
+      const r: any = await db.prepare(`UPDATE chat_turns SET status='pending', attempt=?, started_at=? WHERE id=? AND thread_id=? AND uid=? AND status IN ('failed','expired','draft_failed') AND (draft_request IS NOT NULL OR NOT EXISTS (
+        SELECT 1 FROM chat_turns later WHERE later.thread_id=chat_turns.thread_id
+          AND (later.created_at, later.id) > (chat_turns.created_at, chat_turns.id)
+      ))`).bind(attemptBase, now, turnId, threadId, uid).run();
+      const changed = (r as any)?.changes ?? (r as any)?.meta?.changes ?? 1;
+      if (!changed) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
+    } else {
+      await db.prepare(`INSERT INTO chat_turns (id, thread_id, uid, user_text, attachments, ref_source_turn_id, ref_tone, ref_option_index, ref_bubble_index, request_action, reply_quote, assistant_text, card_json, status, attempt, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, 'pending', ?, ?, ?)`)
+        .bind(turnId, threadId, uid, text, JSON.stringify(attachmentKeys), ref?.sourceTurnId || null, ref?.tone || null, ref?.optionIndex ?? null, ref?.bubbleIndex ?? null, action ?? null, replyQuote ? JSON.stringify(replyQuote) : null, attemptBase, now, now).run();
+    }
+  } catch (e: any) {
+    const msg = String(e?.message || "");
+    if (msg.includes("UNIQUE") && msg.includes("pending")) return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
+    return errJson("unavailable", "Couldn’t send your message. Try again.", 503, { ...corsBase, "Content-Type": "application/json" });
+  }
+
 
   const models = pickModels("regular");
   const sessionBase = `rizzbot-chat-${threadId}`;
@@ -759,9 +788,17 @@ export async function onRequest(context: any) {
     const turnAbort = new AbortController();
     const onReqAbort = () => turnAbort.abort();
     request.signal?.addEventListener?.("abort", onReqAbort);
-    const deadline = setTimeout(() => turnAbort.abort(), GENERATION_DEADLINE_MS);
-    const ping = setInterval(() => { void send({ type: "ping", ts: Date.now() }); }, 10_000);
-    let assistantText = "";
+    let timedOut = false;
+    const deadline = setTimeout(() => { timedOut = true; turnAbort.abort(); }, GENERATION_DEADLINE_MS);
+    let backgroundDraft = false;
+    const ping = setInterval(() => {
+      void send({ type: "ping", ts: Date.now() });
+      if (backgroundDraft && !committed) void db.prepare(`SELECT status, attempt FROM chat_turns WHERE id=? AND thread_id=? AND uid=?`).bind(turnId, threadId, uid).first().then((row: any) => {
+        if (!row || row.status !== "drafting" || row.attempt !== attemptBase) turnAbort.abort();
+      }).catch(() => {});
+    }, 10_000);
+    let committed = false;
+    let assistantText = savedDraft ? String(existingTurn?.assistant_text || "") : "";
     let finalCard: any = null;
     let ledgerPatch: Array<{ id?: string; text: string; label?: string }> | null = null;
     let callsMade = 0;
@@ -771,28 +808,27 @@ export async function onRequest(context: any) {
         await send({ type: "status", code: "reading" });
       }
 
-      const finishFailed = async (code: string, message: string, status = 200) => {
-        void status;
-        try { await db.prepare(`UPDATE chat_turns SET status='failed' WHERE id=? AND attempt=?`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+      const finishFailed = async (code: string, message: string) => {
+        if (timedOut) { code = "timeout"; message = "That reply took too long. Retry to try again."; }
+        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END, assistant_text=? WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(assistantText.slice(0, 8000), turnId, attemptBase).run(); } catch { /* ignore */ }
         await send({ type: "error", code, message });
       };
+
+      if (savedDraft) {
+        const { imageKeys, ...snapshot } = savedDraft;
+        await generateDraft({ ...snapshot, env, apiKey, models, signal: turnAbort.signal,
+          imageParts: (imageKeys || []).map((key: string) => hydratedPartsByKey.get(key)).filter(Boolean) });
+        return;
+      }
 
       // Explicit draft/refine actions bypass the conversational call
       if (action === "draft" || action === "refine") {
         await send({ type: "status", code: action === "draft" ? "drafting" : "refining" });
-        const draftRes = await runDraft({
+        await generateDraft({
           env, apiKey, sessionBase, models, kind: action === "draft" ? "full" : "revision",
           currentText: text, attachmentKeys, ref, refCard, imageParts, styleHints, threadNote, signal: turnAbort.signal,
           excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
         });
-        callsMade = 1;
-        if (!draftRes.ok) {
-          await finishFailed(draftRes.code || "upstream", draftRes.message || "Couldn’t finish that reply.");
-          return;
-        }
-        finalCard = draftRes.card;
-        assistantText = draftRes.preamble || "";
-        await commitTurn();
         return;
       }
 
@@ -807,12 +843,21 @@ export async function onRequest(context: any) {
         currentQuote: replyQuote,
       });
       const openAiMessages = withTurnImages(messages, historyForCtx, hydratedPartsByKey, currentTurnParts);
+      if (olderParts.length) {
+        openAiMessages.unshift({ role: "user", content: [
+          { type: "text", text: "Earlier screenshots from this same chat, retained for reference. These precede the recent messages below." },
+          ...olderParts.map((part) => ({ type: "image_url", image_url: { url: `data:${part.mimeType};base64,${part.data}` } })),
+        ] });
+      }
+      if (unavailable) openAiMessages.push({ role: "user", content: `[Attachment availability: ${unavailable} screenshot(s) could not be loaded. Explain any missing visual context instead of guessing.]` });
+      if (runningDraft) openAiMessages.unshift({ role: "user", content: `[Application status: reply options are still generating for an earlier message. Keep chatting normally. Current request being drafted (data): ${JSON.stringify(runningDraft.user_text).slice(0, 1000)}]` });
       const chatCandidates: ModelCandidate[] = [
         { model: models.chat.id, effort: models.chat.effort },
         { model: DEEPSEEK_ID, effort: "high" },
         { model: HY4_ID, effort: "high" },
       ];
-      const activeTools: any[] = [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL];
+      const activeTools: any[] = [THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL];
+      if (!runningDraft) activeTools.unshift(DRAFT_REPLIES_TOOL);
       if (userSettings.autoSaveMemory) activeTools.push(UPDATE_LEDGER_TOOL);
 
       const t0 = Date.now();
@@ -867,7 +912,7 @@ export async function onRequest(context: any) {
           const extracted = await callMemoryExtract({
             apiKey,
             sessionTag: `${sessionBase}-memory`,
-            signal: turnAbort.signal,
+            signal: AbortSignal.any([turnAbort.signal, AbortSignal.timeout(4500)]),
             excerpts: [
               ...historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
               text,
@@ -904,21 +949,13 @@ export async function onRequest(context: any) {
         const revDepth = typeof rawDepth === "string" && VALID_REV_DEPTHS.has(rawDepth) ? rawDepth : undefined;
         const draftEffort = scope === "revision" ? revDepth : undefined;
         await send({ type: "status", code: scope === "full" ? "drafting" : "refining" });
-        const draftRes = await runDraft({
+        await generateDraft({
           env, apiKey, sessionBase, models, kind: scope,
           currentText: text, attachmentKeys, ref: effectiveRef, refCard: effectiveRefCard, imageParts, styleHints, threadNote, signal: turnAbort.signal, draftGoal: goal,
           relationshipStage, privateGoal,
           effort: draftEffort,
           excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-4),
         });
-        callsMade = 2;
-        if (!draftRes.ok) {
-          if (!turnAbort.signal.aborted && draftRes.code !== "allowance" && assistantText.trim()) { await commitTurn(); return; }
-          await finishFailed(draftRes.code || "upstream", draftRes.message || "Couldn’t finish that reply.");
-          return;
-        }
-        finalCard = draftRes.card;
-        await commitTurn();
         return;
       }
 
@@ -987,7 +1024,7 @@ export async function onRequest(context: any) {
       const needsToolContinuation =
         !finalCard &&
         callsMade < 2 &&
-        (!assistantText.trim() || ((Boolean(ledgerCall) || Boolean(ledgerPatch?.length) || feedbackCalls.length > 0) && assistantText.trim().length < 180));
+        !assistantText.trim();
       if (needsToolContinuation) {
         callsMade = 2;
         const t1 = Date.now();
@@ -1032,13 +1069,53 @@ export async function onRequest(context: any) {
       }
       await commitTurn();
 
+      async function generateDraft(args: Parameters<typeof runDraft>[0]) {
+        const { env: _env, apiKey: _key, models: _models, signal: _signal, imageParts: _images, ...snapshot } = args;
+        const imageKeys = [
+          ...allocatedKeys.filter((key) => !attachmentKeys.includes(key) && !historyForCtx.some((h) => h.imageKeys?.includes(key))),
+          ...historyForCtx.flatMap((h) => h.imageKeys || []), ...attachmentKeys,
+        ].filter((key, index, all) => hydratedPartsByKey.has(key) && all.indexOf(key) === index);
+        const stored = savedDraft || { ...snapshot, imageKeys };
+        const write = await db.prepare(`UPDATE chat_turns SET status='drafting', assistant_text=?, draft_request=? WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status='pending'`)
+          .bind(assistantText.slice(0, 8000), JSON.stringify(stored), turnId, threadId, uid, attemptBase).run();
+        if (!write.meta?.changes) throw new Error("Draft was cancelled before starting");
+        backgroundDraft = true;
+        await send({ type: "draft_started", turn: { id: turnId, threadId, assistantText, status: "drafting", attempt: attemptBase } });
+        const generation = runDraft(args);
+        const commentaryAbort = new AbortController();
+        const commentaryMessages = withTurnImages(buildConversationalMessages({ ledger: ledgerEntries, threadNote, vibe: userSettings.vibe,
+          history: historyForCtx, currentText: text, currentQuote: replyQuote }), historyForCtx, hydratedPartsByKey, currentTurnParts);
+        if (assistantText.trim()) commentaryMessages.push({ role: "assistant", content: assistantText });
+        commentaryMessages.push({ role: "user", content: BACKGROUND_DRAFT_CUE });
+        let firstDelta = true;
+        const commentary = callConversationalStream({ apiKey, sessionTag: `${sessionBase}-while-drafting`,
+          candidates: [{ model: models.chat.id, effort: models.chat.effort }], system: CHAT_SI_V1,
+          messages: commentaryMessages, signal: AbortSignal.any([turnAbort.signal, commentaryAbort.signal]),
+          onText: async (text) => {
+            const chunk = firstDelta ? formatContinuationStart(assistantText, text).emit : text;
+            if (!chunk) return;
+            firstDelta = false;
+            assistantText += chunk;
+            await send({ type: "delta", text: chunk });
+          },
+        }).catch(() => {}).then(async () => {
+          await db.prepare(`UPDATE chat_turns SET assistant_text=? WHERE id=? AND attempt=? AND status='drafting'`).bind(assistantText.slice(0, 8000), turnId, attemptBase).run().catch(() => {});
+        });
+        let result: Awaited<ReturnType<typeof runDraft>>;
+        try { result = await generation; }
+        finally { commentaryAbort.abort(); await commentary; }
+        if (!result.ok) { await finishFailed(result.code || "upstream", result.message || "Couldn’t finish those options. Try again."); return; }
+        finalCard = result.card;
+        await commitTurn();
+      }
+
       async function commitTurn() {
         const cardJson = finalCard ? JSON.stringify({ v: 1, ...finalCard }) : null;
         const now = utcNowIso();
         const persistedText = assistantText.slice(0, 8000);
         const results = await db.batch([
           db.prepare(`UPDATE chat_turns SET assistant_text=?, card_json=?, status='complete'
-            WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status='pending'
+            WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status IN ('pending','drafting')
               AND EXISTS (SELECT 1 FROM chat_threads WHERE id=? AND uid=? AND deleting_at IS NULL)`)
             .bind(persistedText, cardJson, turnId, threadId, uid, attemptBase, threadId, uid),
           db.prepare(`UPDATE chat_threads SET updated_at=? WHERE id=? AND uid=? AND deleting_at IS NULL
@@ -1049,28 +1126,36 @@ export async function onRequest(context: any) {
           await send({ type: "error", code: "conflict", message: "Couldn’t send your message. Try again." });
           return;
         }
-        if (ledgerPatch?.length) {
+        committed = true;
+        let memoryNotice = EXPLICIT_MEMORY_RE.test(text) && userSettings.autoSaveMemory && !ledgerPatch?.length
+          ? "Your reply is ready, but memory could not be saved. You can add it in Settings → Memory." : undefined;
+        if (ledgerPatch?.length && (await loadUserSettings(db, uid)).autoSaveMemory) {
           const merged = [...ledgerEntries];
           for (const patch of ledgerPatch) {
             if (patch.id) {
               const index = merged.findIndex((entry) => entry.id === patch.id);
               if (index >= 0) merged[index] = { ...merged[index], text: patch.text, label: patch.label ?? merged[index].label };
-            } else if (merged.length < 40) {
+            } else if (merged.length < 40 && !merged.some((entry) => entry.text.trim().toLowerCase() === patch.text.trim().toLowerCase())) {
               merged.push({ id: crypto.randomUUID(), text: patch.text, label: patch.label, source: "agent" });
             }
           }
+          if (merged.length === ledgerEntries.length && ledgerEntries.length >= 40 && ledgerPatch.some((patch) => !patch.id && !ledgerEntries.some((entry) => entry.text.trim().toLowerCase() === patch.text.trim().toLowerCase()))) {
+            memoryNotice = "Memory is full. Remove an entry in Settings → Memory to save more.";
+          }
           try {
-            await db
+            const memoryWrite = await db
               .prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)
-                ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=chat_ledgers.revision+1, updated_at=excluded.updated_at`)
-              .bind(uid, JSON.stringify(merged), ledgerRevision + 1, now)
+                ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=excluded.revision, updated_at=excluded.updated_at WHERE chat_ledgers.revision=?`)
+              .bind(uid, JSON.stringify(merged), ledgerRevision + 1, now, ledgerRevision)
               .run();
-          } catch { /* non-blocking ledger write */ }
+            if (!memoryWrite.meta?.changes) memoryNotice = "Memory changed while you were chatting. Review it in Settings → Memory before saving this fact.";
+          } catch { memoryNotice = "Your reply is ready, but memory could not be saved. You can add it in Settings → Memory."; }
         }
         // Emit `done` immediately after persistence so the UI settles with zero wait for auto-titling.
         await send({
           type: "done",
           turn: {
+            memoryNotice,
             id: turnId, threadId, userText: text, attachments: attachmentKeys,
             ref: ref && ref.sourceTurnId ? ref : undefined,
             replyQuote: replyQuote || undefined,
@@ -1099,17 +1184,18 @@ export async function onRequest(context: any) {
         }
       }
     } catch (e: any) {
+      if (committed) return;
       const msg = String(e?.message || "upstream");
       if (turnAbort.signal.aborted) {
-        try { await db.prepare(`UPDATE chat_turns SET status='failed' WHERE id=? AND attempt=? AND status='pending'`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
-        await send({ type: "error", code: "aborted", message: "Stopped." });
+        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+        await send({ type: "error", code: timedOut ? "timeout" : "aborted", message: timedOut ? "That reply took too long. Retry to try again." : "Stopped." });
       } else if (/HTTP (402|429)\b/.test(msg) || msg.toLowerCase().includes("allowance") || msg.toLowerCase().includes("quota")) {
         telemetry(context, db, { endpoint: "opencode/thread", model: models.chat.id, latencyMs: 0, ok: false, error: msg.slice(0, 300), uid });
-        try { await db.prepare(`UPDATE chat_turns SET status='failed' WHERE id=? AND attempt=?`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
         await send({ type: "error", code: "allowance", message: "Chat is at its usage limit. Try again later." });
       } else {
         telemetry(context, db, { endpoint: "opencode/thread", model: models.chat.id, latencyMs: 0, ok: false, error: msg.slice(0, 300), uid });
-        try { await db.prepare(`UPDATE chat_turns SET status='failed' WHERE id=? AND attempt=?`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
         await send({ type: "error", code: "upstream", message: "Couldn’t finish that reply." });
       }
     } finally {
@@ -1152,7 +1238,7 @@ export async function onRequest(context: any) {
         ];
         const { json: raw, modelUsed } = await callDraftJson({
           apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
-          system: getSystemFor("revision"), userData, imageParts: args.imageParts, signal: args.signal,
+          system: getSystemFor("revision"), userData, imageParts: args.imageParts, signal: args.signal, validate: validateRevisionCard,
         });
         validateRevisionCard(raw);
         const card = {
@@ -1205,12 +1291,13 @@ export async function onRequest(context: any) {
       ];
       const { json: raw, modelUsed } = await callDraftJson({
         apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
-        system: getSystemFor("deck"), userData, imageParts: args.imageParts, signal: args.signal,
+        system: getSystemFor("deck"), userData, imageParts: args.imageParts, signal: args.signal, validate: validateQuickV2Payload,
       });
       validateQuickV2Payload(raw as Record<string, unknown>);
       return { ok: true, card: { kind: "deck" as const, ...(raw as object) }, modelUsed };
     } catch (e: any) {
       const msg = String(e?.message || "draft failed");
+      telemetry(context, db, { endpoint: "opencode/thread-draft", model: args.models.draftFull.id, latencyMs: 0, ok: false, error: msg.slice(0, 300), uid });
       if (/HTTP (402|429)\b/.test(msg) || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("allowance")) {
         return { ok: false, code: "allowance", message: "Chat is at its usage limit. Try again later." };
       }
@@ -1225,7 +1312,7 @@ export async function onRequest(context: any) {
     partsMap: Map<string, { mimeType: string; data: string }>,
     curParts: Array<{ mimeType: string; data: string }>
   ) {
-    const slicedHist = hist.slice(-12);
+    const slicedHist = hist;
     const offset = Math.max(0, msgs.length - slicedHist.length - 1);
     const toDataUrl = (mime: string, d: string) => (d.startsWith("data:") ? d : `data:${mime || "image/webp"};base64,${d}`);
     const toPart = (p: { mimeType: string; data: string }) => ({ type: "image_url", image_url: { url: toDataUrl(p.mimeType, p.data) } });
@@ -1334,7 +1421,6 @@ export async function onRequest(context: any) {
     const timer = setTimeout(() => bgAbort.abort(), 4500);
     try {
       const { entries: existing, revision } = await loadLedger(opts.db, opts.uid);
-      if (existing.length >= 40) return;
       const existingList = existing.length
         ? existing.map((e) => `- [${e.id}${e.source === "user" ? " (protected)" : ""}] ${e.text}`).join("\n")
         : "(none yet)";
@@ -1358,7 +1444,7 @@ Do NOT extract temporary moods, guesses, assistant advice, or anything already c
 To update an existing non-protected memory when the user corrects it, include its exact "id"; otherwise omit "id".
 Return strict JSON only: {"upserts":[{"id":"optional existing id","text":"concise fact","label":"1-2 word label"}]}.
 If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 items.`,
-        messages: [{ role: "user", content: prompt.slice(0, 2600) }],
+        messages: [{ role: "user", content: prompt }],
         signal: bgAbort.signal,
         onText: async (t) => { raw += t; },
       });
@@ -1374,6 +1460,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         const label = typeof u?.label === "string" && u.label.trim() ? u.label.trim().slice(0, 40) : undefined;
         const targetId = typeof u?.id === "string" && u.id.trim() ? u.id.trim() : undefined;
         const idx = targetId ? merged.findIndex((e) => e.id === targetId && e.source !== "user") : -1;
+        if (targetId && idx < 0) continue;
         if (idx >= 0) {
           if (merged[idx].text.trim().toLowerCase() === fact.toLowerCase()) continue;
           merged[idx] = { ...merged[idx], text: fact, label: label ?? merged[idx].label };
@@ -1385,11 +1472,11 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           changed++;
         }
       }
-      if (!changed) return;
+      if (!changed || !(await loadUserSettings(opts.db, opts.uid)).autoSaveMemory) return;
       await opts.db
         .prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)
-          ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=chat_ledgers.revision+1, updated_at=excluded.updated_at`)
-        .bind(opts.uid, JSON.stringify(merged), revision + 1, utcNowIso())
+          ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=excluded.revision, updated_at=excluded.updated_at WHERE chat_ledgers.revision=?`)
+        .bind(opts.uid, JSON.stringify(merged), revision + 1, utcNowIso(), revision)
         .run();
     } catch {
       /* non-blocking background pass */
@@ -1478,7 +1565,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
     const messages = buildConversationalMessages({
       ledger: entries, threadNote: "", styleHints, vibe: incSettings.vibe,
       history: [...prior, ...(refCardText ? [{ role: "assistant" as const, text: refCardText }] : [])],
-      currentText: text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)",
+      currentText: (text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)") + (b?.draftInProgress ? "\n[Application status: earlier reply options are generating in the background. Continue the conversation normally.]" : ""),
       currentQuote: incReplyQuote,
     });
     const openAiMessages = (() => {
@@ -1520,6 +1607,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         userData,
         imageParts: parts,
         signal: sig,
+        validate: validateRevisionCard,
       });
       validateRevisionCard(raw);
       const revCard: any = {
@@ -1549,6 +1637,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       return revCard;
     };
 
+    const incTurnId = typeof b?.turnId === "string" && b.turnId ? b.turnId : `inc-${crypto.randomUUID()}`;
     const actionInc = b?.action === "draft" || b?.action === "refine" ? b.action : undefined;
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
@@ -1560,15 +1649,36 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       request.signal?.addEventListener?.("abort", onReqAbort);
       const killer = setTimeout(() => turnAbort.abort(), GENERATION_DEADLINE_MS);
       const ping = setInterval(() => { void send({ type: "ping", ts: Date.now() }); }, 10_000);
+      let full = "";
+      const runIncDraft = async <T,>(generate: () => Promise<T>): Promise<T> => {
+        await send({ type: "draft_started", turn: { id: incTurnId, assistantText: full, status: "drafting" } });
+        const generation = generate();
+        const commentaryAbort = new AbortController();
+        let firstDelta = true;
+        const commentary = callConversationalStream({ apiKey: key, sessionTag: `${incSessionTag}-while-drafting`,
+          candidates: [{ model: models.chat.id, effort: models.chat.effort }], system: CHAT_SI_V1,
+          messages: [...openAiMessages, ...(full ? [{ role: "assistant", content: full }] : []), { role: "user", content: BACKGROUND_DRAFT_CUE }],
+          signal: AbortSignal.any([turnAbort.signal, commentaryAbort.signal]),
+          onText: async (text) => {
+            const chunk = firstDelta ? formatContinuationStart(full, text).emit : text;
+            if (!chunk) return;
+            firstDelta = false;
+            full += chunk;
+            await send({ type: "delta", text: chunk });
+          },
+        }).catch(() => {});
+        try { return await generation; }
+        finally { commentaryAbort.abort(); await commentary; }
+      };
       try {
-        await send({ type: "accepted", turnId: `inc-${Date.now()}`, incognito: true });
+        await send({ type: "accepted", turnId: incTurnId, incognito: true });
         if (actionInc === "draft" || actionInc === "refine") {
           await send({ type: "status", code: actionInc === "draft" ? "drafting" : "refining" });
           const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
           if (actionInc === "refine") {
             let revCard: any;
             try {
-              revCard = await runIncRevision(b?.ref, turnAbort.signal);
+              revCard = await runIncDraft(() => runIncRevision(b?.ref, turnAbort.signal));
             } catch (err: any) {
               if (err?.message === "missing_source") {
                 await send({ type: "error", code: "invalid_input", message: "That reply is no longer available." });
@@ -1576,22 +1686,21 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
               }
               throw err;
             }
-            await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: "", card: revCard, status: "complete" } });
+            await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
             return;
           }
           const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
           const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: priorUserExcerpts, styleHints, screenshotCount: parts.length });
-          const { json: raw } = await callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal });
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
-          await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: "", card: { kind: "deck", ...(raw as object) }, status: "complete" } });
+          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
         }
-        let full = "";
         const t0 = Date.now();
         const conv = await callConversationalStream({
           apiKey: key, sessionTag: incSessionTag,
           candidates: [{ model: DEEPSEEK_ID, effort: "none" }, { model: HY4_ID, effort: "high" }],
-          system: CHAT_SI_V1, messages: openAiMessages, tools: [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
+          system: CHAT_SI_V1, messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
         });
@@ -1607,8 +1716,8 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             : undefined;
           await send({ type: "status", code: scope === "revision" ? "refining" : "drafting" });
           if (scope === "revision" && b?.ref?.card) {
-            const revCard = await runIncRevision(b.ref, turnAbort.signal, goal);
-            await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
+            const revCard = await runIncDraft(() => runIncRevision(b.ref, turnAbort.signal, goal));
+            await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
             return;
           }
           const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
@@ -1622,9 +1731,9 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             styleHints,
             screenshotCount: parts.length,
           });
-          const { json: raw } = await callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal });
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
-          await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
+          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
         }
         if (incThinkCall) {
@@ -1658,7 +1767,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           });
         }
         // Reject any incognito memory write attempt server-side (tool not advertised, but double-guard)
-        await send({ type: "done", turn: { id: `inc-${Date.now()}`, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, status: "complete" } });
+        await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, status: "complete" } });
       } catch (e: any) {
         const msg = String(e?.message || "");
         if (turnAbort.signal.aborted) {

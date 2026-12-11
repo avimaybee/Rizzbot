@@ -1,36 +1,9 @@
 import { logger } from './logger';
 import { Persona, UserStyleProfile as StyleProfile } from '../types';
-import { getFirebaseToken } from './firebaseService';
+import { getCurrentUser } from './firebaseService';
+import { authenticatedFetch } from './authHeaders';
 
 const API_BASE = typeof window === 'undefined' ? '' : '';
-
-/**
- * Custom fetch wrapper that automatically attaches the Firebase ID token
- * to the Authorization header for secure backend endpoints.
- * On a 401 (expired token), refreshes the token once and retries.
- */
-async function authenticatedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  let token = await getFirebaseToken();
-
-  const build = (tok: string | null) => {
-    const headers = new Headers(init?.headers);
-    if (tok) {
-      headers.set('Authorization', `Bearer ${tok}`);
-    }
-    return { ...init, headers };
-  };
-
-  let response = await fetch(input, build(token));
-  if (response.status === 401 && token) {
-    // Token expired — force-refresh and retry once
-    const refreshed = await getFirebaseToken(true).catch(() => null);
-    if (refreshed && refreshed !== token) {
-      response = await fetch(input, build(refreshed));
-    }
-  }
-
-  return response;
-}
 
 // Reduce console spam in development when DB is unavailable
 const logDbError = (message: string, ...args: unknown[]) => {
@@ -325,11 +298,7 @@ export async function getSessions(identifier?: string | number, limit = 20, offs
   const contentType = res.headers.get('content-type');
   if (!contentType?.includes('application/json')) {
     logDbError('getSessions: Expected JSON but got: ' + contentType);
-    // Return empty sessions instead of crashing - likely API not deployed or route issue
-    return {
-      sessions: [],
-      pagination: { total: 0, limit, offset, hasMore: false }
-    };
+    throw new Error("History is temporarily unavailable. Please try again.");
   }
 
   if (!res.ok) {
@@ -360,6 +329,7 @@ export async function createSession(
   firebaseUid: string,
   result: any,
   options?: {
+    client_request_id?: string;
     mode?: 'simulator' | 'quick';
     persona_name?: string;
     headline?: string;
@@ -367,6 +337,7 @@ export async function createSession(
     message_count?: number;
   }
 ): Promise<{ lastInsertId: number }> {
+  if (getCurrentUser()?.uid !== firebaseUid) throw new Error("account_changed");
   const res = await authenticatedFetch(`/api/sessions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -374,6 +345,7 @@ export async function createSession(
       user_anon_id: firebaseUid,
       result,
       ...options,
+      client_request_id: options?.client_request_id || crypto.randomUUID(),
     }),
   });
   if (!res.ok) throw new Error(`Failed to create session: ${res.statusText}`);
@@ -385,50 +357,48 @@ export async function createSession(
 // flush on the next app load instead.
 const PENDING_SESSIONS_KEY = "rizzbot_pending_sessions";
 
-export function queuePendingSession(
-  firebaseUid: string,
-  result: any,
-  options?: Parameters<typeof createSession>[2]
-): void {
+function readPendingSessions(): any[] {
   try {
-    const raw = localStorage.getItem(PENDING_SESSIONS_KEY);
-    const queue: any[] = raw ? JSON.parse(raw) : [];
-    queue.push({ firebaseUid, result, options, ts: Date.now() });
-    // Cap the queue to avoid unbounded growth
-    localStorage.setItem(PENDING_SESSIONS_KEY, JSON.stringify(queue.slice(-20)));
-  } catch {
-    // Quota or parse failure — drop silently
-  }
+    const parsed = JSON.parse(localStorage.getItem(PENDING_SESSIONS_KEY) || "[]");
+    return Array.isArray(parsed) ? parsed.filter((item) => item && typeof item.firebaseUid === "string") : [];
+  } catch { return []; }
 }
 
-export async function flushPendingSessions(): Promise<void> {
-  let queue: any[] = [];
+export function queuePendingSession(firebaseUid: string, result: any, options?: Parameters<typeof createSession>[2]): void {
   try {
-    const raw = localStorage.getItem(PENDING_SESSIONS_KEY);
-    if (!raw) return;
-    queue = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (queue.length === 0) return;
+    const queue = readPendingSessions();
+    const clientRequestId = options?.client_request_id || crypto.randomUUID();
+    if (queue.some((item) => item.options?.client_request_id === clientRequestId)) return;
+    queue.push({ firebaseUid, result, options: { ...options, client_request_id: clientRequestId }, ts: Date.now() });
+    localStorage.setItem(PENDING_SESSIONS_KEY, JSON.stringify(queue.slice(-20)));
+  } catch { /* Browser storage may be unavailable or full. */ }
+}
 
-  const remaining: any[] = [];
-  for (const item of queue) {
-    try {
-      await createSession(item.firebaseUid, item.result, item.options);
-    } catch {
-      remaining.push(item);
+const pendingFlushes = new Map<string, Promise<void>>();
+
+export async function flushPendingSessions(): Promise<void> {
+  const uid = getCurrentUser()?.uid;
+  if (!uid) return;
+  const active = pendingFlushes.get(uid);
+  if (active) return active;
+  const flush = async () => {
+    const queue = readPendingSessions();
+    // Persist IDs for entries written by earlier versions before sending them.
+    for (const item of queue) item.options = { ...item.options, client_request_id: item.options?.client_request_id || crypto.randomUUID() };
+    try { localStorage.setItem(PENDING_SESSIONS_KEY, JSON.stringify(queue)); } catch { return; }
+    for (const item of queue.filter((entry) => entry.firebaseUid === uid)) {
+      if (getCurrentUser()?.uid !== uid) break;
+      try {
+        await createSession(uid, item.result, item.options);
+        // Read again so saves queued during the network request survive.
+        const remaining = readPendingSessions().filter((entry) => entry.options?.client_request_id !== item.options.client_request_id);
+        localStorage.setItem(PENDING_SESSIONS_KEY, JSON.stringify(remaining));
+      } catch { /* Keep failed entries for the next attempt. */ }
     }
-  }
-  try {
-    if (remaining.length === 0) {
-      localStorage.removeItem(PENDING_SESSIONS_KEY);
-    } else {
-      localStorage.setItem(PENDING_SESSIONS_KEY, JSON.stringify(remaining));
-    }
-  } catch {
-    // ignore
-  }
+  };
+  const pending = flush();
+  pendingFlushes.set(uid, pending);
+  try { await pending; } finally { pendingFlushes.delete(uid); }
 }
 
 /**

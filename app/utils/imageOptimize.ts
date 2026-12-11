@@ -53,35 +53,38 @@ export function optimizeImageFile(file: File): Promise<OptimizedScreenshot> {
       const img = new Image();
       img.onerror = () => reject(new Error('Failed to decode image'));
       img.onload = () => {
-        const { width, height } = calculateScaledDimensions(img.width, img.height, MAX_IMAGE_DIMENSION);
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas 2D context unavailable'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
+        try {
+          if (!img.width || !img.height) throw new Error("Image has invalid dimensions");
+          const { width, height } = calculateScaledDimensions(img.width, img.height, MAX_IMAGE_DIMENSION);
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas 2D context unavailable'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
 
-        let dataUrl = canvas.toDataURL('image/webp', WEBP_QUALITY);
-        let mimeType = 'image/webp';
-        if (!dataUrl.startsWith('data:image/webp')) {
-          dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-          mimeType = 'image/jpeg';
-        }
+          let dataUrl = canvas.toDataURL('image/webp', WEBP_QUALITY);
+          let mimeType = 'image/webp';
+          if (!dataUrl.startsWith('data:image/webp')) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+            mimeType = 'image/jpeg';
+          }
 
-        const commaIdx = dataUrl.indexOf(',');
-        const rawBase64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+          const commaIdx = dataUrl.indexOf(',');
+          const rawBase64 = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl;
 
-        resolve({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          data: rawBase64,
-          mimeType,
-          preview: dataUrl,
-          width,
-          height,
-        });
+          resolve({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            data: rawBase64,
+            mimeType,
+            preview: dataUrl,
+            width,
+            height,
+          });
+        } catch (error) { reject(error); }
       };
       img.src = event.target?.result as string;
     };

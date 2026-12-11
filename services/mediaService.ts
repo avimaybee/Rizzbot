@@ -1,7 +1,9 @@
+import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from './authHeaders';
 import { isR2MediaKey } from '../app/utils/imageOptimize';
 
 const blobUrlCache = new Map<string, string>();
+let cacheGeneration = 0;
 const inflightRequests = new Map<string, Promise<string>>();
 
 export interface UploadableImage {
@@ -21,7 +23,7 @@ export async function uploadQuickImagesToR2(
 
   try {
     const authHeaders = await getAuthHeaders();
-    const res = await fetch('/api/media', {
+    const res = await authenticatedFetch('/api/media', {
       method: 'POST',
       headers: {
         ...authHeaders,
@@ -71,10 +73,11 @@ export async function resolveMediaUrl(srcOrKey: string): Promise<string> {
   const existingInflight = inflightRequests.get(srcOrKey);
   if (existingInflight) return existingInflight;
 
+  const generation = cacheGeneration;
   const promise = (async () => {
     try {
       const authHeaders = await getAuthHeaders();
-      const res = await fetch(`/api/media?key=${encodeURIComponent(srcOrKey)}`, {
+      const res = await authenticatedFetch(`/api/media?key=${encodeURIComponent(srcOrKey)}`, {
         method: 'GET',
         headers: authHeaders,
       });
@@ -82,11 +85,12 @@ export async function resolveMediaUrl(srcOrKey: string): Promise<string> {
         throw new Error(`GET /api/media failed (${res.status})`);
       }
       const blob = await res.blob();
+      if (generation !== cacheGeneration) throw new Error("account_changed");
       const objectUrl = URL.createObjectURL(blob);
       blobUrlCache.set(srcOrKey, objectUrl);
       return objectUrl;
     } finally {
-      inflightRequests.delete(srcOrKey);
+      if (generation === cacheGeneration) inflightRequests.delete(srcOrKey);
     }
   })();
 
@@ -95,6 +99,8 @@ export async function resolveMediaUrl(srcOrKey: string): Promise<string> {
 }
 
 export function revokeCachedMediaUrls(): void {
+  cacheGeneration++;
+  inflightRequests.clear();
   for (const url of blobUrlCache.values()) {
     try {
       URL.revokeObjectURL(url);

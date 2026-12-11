@@ -818,13 +818,21 @@ export function HistoryScreen() {
   const [query, setQuery] = useState("");
   const [showSearch, setShowSearch] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextOffset, setNextOffset] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadMoreRef = useRef(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [pendingDeleteMeta, setPendingDeleteMeta] = useState<{ mode?: string; interactionId?: string } | null>(null);
 
   useEffect(() => {
     if (!authUser?.uid) return;
+    let alive = true;
     setLoading(true);
+    setLoadError(false);
     const load = async () => {
       try {
         const [response, therapistSessions] = await Promise.all([
@@ -860,15 +868,20 @@ export function HistoryScreen() {
         const combined = [...(response.sessions || []), ...therapistItems].sort((a: any, b: any) =>
           parseDbDate(b.created_at).getTime() - parseDbDate(a.created_at).getTime()
         );
-        setSessions(combined);
+        if (alive) {
+          setSessions(combined);
+          setHasMore(Boolean(response.pagination?.hasMore));
+          setNextOffset(response.sessions?.length || 0);
+        }
       } catch {
-        setSessions([]);
+        if (alive) setLoadError(true);
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     };
     void load();
-  }, [authUser?.uid, userId]);
+    return () => { alive = false; };
+  }, [authUser?.uid, userId, reload]);
 
   const filtered = useMemo(() => {
     return sessions.filter((session) => {
@@ -880,6 +893,19 @@ export function HistoryScreen() {
     });
   }, [sessions, activeFilter, query]);
 
+  const loadMore = async () => {
+    if (!authUser?.uid || loadMoreRef.current) return;
+    loadMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const response = await getSessions(authUser.uid, 50, nextOffset);
+      setSessions((previous) => [...previous, ...response.sessions.filter((session) => !previous.some((existing) => existing.mode !== "therapist" && existing.id === session.id))]);
+      setNextOffset(nextOffset + response.sessions.length);
+      setHasMore(Boolean(response.pagination?.hasMore));
+    } catch { toast("Couldn’t load more history. Try again.", "error"); }
+    finally { loadMoreRef.current = false; setLoadingMore(false); }
+  };
+
   const handleDelete = async (id: number, mode?: string, interactionId?: string) => {
     if (!authUser?.uid) return;
     setDeletingId(id);
@@ -889,7 +915,9 @@ export function HistoryScreen() {
       } else {
         await deleteSession(id);
       }
-      setSessions((prev) => prev.filter((item) => item.id !== id || (item as any).interaction_id === interactionId));
+      setSessions((prev) => prev.filter((item) => mode === "therapist"
+        ? item.mode !== "therapist" || (item as any).interaction_id !== interactionId
+        : item.mode === "therapist" || item.id !== id));
       if (selectedSession?.id === id) setSelectedSession(null);
       toast("Session deleted", "info");
     } catch {
@@ -1063,6 +1091,11 @@ export function HistoryScreen() {
                 Loading sessions...
               </p>
             </div>
+          ) : loadError ? (
+            <div role="alert" style={{ padding: 20, backgroundColor: "#FDFAF5", borderRadius: 16 }}>
+              <p>Couldn’t load your history.</p>
+              <button type="button" onClick={() => setReload((value) => value + 1)} style={{ marginTop: 12, padding: "10px 18px", borderRadius: 20, backgroundColor: "#A8401C", color: "white" }}>Try again</button>
+            </div>
           ) : filtered.length === 0 ? (
             <div className="flex flex-col mt-2">
               <div
@@ -1135,12 +1168,13 @@ export function HistoryScreen() {
               const accent = getAccentColor(risk);
               return (
                 <div
-                  key={session.mode === "therapist" ? `t-${session.created_at}` : session.id}
+                  key={session.mode === "therapist" ? `t-${(session as any).interaction_id || session.id}` : `s-${session.id}`}
                   onClick={() => {
                     setSelectedSession(session);
                     navigate("/history");
                   }}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       setSelectedSession(session);
@@ -1234,12 +1268,15 @@ export function HistoryScreen() {
                             setConfirmDeleteId(session.id);
                             setPendingDeleteMeta({ mode: session.mode, interactionId: (session as any).interaction_id });
                           }}
+                          aria-label="Delete session"
                           disabled={deletingId === session.id}
                           style={{
                             border: "none",
                             background: "none",
                             color: "rgba(26,18,8,0.3)",
-                            padding: 2,
+                            padding: 8,
+                            minWidth: 40,
+                            minHeight: 40,
                             opacity: deletingId === session.id ? 0.4 : 1,
                           }}
                         >
@@ -1262,6 +1299,11 @@ export function HistoryScreen() {
                 </div>
               );
             })
+          )}
+          {!loading && !loadError && hasMore && (
+            <button type="button" disabled={loadingMore} onClick={() => void loadMore()} style={{ padding: "12px 18px", borderRadius: 16, border: "1px solid #D8CCBC", marginTop: 8 }}>
+              {loadingMore ? "Loading…" : "Load more history"}
+            </button>
           )}
         </div>
       </div>

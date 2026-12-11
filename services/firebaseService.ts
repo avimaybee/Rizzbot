@@ -16,7 +16,7 @@ import {
   onAuthStateChanged,
   updateProfile,
 } from 'firebase/auth';
-import { getAnalytics, logEvent } from 'firebase/analytics';
+import { getAnalytics, isSupported, logEvent } from 'firebase/analytics';
 import { logger } from './logger';
 
 // Firebase Configuration
@@ -37,7 +37,9 @@ let analytics: any = null;
 
 // Initialize analytics only in browser environment
 if (typeof window !== 'undefined') {
-  analytics = getAnalytics(app);
+  void isSupported().then((supported) => {
+    if (supported) analytics = getAnalytics(app);
+  }).catch((error) => logger.warn("Analytics unavailable", error));
 }
 
 // ============================================

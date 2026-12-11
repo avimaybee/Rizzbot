@@ -120,7 +120,7 @@ function WellbeingModal() {
 }
 
 function AppRouter() {
-  const { authLoading } = useAppContext();
+  const { authLoading, authUser } = useAppContext();
 
   if (authLoading) {
     return (
@@ -158,7 +158,7 @@ function AppRouter() {
   return (
     <div className="app-shell">
       <ErrorBoundary label="router">
-        <RouterProvider router={router} />
+        <RouterProvider key={authUser?.uid || "signed-out"} router={router} />
       </ErrorBoundary>
       <WellbeingModal />
     </div>

@@ -97,21 +97,14 @@ export async function onRequest(context: any) {
     const nextRev = currentRevision + 1;
     const json = JSON.stringify(entries);
     try {
-      await db.prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=excluded.revision, updated_at=excluded.updated_at WHERE chat_ledgers.revision=?`)
+      const result = await db.prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=excluded.revision, updated_at=excluded.updated_at WHERE chat_ledgers.revision=?`)
         .bind(uid, json, nextRev, now, currentRevision).run();
-    } catch {
-      // Fallback for older SQLite without upsert-where: conditional update then insert
-      const upd: any = await db.prepare(`UPDATE chat_ledgers SET entries_json=?, revision=?, updated_at=? WHERE uid=? AND revision=?`).bind(json, nextRev, now, uid, currentRevision).run().catch(() => null);
-      const changed = (upd as any)?.changes ?? (upd as any)?.meta?.changes ?? 0;
-      if (!changed) {
-        const exists = await db.prepare(`SELECT uid FROM chat_ledgers WHERE uid=?`).bind(uid).first().catch(() => null);
-        if (!exists) {
-          await db.prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)`).bind(uid, json, nextRev, now).run().catch(() => {});
-        } else {
-          const latest = (await db.prepare(`SELECT entries_json, revision FROM chat_ledgers WHERE uid=?`).bind(uid).first().catch(() => null)) as any;
-          return new Response(JSON.stringify({ error: "conflict", message: "Memory changed in another chat. Review the latest version before saving.", entries: sanitizeEntries(safeParse(latest?.entries_json)), revision: latest?.revision ?? currentRevision }), { status: 409, headers: cors });
-        }
+      if (!(result.meta?.changes ?? result.changes)) {
+        const latest = await db.prepare(`SELECT entries_json, revision FROM chat_ledgers WHERE uid=?`).bind(uid).first();
+        return new Response(JSON.stringify({ error: "conflict", message: "Memory changed in another chat. Review the latest version before saving.", entries: sanitizeEntries(safeParse(latest?.entries_json)), revision: latest?.revision ?? currentRevision }), { status: 409, headers: cors });
       }
+    } catch {
+      return new Response(JSON.stringify({ error: "unavailable", message: "Couldn’t save memory. Try again." }), { status: 503, headers: cors });
     }
     return new Response(JSON.stringify({ entries, revision: nextRev }), { status: 200, headers: cors });
   }

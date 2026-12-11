@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import { parseNdjsonLines } from "./chatStream";
+import { parseNdjsonLines, readChatStream } from "./chatStream";
 import { chatErrorCopy, normalizeSettingsResponse } from "./chatApi";
 import { classifyExistingTurn, fingerprintTurnInput } from "../functions/lib/chatStore";
 
@@ -95,5 +95,43 @@ describe("turn duplicate/stale classifier (persistence regression)", () => {
     const c = fingerprintTurnInput({ text: "hi!", attachmentKeys: [], ref: undefined });
     expect(a).toBe(b);
     expect(a).not.toBe(c);
+  });
+});
+
+
+describe("live chat stream recovery", () => {
+  const stream = (text: string) => {
+    const bytes = new TextEncoder().encode(text);
+    return new ReadableStream<Uint8Array>({ start(controller) {
+      // Byte boundaries intentionally split UTF-8 and JSON framing.
+      for (const byte of bytes) controller.enqueue(new Uint8Array([byte]));
+      controller.close();
+    } });
+  };
+  test("decodes split UTF-8 and a terminal event without a trailing newline", async () => {
+    let text = "";
+    let done = 0;
+    await readChatStream(stream('{"type":"delta","text":"hey 👋"}\n{"type":"done","turn":{"id":"t"}}'), {
+      onDelta: (delta) => { text += delta; }, onDone: () => { done++; },
+      onError: () => { throw new Error("unexpected error"); },
+    });
+    expect(text).toBe("hey 👋");
+    expect(done).toBe(1);
+  });
+  test("a disconnected stream exits the writing state", async () => {
+    let code = "";
+    await readChatStream(stream('{"type":"accepted","turnId":"t"}\n'), {
+      onError: (error) => { code = error; },
+    });
+    expect(code).toBe("interrupted");
+  });
+  test("late errors cannot replace a completed reply, and titles still arrive", async () => {
+    let errors = 0;
+    let title = "";
+    await readChatStream(stream('{"type":"done","turn":{"id":"t"}}\n{"type":"error"}\n{"type":"title","title":"New title"}'), {
+      onError: () => { errors++; }, onTitle: (value) => { title = value; },
+    });
+    expect(errors).toBe(0);
+    expect(title).toBe("New title");
   });
 });

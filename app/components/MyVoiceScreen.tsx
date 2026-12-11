@@ -1,3 +1,4 @@
+import { optimizeImageFile } from "../utils/imageOptimize";
 import { useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import {
@@ -139,16 +140,7 @@ const mapExtractionToProfile = (
 
 const defaultProfile = profileFromAnswers([1, 1, 1, 1, 1, 1]);
 
-const toDataUrl = (file: File): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") resolve(reader.result);
-      else reject(new Error("Invalid image"));
-    };
-    reader.onerror = () => reject(reader.error || new Error("Unable to read file"));
-    reader.readAsDataURL(file);
-  });
+const toDataUrl = async (file: File): Promise<string> => (await optimizeImageFile(file)).preview;
 
 export function MyVoiceScreen() {
   const navigate = useNavigate();
@@ -198,7 +190,11 @@ export function MyVoiceScreen() {
     }
     if (isLast) {
       const mapped = profileFromAnswers(nextAnswers);
-      setProfileDraft(mapped);
+      setProfileDraft({ ...userProfile, ...mapped,
+        learnedSamples: userProfile?.learnedSamples, cadenceNotes: userProfile?.cadenceNotes, sampleCount: userProfile?.sampleCount,
+        signaturePatterns: userProfile?.signaturePatterns || [],
+        rawSamples: sampleTexts.some((sample) => sample.trim()) ? sampleTexts.filter((sample) => sample.trim()) : userProfile?.rawSamples || [],
+      });
       setMode("result");
     } else {
       setCurrentQ((prev) => prev + 1);
@@ -228,8 +224,10 @@ export function MyVoiceScreen() {
         screenshots: screenshots.length ? screenshots : undefined,
         sampleTexts: sampleTexts.filter((t) => t.trim()) || undefined,
       });
+      if (!result?.profile || result.confidence <= 0) throw new Error("Could not identify your texting style.");
       setAnalysisResult(result);
-      setProfileDraft(mapExtractionToProfile(result, sampleTexts));
+      const extracted = mapExtractionToProfile(result, sampleTexts);
+      setProfileDraft({ ...userProfile, ...extracted, rawSamples: extracted.rawSamples?.length ? extracted.rawSamples : userProfile?.rawSamples || [] });
       setMode("result");
       toast("Voice profile updated from analysis", "success");
     } catch {
@@ -386,6 +384,7 @@ export function MyVoiceScreen() {
                   <button
                     key={i}
                     onClick={() => setSelectedOption(i)}
+                    aria-pressed={selectedOption === i}
                     className="cursor-pointer hover-scale fade-press"
                     style={{
                       minHeight: 48,
@@ -449,6 +448,7 @@ export function MyVoiceScreen() {
           <div className="pb-6">
             <button
               onClick={handleNext}
+              disabled={selectedOption === null}
               className="fade-press cursor-pointer"
               style={{
                 width: "100%",
@@ -475,6 +475,7 @@ export function MyVoiceScreen() {
                 if (canAnalyze) {
                   void analyzeWithAI();
                 } else {
+                  setProfileDraft(userProfile || profileFromAnswers(answers));
                   setMode("result");
                 }
               }}

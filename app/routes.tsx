@@ -122,14 +122,6 @@ function ProtectedChatIncognito() {
   );
 }
 
-function ProtectedChatThread() {
-  return (
-    <RequireAuth>
-      <LazyScreen><ChatScreen /></LazyScreen>
-    </RequireAuth>
-  );
-}
-
 function ProtectedSettings() {
   return (
     <RequireAuth>
@@ -158,7 +150,7 @@ export const router = createBrowserRouter([
       { path: "/home", Component: RedirectToChat },
       { path: "/chat", Component: ProtectedChat },
       { path: "/chat/incognito", Component: ProtectedChatIncognito },
-      { path: "/chat/:threadId", Component: ProtectedChatThread },
+      { path: "/chat/:threadId", Component: ProtectedChat },
       { path: "/settings", Component: ProtectedSettings },
       { path: "/settings/memory", Component: ProtectedMemory },
       { path: "/quick", Component: ProtectedQuick },

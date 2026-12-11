@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authHeaders";
 import { SimResult, Persona, SimAnalysisResult, UserStyleProfile, ClinicalNotes, TherapistResponse } from "../types";
 import { getAuthHeaders } from "./authHeaders";
 import { logger } from "./logger";
@@ -24,7 +25,7 @@ async function opencodeGenerate(args: {
   effort?: "medium" | "low" | "high";
 }): Promise<{ text: string; model: string }> {
   const authHeaders = await getAuthHeaders();
-  const res = await fetch("/api/opencode/generate", {
+  const res = await authenticatedFetch("/api/opencode/generate", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -166,7 +167,7 @@ export const extractUserStyle = async (request: { screenshots?: string[]; sample
     });
     return cleanJson(text);
   } catch {
-    return { profile: { capitalization: "always_lowercase", punctuation: "minimal", emojiFrequency: "light", favoriteEmojis: [], commonPhrases: [], messageLengthTendency: "short", energyLevel: "chill", openerStyle: "", closerStyle: "" }, confidence: 0, extractedPatterns: [], summary: "neutral texter" };
+    throw new Error("Couldn’t analyze your texting style. Try again.");
   }
 };
 
@@ -253,7 +254,7 @@ export const streamTherapistAdvice = async (
   const contents = [...history, { role: "user" as const, parts }];
 
   const authHeaders = await getAuthHeaders();
-  const res = await fetch("/api/opencode/stream", {
+  const res = await authenticatedFetch("/api/opencode/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify({ contents, systemInstruction: THERAPIST_SI, tools: THERAPIST_TOOLS }),

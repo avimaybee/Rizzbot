@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authHeaders";
 import { UserStyleProfile } from '../types';
 import { getAuthHeaders } from './authHeaders';
 import { QuickImageAttachment } from './quickAdviceService';
@@ -14,7 +15,7 @@ export async function triggerPassiveVoiceLearning(
 
   try {
     const authHeaders = await getAuthHeaders();
-    const res = await fetch('/api/voice/learn', {
+    const res = await authenticatedFetch('/api/voice/learn', {
       method: 'POST',
       headers: {
         ...authHeaders,

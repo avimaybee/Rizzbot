@@ -20,6 +20,8 @@ export const useVoiceRecorder = (): UseVoiceRecorderReturn => {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+  const startingRef = useRef(false);
   const mimeTypeRef = useRef<string>('audio/webm');
   const timerRef = useRef<number | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -45,12 +47,15 @@ export const useVoiceRecorder = (): UseVoiceRecorderReturn => {
   }, []);
 
   const startRecording = useCallback(async () => {
+    if (startingRef.current || mediaRecorderRef.current?.state === "recording") return;
+    startingRef.current = true;
     setError(null);
     setAudioBlob(null);
     chunksRef.current = [];
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = stream;
 
       // Determine supported MIME type
@@ -88,13 +93,23 @@ export const useVoiceRecorder = (): UseVoiceRecorderReturn => {
       }, 1000);
 
     } catch (err: any) {
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+      try {
+        if (mediaRecorderRef.current?.state === "recording") mediaRecorderRef.current.stop();
+      } catch { /* The recorder may have stopped with the stream. */ }
+      if (timerRef.current) { window.clearInterval(timerRef.current); timerRef.current = null; }
+      if (animationFrameRef.current) { cancelAnimationFrame(animationFrameRef.current); animationFrameRef.current = null; }
+      if (audioContextRef.current) { void audioContextRef.current.close().catch(() => {}); audioContextRef.current = null; }
+      setIsRecording(false);
+      setVolume(0);
       console.error('Failed to start recording:', err);
       if (err.name === 'NotAllowedError') {
         setError('Microphone permission denied');
       } else {
         setError('Could not access microphone');
       }
-    }
+    } finally { startingRef.current = false; }
   }, [updateVolume]);
 
   const stopRecording = useCallback((): Promise<Blob | null> => {
@@ -139,7 +154,9 @@ export const useVoiceRecorder = (): UseVoiceRecorderReturn => {
   }, []);
   // Release the microphone, timers, and audio context if the hook unmounts mid-recording
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       const recorder = mediaRecorderRef.current;
       if (recorder && recorder.state === "recording") {
         recorder.stop();

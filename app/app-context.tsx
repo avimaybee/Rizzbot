@@ -1,3 +1,4 @@
+import { revokeCachedMediaUrls } from "../services/mediaService";
 import React, {
   createContext,
   useCallback,
@@ -5,12 +6,14 @@ import React, {
   useEffect,
   useMemo,
   useState,
+  useRef,
 } from "react";
 import {
   AuthUser,
   onAuthChange,
   signOutUser,
   logScreenView,
+  getCurrentUser,
 } from "../services/firebaseService";
 import { clearUserSessionState } from "./utils/useSessionState";
 import {
@@ -44,6 +47,7 @@ interface AppContextValue {
   userId: number | null;
   userProfile: UserStyleProfile | null;
   appSettings: AppSettingsWire;
+  settingsError: string | null;
   refreshAppSettings: () => Promise<void>;
   saveAppSettings: (
     patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
@@ -103,6 +107,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [userId, setUserId] = useState<number | null>(null);
   const [userProfile, setUserProfile] = useState<UserStyleProfile | null>(null);
+  const settingsSaveQueue = useRef<Promise<void>>(Promise.resolve());
+  const settingsSaveRevision = useRef(0);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [appSettings, setAppSettings] = useState<AppSettingsWire>(() => {
     try {
       const h = localStorage.getItem("rizzbot_haptics");
@@ -119,6 +126,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const unsubscribe = onAuthChange((user) => {
+      revokeCachedMediaUrls();
+      settingsSaveRevision.current++;
+      setSettingsError(null);
+      setUserId(null);
+      setUserProfile(null);
+      setAppSettings(DEFAULT_APP_SETTINGS);
       setAuthUser(user);
       setAuthLoading(false);
       if (!user) {
@@ -191,6 +204,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authUser]);
 
+  useEffect(() => {
+    const flush = () => { void flushPendingSessions().catch(() => {}); };
+    window.addEventListener("online", flush);
+    return () => window.removeEventListener("online", flush);
+  }, []);
+
   const runWellbeingCheck = useCallback(() => {
     if (!authUser) return;
     const reason = checkWellbeing(authUser.uid);
@@ -207,7 +226,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const saveUserProfile = useCallback(
     async (profile: UserStyleProfile) => {
-      if (!userId) throw new Error("No user ID available");
+      if (!userId) throw new Error("Your account is still loading. Try again in a moment.");
+      if (getCurrentUser()?.uid !== authUser?.uid) throw new Error("account_changed");
       await saveStyleProfile({
         user_id: userId,
         emoji_usage: profile.emojiUsage,
@@ -240,6 +260,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const applyLearnedProfile = useCallback(
     (profile: UserStyleProfile) => {
+      if (getCurrentUser()?.uid !== authUser?.uid) return;
       setUserProfile((prev) => {
         const merged: UserStyleProfile = {
           ...(prev || profile),
@@ -288,13 +309,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return merged;
       });
       if (!authUser) return;
-      try {
-        const saved = await updateAppSettings(patch);
-        setAppSettings(saved);
-        syncHapticsCache(saved.hapticsEnabled);
-      } catch { /* retain optimistic state cleanly */ }
+      const uid = authUser.uid;
+      const revision = ++settingsSaveRevision.current;
+      const previous = appSettings;
+      setSettingsError(null);
+      const save = async () => {
+        if (getCurrentUser()?.uid !== uid) return;
+        try {
+          const saved = await updateAppSettings(patch);
+          if (settingsSaveRevision.current === revision && getCurrentUser()?.uid === uid) {
+            setAppSettings(saved);
+            syncHapticsCache(saved.hapticsEnabled);
+          }
+        } catch {
+          if (settingsSaveRevision.current !== revision || getCurrentUser()?.uid !== uid) return;
+          setSettingsError("Couldn’t save that setting. Try again.");
+          const restored = await getAppSettings().catch(() => previous);
+          if (settingsSaveRevision.current === revision && getCurrentUser()?.uid === uid) {
+            setAppSettings(restored);
+            syncHapticsCache(restored.hapticsEnabled);
+          }
+        }
+      };
+      settingsSaveQueue.current = settingsSaveQueue.current.then(save, save);
+      await settingsSaveQueue.current;
     },
-    [authUser]
+    [authUser, appSettings]
   );
 
   const dismissWellbeingForDay = useCallback(() => {
@@ -310,6 +350,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       userId,
       userProfile,
       appSettings,
+      settingsError,
       refreshAppSettings,
       saveAppSettings,
       saveUserProfile,
@@ -326,6 +367,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       userId,
       userProfile,
       appSettings,
+      settingsError,
       refreshAppSettings,
       saveAppSettings,
       saveUserProfile,

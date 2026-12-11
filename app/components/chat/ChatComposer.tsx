@@ -69,6 +69,8 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const mountedRef = useRef(true);
+  const startingRecordingRef = useRef(false);
   const mimeTypeRef = useRef<string>("audio/webm");
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -111,14 +113,19 @@ export function ChatComposer(props: ChatComposerProps) {
     setAudioLevel(0);
   };
 
-  useEffect(() => () => {
-    cancelledRef.current = true;
-    try {
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-        mediaRecorderRef.current.stop();
-      }
-    } catch { /* ignore */ }
-    cleanupAudioHardware();
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      fileQueueRef.current = [];
+      cancelledRef.current = true;
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.stop();
+        }
+      } catch { /* ignore */ }
+      cleanupAudioHardware();
+    };
   }, []);
 
   useEffect(() => {
@@ -166,6 +173,7 @@ export function ChatComposer(props: ChatComposerProps) {
         }
         try {
           const image = await optimizeImageFile(file);
+          if (!mountedRef.current) return;
           const total = attachmentsRef.current.reduce((bytes, item) => bytes + decodedBytes(item.data), 0);
           if (total + decodedBytes(image.data) > MAX_ATTACHMENT_BYTES) {
             skippedBytes++;
@@ -182,7 +190,7 @@ export function ChatComposer(props: ChatComposerProps) {
       if (skippedCount) notes.push(`${skippedCount} skipped — up to ${MAX_QUICK_SCREENSHOTS} images at once.`);
       if (skippedBytes) notes.push(`${skippedBytes} skipped — total images capped at 8 MB.`);
       if (skippedNonImage) notes.push(`${skippedNonImage} non-image file${skippedNonImage > 1 ? "s" : ""} skipped.`);
-      props.onSkippedNoteChange(notes.length ? notes.join(" ") : null);
+      if (mountedRef.current) props.onSkippedNoteChange(notes.length ? notes.join(" ") : null);
       optimizingRef.current = false;
       setOptimizing(false);
     }
@@ -202,6 +210,7 @@ export function ChatComposer(props: ChatComposerProps) {
     setVoiceError(null);
     try {
       const result = await transcribeAudio(blob, "therapist");
+      if (!mountedRef.current) return;
       const text = (result.cleanedTranscript || result.transcript || "").trim();
       if (!text) {
         setVoiceError("Didn’t catch any clear words in that clip.");
@@ -235,6 +244,8 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const startRecording = async () => {
+    if (startingRecordingRef.current || recording || transcribing) return;
+    startingRecordingRef.current = true;
     cursorPosRef.current = props.textareaRef.current?.selectionStart ?? draftRef.current.length;
     setVoiceError(null);
     setCapturedBlob(null);
@@ -246,6 +257,7 @@ export function ChatComposer(props: ChatComposerProps) {
     haptics.light();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = stream;
       const preferredMime = getSupportedMimeType();
       let rec: MediaRecorder;
@@ -327,7 +339,7 @@ export function ChatComposer(props: ChatComposerProps) {
     } catch {
       cleanupAudioHardware();
       setVoiceError("Microphone access is off. You can still type.");
-    }
+    } finally { startingRecordingRef.current = false; }
   };
 
   const cancelRecording = () => {

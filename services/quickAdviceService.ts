@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authHeaders";
 import {
   QuickAdviceResponse,
   UserStyleProfile,
@@ -104,21 +105,26 @@ function toImageAttachment(screenshot: string): QuickImageAttachment {
 async function postQuickNDJSON(
   prompt: string,
   images: QuickImageAttachment[],
-  onStatus?: (status: QuickModelStatus) => void
+  onStatus?: (status: QuickModelStatus) => void,
+  signal?: AbortSignal
 ): Promise<QuickAdviceResponse> {
   const authHeaders = await getAuthHeaders();
-  const response = await fetch('/api/opencode/quick', {
+  const response = await authenticatedFetch('/api/opencode/quick', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       ...authHeaders,
     },
     body: JSON.stringify({ prompt, images }),
+    signal,
   });
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Quick Mode request failed (${response.status}): ${errText.slice(0, 200)}`);
+    const message = response.status === 401 ? "Sign in again to use Quick Mode."
+      : response.status === 429 ? "You’ve sent several requests. Wait a moment and try again."
+      : response.status === 413 ? "That input is too large. Try fewer screenshots or shorter text."
+      : "Couldn’t start the analysis. Please try again.";
+    throw new Error(message);
   }
 
   if (!response.body) {
@@ -129,52 +135,57 @@ async function postQuickNDJSON(
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done && !buffer.trim()) break;
+      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
 
-    let newlineIndex = buffer.indexOf('\n');
-    while (newlineIndex !== -1) {
-      const line = buffer.slice(0, newlineIndex).trim();
-      buffer = buffer.slice(newlineIndex + 1);
-      newlineIndex = buffer.indexOf('\n');
+      let newlineIndex = buffer.indexOf('\n');
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        newlineIndex = buffer.indexOf('\n');
 
-      if (!line) continue;
-      let event: Record<string, unknown>;
-      try {
-        event = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
+        if (!line) continue;
+        let event: Record<string, unknown>;
+        try {
+          event = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
 
-      if (event.type === 'ping') {
-        continue;
+        if (event.type === 'ping') {
+          continue;
+        }
+        if (event.type === 'status' && onStatus) {
+          onStatus({
+            model: String(event.model || ''),
+            effort: String(event.effort || ''),
+            attempt: Number(event.attempt || 1),
+          });
+          continue;
+        }
+        if (event.type === 'error') {
+          throw new Error(event.code === 'allowance' ? 'The AI service is at its usage limit. Try again later.' : 'Couldn’t finish the analysis. Please try again.');
+        }
+        if (event.type === 'result') {
+          const rawData = (event.data ?? {}) as Partial<QuickAdviceResponse>;
+          return normalizeQuickAdviceResponse({
+            ...rawData,
+            modelUsed: typeof event.model === 'string' ? event.model : undefined,
+            siVersion: typeof event.siVersion === 'string' ? event.siVersion : undefined,
+          });
+        }
       }
-      if (event.type === 'status' && onStatus) {
-        onStatus({
-          model: String(event.model || ''),
-          effort: String(event.effort || ''),
-          attempt: Number(event.attempt || 1),
-        });
-        continue;
-      }
-      if (event.type === 'error') {
-        const details = Array.isArray(event.details) ? ` (${(event.details as string[]).join(' | ')})` : '';
-        throw new Error(`${String(event.message || 'Generation failed')}${details}`);
-      }
-      if (event.type === 'result') {
-        const rawData = (event.data ?? {}) as Partial<QuickAdviceResponse>;
-        return normalizeQuickAdviceResponse({
-          ...rawData,
-          modelUsed: typeof event.model === 'string' ? event.model : undefined,
-          siVersion: typeof event.siVersion === 'string' ? event.siVersion : undefined,
-        });
-      }
+      if (done) break;
     }
-  }
 
-  throw new Error('Quick Mode stream closed before returning a result.');
+    throw new Error('Connection interrupted before the analysis finished. Please try again.');
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 /**
@@ -190,6 +201,7 @@ export async function getQuickAdvice(
     userStyle?: UserStyleProfile | null;
     screenshots?: string[];
     userId?: string;
+    signal?: AbortSignal;
   },
   image?: QuickImageAttachment | ((status: QuickModelStatus) => void),
   stage?: string,
@@ -208,6 +220,7 @@ export async function getQuickAdvice(
       userStyle?: UserStyleProfile | null;
       screenshots?: string[];
       userId?: string;
+      signal?: AbortSignal;
     };
     const screenshots = Array.isArray(req.screenshots) ? req.screenshots : [];
     const images: QuickImageAttachment[] = screenshots.slice(0, 10).map(toImageAttachment);
@@ -222,7 +235,7 @@ export async function getQuickAdvice(
     });
     // onStatus passed as 2nd arg in object form
     const statusCb = typeof image === 'function' ? (image as unknown as (s: QuickModelStatus) => void) : undefined;
-    return postQuickNDJSON(prompt, images, statusCb);
+    return postQuickNDJSON(prompt, images, statusCb, req.signal);
   }
 
   // New positional form

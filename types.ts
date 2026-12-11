@@ -125,6 +125,7 @@ export interface StyleExtractionResponse {
  * Fast lane - no persona setup needed.
  */
 export interface QuickAdviceRequest {
+  signal?: AbortSignal;
   theirMessage: string; // What they sent
   yourDraft?: string; // Optional: what you're thinking of saying
   context?: 'stranger' | 'new' | 'talking' | 'dating' | 'complicated' | 'ex' | 'friends';
