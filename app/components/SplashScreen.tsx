@@ -8,6 +8,7 @@ import { useAppContext } from "../app-context";
 export function SplashScreen() {
   const navigate = useNavigate();
   const { authUser, authLoading } = useAppContext();
+  const waiting = authLoading || Boolean(authUser);
 
   useEffect(() => {
     if (!authLoading && authUser) {
@@ -16,8 +17,14 @@ export function SplashScreen() {
   }, [authLoading, authUser, navigate]);
 
   const handleGetStarted = () => {
-    const onboarded = localStorage.getItem("rizzbot_onboarded");
-    navigate(onboarded ? "/auth" : "/onboarding");
+    if (waiting) return;
+    let onboarded = false;
+    try {
+      onboarded = Boolean(localStorage.getItem("rizzbot_onboarded"));
+    } catch {
+      // Storage unavailable — treat as a first visit.
+    }
+    navigate(onboarded ? "/auth" : "/onboarding", { replace: true });
   };
 
   return (
@@ -88,26 +95,50 @@ export function SplashScreen() {
           initial={{ opacity: 0, y: 16 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5, delay: 0.35 }}
+          type="button"
           onClick={handleGetStarted}
-          className="w-full cursor-pointer transition-colors"
+          disabled={waiting}
+          aria-busy={waiting}
+          className={`w-full transition-colors ${waiting ? "cursor-default" : "cursor-pointer"}`}
           style={{
             height: 56,
             borderRadius: 100,
-            backgroundColor: "#C8522A",
-            color: "#FFFFFF",
+            backgroundColor: waiting ? "#E8E0D4" : "#C8522A",
+            color: waiting ? "#6B5D4D" : "#FFFFFF",
             fontFamily: "'DM Sans', sans-serif",
             fontSize: 15,
             fontWeight: 600,
             border: "none",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 10,
           }}
-          onMouseEnter={(e) =>
-            (e.currentTarget.style.backgroundColor = "#A8401C")
-          }
-          onMouseLeave={(e) =>
-            (e.currentTarget.style.backgroundColor = "#C8522A")
-          }
+          onMouseEnter={(e) => {
+            if (!waiting) e.currentTarget.style.backgroundColor = "#A8401C";
+          }}
+          onMouseLeave={(e) => {
+            if (!waiting) e.currentTarget.style.backgroundColor = "#C8522A";
+          }}
         >
-          Get Started →
+          {waiting ? (
+            <>
+              <span
+                className="animate-spin"
+                aria-hidden="true"
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: "50%",
+                  border: "2px solid rgba(26, 18, 8, 0.2)",
+                  borderTopColor: "rgba(26, 18, 8, 0.6)",
+                }}
+              />
+              <span>Loading…</span>
+            </>
+          ) : (
+            "Get Started →"
+          )}
         </motion.button>
 
         <motion.p

@@ -126,7 +126,8 @@ export interface StyleExtractionResponse {
  */
 export interface QuickAdviceRequest {
   signal?: AbortSignal;
-  theirMessage: string; // What they sent
+  theirMessage: string; // What they sent / conversation context
+  goal?: string; // Optional private goal/direction when screenshots are attached
   yourDraft?: string; // Optional: what you're thinking of saying
   context?: 'stranger' | 'new' | 'talking' | 'dating' | 'complicated' | 'ex' | 'friends';
   userStyle?: UserStyleProfile; // If available from onboarding

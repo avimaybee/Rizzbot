@@ -49,7 +49,12 @@ export async function onRequest(context: any) {
     let dbUserId = userRow?.id;
 
     if (!dbUserId && request.method !== 'POST') {
-      return new Response(JSON.stringify({ error: 'User mapping not found in database' }), {
+      // Distinguish "account mapping missing" from a normal empty history:
+      // the client treats this 404 as a load error with retry, not as [].
+      return new Response(JSON.stringify({
+        error: 'User mapping not found in database',
+        code: 'USER_MAPPING_NOT_FOUND',
+      }), {
         status: 404,
         headers: corsHeaders,
       });

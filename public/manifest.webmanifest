@@ -1,11 +1,11 @@
 {
+  "id": "/",
   "name": "Rizzbot",
   "short_name": "Rizzbot",
   "description": "Your AI wingman — analyze texts, practice replies, and ghost-risk before you send.",
-  "start_url": "/",
+  "start_url": "/chat",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait",
   "background_color": "#F5EFE6",
   "theme_color": "#F5EFE6",
   "lang": "en",
@@ -24,10 +24,44 @@
       "purpose": "any"
     },
     {
-      "src": "/icon-512.png",
+      "src": "/icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon-maskable-512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "New chat",
+      "short_name": "New chat",
+      "description": "Start a fresh conversation",
+      "url": "/chat",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Quick reply",
+      "short_name": "Quick",
+      "description": "Get a quick reply suggestion",
+      "url": "/quick",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

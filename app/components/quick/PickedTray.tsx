@@ -37,8 +37,8 @@ export const PickedTray: React.FC<PickedTrayProps> = ({
         <button
           type="button"
           onClick={onClear}
-          className="cursor-pointer text-xs font-medium text-[rgba(26,18,8,0.5)] hover:text-[#1A1208] transition-colors"
-          style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif" }}
+          className="cursor-pointer inline-flex items-center justify-center text-xs font-medium text-[rgba(26,18,8,0.5)] hover:text-[#1A1208] transition-colors"
+          style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", minHeight: 44, minWidth: 44, padding: "0 8px", margin: "-11px -8px -11px 0" }}
         >
           Clear
         </button>
@@ -63,8 +63,8 @@ export const PickedTray: React.FC<PickedTrayProps> = ({
               type="button"
               onClick={() => onRemove(item.key)}
               aria-label="Remove picked line"
-              className="cursor-pointer shrink-0 p-1 rounded-md text-[rgba(26,18,8,0.4)] hover:text-[#1A1208] transition-colors"
-              style={{ background: "none", border: "none" }}
+              className="cursor-pointer shrink-0 flex items-center justify-center rounded-md text-[rgba(26,18,8,0.4)] hover:text-[#1A1208] transition-colors"
+              style={{ background: "none", border: "none", width: 44, height: 44, margin: "-10px -10px -10px -4px", padding: 0 }}
             >
               <X size={13} strokeWidth={2} />
             </button>
@@ -78,7 +78,7 @@ export const PickedTray: React.FC<PickedTrayProps> = ({
         className="w-full cursor-pointer inline-flex items-center justify-center gap-1.5 rounded-xl font-semibold transition-colors"
         style={{
           marginTop: 10,
-          height: 40,
+          height: 44,
           backgroundColor: copied ? "#EAF0EA" : "#F5E8E0",
           color: copied ? "#466348" : "#A8401C",
           fontFamily: "'DM Sans', sans-serif",

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Brain, Clock, History, Lock, MessageSquarePlus, Mic, Pencil, Search, Settings, Trash2, X } from "lucide-react";
 import { useNavigate } from "react-router";
@@ -12,6 +12,8 @@ interface ThreadDrawerProps {
   hasMore: boolean;
   onLoadMore: () => void;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onOpenThread: (id: string) => void;
   onNewChat: () => void;
   onNewIncognito: () => void;
@@ -37,8 +39,77 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
   const [deleting, setDeleting] = useState<{ id: string; title: string } | null>(null);
   const [renameError, setRenameError] = useState<string | null>(null);
+  const [renameBusy, setRenameBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+
+  // Reset transient drawer state and manage focus on open/close.
+  useEffect(() => {
+    if (props.open) {
+      restoreFocusRef.current = document.activeElement as HTMLElement | null;
+      setSearchQuery("");
+      setMenuFor(null);
+      setRenaming(null);
+      setDeleting(null);
+      setRenameError(null);
+      setRenameBusy(false);
+      setDeleteError(null);
+      setDeleteBusy(false);
+      const raf = requestAnimationFrame(() => closeBtnRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+    setSearchQuery("");
+    setMenuFor(null);
+    setRenaming(null);
+    setDeleting(null);
+    setRenameError(null);
+    setRenameBusy(false);
+    setDeleteError(null);
+    setDeleteBusy(false);
+    const target = restoreFocusRef.current;
+    restoreFocusRef.current = null;
+    if (target && typeof target.focus === "function") {
+      requestAnimationFrame(() => { try { target.focus({ preventScroll: true }); } catch { /* ignore */ } });
+    }
+  }, [props.open]);
+
+  useEffect(() => {
+    if (!props.open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (deleting) {
+        if (!deleteBusy) { setDeleting(null); setDeleteError(null); }
+        return;
+      }
+      if (renaming) {
+        if (!renameBusy) { setRenaming(null); setRenameError(null); }
+        return;
+      }
+      if (menuFor) { setMenuFor(null); return; }
+      props.onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [props.open, deleting, renaming, deleteBusy, renameBusy, menuFor, props.onClose]);
+
+  const saveRename = async () => {
+    if (!renaming || renameBusy) return;
+    const t = renaming.title.trim();
+    if (t.length < 1 || t.length > 56) { setRenameError("Use 1–56 characters."); return; }
+    setRenameBusy(true);
+    setRenameError(null);
+    try {
+      await props.onRename(renaming.id, t);
+      setRenaming(null);
+      setRenameError(null);
+    } catch {
+      setRenameError("Couldn’t save. Try again.");
+    } finally {
+      setRenameBusy(false);
+    }
+  };
 
   const runDelete = async () => {
     if (!deleting || deleteBusy) return;
@@ -53,6 +124,9 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
       setDeleteBusy(false);
     }
   };
+
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = q ? props.threads.filter((t) => t.title.toLowerCase().includes(q)) : props.threads;
 
   return (
     <AnimatePresence>
@@ -80,7 +154,7 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
           >
         <div className="flex items-center justify-between" style={{ padding: "12px 12px 8px 16px" }}>
           <h2 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 700, color: "#1A1208" }}>Chats</h2>
-          <button type="button" onClick={props.onClose} aria-label="Close chats" className="cursor-pointer flex items-center justify-center" style={{ width: 44, height: 44, borderRadius: 12, border: "none", background: "none", color: "rgba(26,18,8,0.6)" }}>
+          <button ref={closeBtnRef} type="button" onClick={props.onClose} aria-label="Close chats" className="cursor-pointer flex items-center justify-center" style={{ width: 44, height: 44, borderRadius: 12, border: "none", background: "none", color: "rgba(26,18,8,0.6)" }}>
             <X size={19} />
           </button>
         </div>
@@ -127,59 +201,74 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
           </div>
         </div>
         <nav aria-label="Saved chats" className="flex-1 overflow-y-auto" style={{ padding: "4px 8px" }}>
-          {(() => {
-            const q = searchQuery.trim().toLowerCase();
-            const filtered = q ? props.threads.filter((t) => t.title.toLowerCase().includes(q)) : props.threads;
-            if (props.loading && props.threads.length === 0) {
-              return <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px 8px" }}>Loading chats…</p>;
-            }
-            if (filtered.length === 0) {
-              return <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px 8px" }}>{q ? "No matching chats" : "No saved chats yet"}</p>;
-            }
-            return filtered.map((t) => (
-              <div key={t.id} style={{ position: "relative" }}>
-                <div className="transition-colors hover:bg-[#F5E8E0]/60" style={{ display: "flex", alignItems: "center", gap: 2, borderRadius: 12, backgroundColor: props.activeId === t.id ? "#F5E8E0" : "transparent", opacity: props.deletingId === t.id ? 0.6 : 1 }}>
-                  <button
-                    type="button"
-                    onClick={() => { setMenuFor(null); props.onOpenThread(t.id); }}
-                    aria-label={`Open chat ${t.title}`}
-                    className="cursor-pointer flex-1 text-left"
-                    style={{ background: "none", border: "none", padding: "10px 8px 10px 12px", minWidth: 0 }}
-                  >
-                    <span className="block truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>{t.title}</span>
-                    <span className="flex items-center gap-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.45)" }}>
-                      <Clock size={11} /> {timeAgo(t.updated_at)}
-                    </span>
+          {props.loading && props.threads.length === 0 ? (
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px 8px" }}>Loading chats…</p>
+          ) : props.error && props.threads.length === 0 ? (
+            <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px 8px" }}>
+              <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#A8401C" }}>{props.error}</span>
+              {props.onRetry && (
+                <button type="button" onClick={props.onRetry} disabled={props.loading} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}>
+                  Retry
+                </button>
+              )}
+            </div>
+          ) : filtered.length === 0 ? (
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px 8px" }}>
+              {q ? (props.hasMore ? "No matches in loaded chats yet." : "No matching chats") : "No saved chats yet"}
+            </p>
+          ) : filtered.map((t) => (
+            <div key={t.id} style={{ position: "relative" }}>
+              <div className="transition-colors hover:bg-[#F5E8E0]/60" style={{ display: "flex", alignItems: "center", gap: 2, borderRadius: 12, backgroundColor: props.activeId === t.id ? "#F5E8E0" : "transparent", opacity: props.deletingId === t.id ? 0.6 : 1 }}>
+                <button
+                  type="button"
+                  onClick={() => { setMenuFor(null); props.onOpenThread(t.id); }}
+                  aria-label={`Open chat ${t.title}`}
+                  className="cursor-pointer flex-1 text-left"
+                  style={{ background: "none", border: "none", padding: "10px 8px 10px 12px", minWidth: 0 }}
+                >
+                  <span className="block truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>{t.title}</span>
+                  <span className="flex items-center gap-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.45)" }}>
+                    <Clock size={11} /> {timeAgo(t.updated_at)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMenuFor(menuFor === t.id ? null : t.id)}
+                  aria-label={`Chat options for ${t.title}`}
+                  aria-expanded={menuFor === t.id}
+                  className="cursor-pointer flex items-center justify-center shrink-0 rounded-lg hover:bg-black/5"
+                  style={{ width: 40, height: 40, border: "none", background: "none", color: "rgba(26,18,8,0.5)" }}
+                >
+                  ⋯
+                </button>
+              </div>
+              {menuFor === t.id && (
+                <div role="menu" style={{ position: "absolute", right: 8, top: 44, zIndex: 75, minWidth: 150, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, boxShadow: "0 8px 24px rgba(26,18,8,0.14)" }}>
+                  <button type="button" role="menuitem" className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50 rounded-t-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}
+                    onClick={() => { setRenaming({ id: t.id, title: t.title }); setRenameError(null); setMenuFor(null); }}>
+                    <Pencil size={15} /> Rename
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setMenuFor(menuFor === t.id ? null : t.id)}
-                    aria-label={`Chat options for ${t.title}`}
-                    aria-expanded={menuFor === t.id}
-                    className="cursor-pointer flex items-center justify-center shrink-0 rounded-lg hover:bg-black/5"
-                    style={{ width: 40, height: 40, border: "none", background: "none", color: "rgba(26,18,8,0.5)" }}
-                  >
-                    ⋯
+                  <button type="button" role="menuitem" className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-b-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#A8401C" }}
+                    onClick={() => { setDeleting({ id: t.id, title: t.title }); setDeleteError(null); setMenuFor(null); }}>
+                    <Trash2 size={15} /> Delete
                   </button>
                 </div>
-                {menuFor === t.id && (
-                  <div role="menu" style={{ position: "absolute", right: 8, top: 44, zIndex: 75, minWidth: 150, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, boxShadow: "0 8px 24px rgba(26,18,8,0.14)" }}>
-                    <button type="button" role="menuitem" className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50 rounded-t-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}
-                      onClick={() => { setRenaming({ id: t.id, title: t.title }); setRenameError(null); setMenuFor(null); }}>
-                      <Pencil size={15} /> Rename
-                    </button>
-                    <button type="button" role="menuitem" className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-b-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#A8401C" }}
-                      onClick={() => { setDeleting({ id: t.id, title: t.title }); setMenuFor(null); }}>
-                      <Trash2 size={15} /> Delete
-                    </button>
-                  </div>
-                )}
-              </div>
-            ));
-          })()}
-          {props.hasMore && !searchQuery.trim() && (
-            <button type="button" onClick={props.onLoadMore} className="cursor-pointer w-full" style={{ height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", marginTop: 8 }}>
-              Load older chats
+              )}
+            </div>
+          ))}
+          {props.error && props.threads.length > 0 && (
+            <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px 8px" }}>
+              <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C" }}>{props.error}</span>
+              {props.onRetry && (
+                <button type="button" onClick={props.onRetry} disabled={props.loading} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}>
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+          {props.hasMore && (
+            <button type="button" onClick={props.onLoadMore} disabled={props.loading} className="cursor-pointer w-full" style={{ height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", marginTop: 8, opacity: props.loading ? 0.55 : 1 }}>
+              {props.loading ? "Loading…" : "Load older chats"}
             </button>
           )}
         </nav>
@@ -202,29 +291,29 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
       </motion.aside>
 
       {renaming && (
-        <div style={{ position: "fixed", inset: 0, zIndex: 80, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => setRenaming(null)}>
+        <div style={{ position: "fixed", inset: 0, zIndex: 80, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }} onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }}>
           <div role="dialog" aria-modal="true" aria-label="Rename chat" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}>
             <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Rename chat</h3>
             <label htmlFor="rename-input" className="sr-only">Chat title</label>
             <input
-              id="rename-input" autoFocus value={renaming.title}
-              onChange={(e) => setRenaming({ ...renaming, title: e.target.value })}
-              onKeyDown={(e) => { if (e.key === "Escape") setRenaming(null); }}
+              id="rename-input" autoFocus value={renaming.title} disabled={renameBusy}
+              onChange={(e) => { setRenaming({ ...renaming, title: e.target.value }); setRenameError(null); }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") { if (!renameBusy) { setRenaming(null); setRenameError(null); } }
+                if (e.key === "Enter") { e.preventDefault(); void saveRename(); }
+              }}
               style={{ width: "100%", marginTop: 12, height: 48, borderRadius: 12, border: "1px solid #E8E0D4", padding: "0 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 15, color: "#1A1208", backgroundColor: "#fff" }}
             />
             {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{renameError}</p>}
             <div className="flex gap-2 mt-4">
-              <button type="button" onClick={() => setRenaming(null)} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "rgba(26,18,8,0.7)" }}>Cancel</button>
+              <button type="button" onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }} disabled={renameBusy} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "rgba(26,18,8,0.7)", opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
               <button
                 type="button"
-                onClick={() => {
-                  const t = renaming.title.trim();
-                  if (t.length < 1 || t.length > 56) { setRenameError("Use 1–56 characters."); return; }
-                  props.onRename(renaming.id, t).then(() => setRenaming(null)).catch(() => setRenameError("Couldn’t save. Try again."));
-                }}
-                className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}
+                onClick={() => void saveRename()}
+                disabled={renameBusy}
+                className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}
               >
-                Save
+                {renameBusy ? "Saving…" : "Save"}
               </button>
             </div>
           </div>

@@ -1,8 +1,23 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { useNavigate } from "react-router";
 import { motion, AnimatePresence } from "motion/react";
-import { Zap, MessageSquare, Brain, ChevronRight } from "lucide-react";
+import { Zap, MessageSquare, Brain } from "lucide-react";
 import { GrainOverlay } from "./GrainOverlay";
+
+const topActionStyle: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  minHeight: 44,
+  minWidth: 44,
+  padding: "0 12px",
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 14,
+  fontWeight: 500,
+  color: "rgba(26, 18, 8, 0.68)",
+  background: "none",
+  border: "none",
+};
 
 const slides = [
   {
@@ -24,7 +39,7 @@ const slides = [
     title: "Read the room\ninstantly",
     titleAccent: "instantly",
     body: "Need options fast? Quick Mode serves up five tones — Real, Smooth, Playful, Bold, and Your Style — built straight from the chat.",
-    researchNote: "Swipe right on any line to quote or tweak it.",
+    researchNote: "Swipe or drag sideways to change the variation. Use the “…” menu on a line to pick or quote it.",
     cta: "Next",
   },
   {
@@ -47,18 +62,30 @@ export function OnboardingScreen() {
   const Icon = slide.icon;
   const isLast = index === slides.length - 1;
 
+  const handleBack = () => {
+    setIndex((i) => Math.max(0, i - 1));
+  };
+
+  const markOnboarded = () => {
+    try {
+      localStorage.setItem("rizzbot_onboarded", "1");
+    } catch {
+      // Storage unavailable — continue to auth.
+    }
+  };
+
   const handleNext = () => {
     if (isLast) {
-      localStorage.setItem("rizzbot_onboarded", "1");
-      navigate("/auth");
+      markOnboarded();
+      navigate("/auth", { replace: true });
     } else {
       setIndex((i) => i + 1);
     }
   };
 
   const handleSkip = () => {
-    localStorage.setItem("rizzbot_onboarded", "1");
-    navigate("/auth");
+    markOnboarded();
+    navigate("/auth", { replace: true });
   };
 
   return (
@@ -68,24 +95,33 @@ export function OnboardingScreen() {
     >
       <GrainOverlay />
 
-      {/* Skip */}
-      <div className="relative z-10 flex justify-end px-5 pt-4">
-        {!isLast && (
-          <button
-            onClick={handleSkip}
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 14,
-              fontWeight: 500,
-              color: "rgba(26,18,8,0.45)",
-              background: "none",
-              border: "none",
-            }}
-            className="cursor-pointer"
-          >
-            Skip
-          </button>
-        )}
+      {/* Back / Skip */}
+      <div className="relative z-10 flex items-center justify-between px-5 pt-1">
+        <div>
+          {index > 0 && (
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label="Back to previous slide"
+              className="cursor-pointer"
+              style={{ ...topActionStyle, marginLeft: -12 }}
+            >
+              Back
+            </button>
+          )}
+        </div>
+        <div>
+          {!isLast && (
+            <button
+              type="button"
+              onClick={handleSkip}
+              className="cursor-pointer"
+              style={{ ...topActionStyle, marginRight: -12 }}
+            >
+              Skip
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Slide content */}
@@ -157,7 +193,7 @@ export function OnboardingScreen() {
               {slide.body}
             </p>
 
-            {/* Research Note */}
+            {/* Good to know */}
             {slide.researchNote && (
               <div
                 className="mt-5 px-4 py-3 rounded-2xl flex items-start gap-3 text-left"
@@ -179,7 +215,7 @@ export function OnboardingScreen() {
                     lineHeight: 1.4,
                   }}
                 >
-                  <span className="font-bold text-[#C8522A]">Research Note:</span> {slide.researchNote}
+                  <span className="font-bold text-[#C8522A]">Good to know:</span> {slide.researchNote}
                 </p>
               </div>
             )}
@@ -190,10 +226,18 @@ export function OnboardingScreen() {
       {/* Bottom */}
       <div className="relative z-10 px-5 pb-6 max-w-[430px] mx-auto w-full">
         {/* Progress dots */}
-        <div className="flex justify-center gap-2 mb-4">
+        <div
+          className="flex justify-center gap-2 mb-4"
+          role="progressbar"
+          aria-label={`Onboarding progress: slide ${index + 1} of ${slides.length}`}
+          aria-valuemin={1}
+          aria-valuemax={slides.length}
+          aria-valuenow={index + 1}
+        >
           {slides.map((_, i) => (
             <motion.div
               key={i}
+              aria-hidden="true"
               animate={{
                 width: i === index ? 24 : 8,
                 backgroundColor: i === index ? "#C8522A" : "#E8E0D4",

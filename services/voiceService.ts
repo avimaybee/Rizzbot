@@ -23,9 +23,12 @@ function extForMime(mime: string): string {
   return "webm";
 }
 
+export type TranscriptionMode = 'dictation' | 'therapist' | 'practice' | 'myvoice';
+
 export const transcribeAudio = async (
   audioBlob: Blob,
-  mode: 'therapist' | 'practice' | 'myvoice'
+  mode: TranscriptionMode,
+  signal?: AbortSignal
 ): Promise<TranscriptionResponse> => {
   const formData = new FormData();
   const ext = extForMime(audioBlob.type);
@@ -34,7 +37,16 @@ export const transcribeAudio = async (
 
   const authHeaders = await getAuthHeaders();
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 45_000);
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 45_000);
+  const forwardAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', forwardAbort, { once: true });
+  }
   try {
     const response = await authenticatedFetch('/api/voice/transcribe', {
       method: 'POST',
@@ -48,7 +60,7 @@ export const transcribeAudio = async (
       let msg = 'Transcription failed';
       try {
         const errorData = JSON.parse(text) as any;
-        msg = errorData?.error || errorData?.message || msg;
+        msg = errorData?.message || errorData?.error || msg;
       } catch { /* keep default */ }
       throw new Error(msg);
     }
@@ -58,7 +70,19 @@ export const transcribeAudio = async (
     } catch {
       return { transcript: text, cleanedTranscript: text } as TranscriptionResponse;
     }
+  } catch (err) {
+    // A caller abort (e.g. ChatComposer cancel) stays an AbortError so the UI can ignore it.
+    if (signal?.aborted) throw err;
+    const name = (err as any)?.name;
+    if (timedOut || name === 'AbortError' || name === 'TimeoutError') {
+      throw new Error('Transcription took too long. Try again.');
+    }
+    if (err instanceof TypeError || name === 'TypeError') {
+      throw new Error('Connection dropped. Check your connection and try again.');
+    }
+    throw err;
   } finally {
     window.clearTimeout(timer);
+    signal?.removeEventListener('abort', forwardAbort);
   }
 };

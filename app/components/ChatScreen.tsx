@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useNavigate, useParams } from "react-router";
+import { useBlocker, useNavigate, useParams } from "react-router";
 import { ArrowDown, Brain, Check, ChevronLeft, ChevronRight, Copy, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, SquarePen, Trash2, X } from "lucide-react";
 import { useAppContext } from "../app-context";
 import {
@@ -36,10 +36,36 @@ interface ChatScreenProps {
 type UiTurn = ChatTurnWire & {
   localKey: string;
   failedCode?: string;
+  failedMessage?: string;
   localImages?: ComposerAttachment[];
   draftStartedAt?: number;
   pendingUpload?: ComposerAttachment[];
 };
+
+const NON_RETRYABLE_FAILURE_CODES = new Set([
+  "draft_active",
+  "invalid_input",
+  "unauthorized",
+  "not_found",
+  "conflict",
+  "unavailable",
+]);
+
+function isRetryableFailure(code?: string): boolean {
+  return !code || !NON_RETRYABLE_FAILURE_CODES.has(code);
+}
+
+function failedCopyFor(turn: UiTurn): string {
+  if (turn.failedMessage) return turn.failedMessage;
+  if (turn.failedCode === "allowance") return "Chat is at its usage limit. Try again later.";
+  if (turn.failedCode === "aborted") return "Stopped.";
+  if (turn.failedCode === "timeout") return "That reply took too long. Try again.";
+  if (turn.failedCode === "interrupted") return "Connection interrupted. Retry to recover your reply.";
+  if (turn.failedCode === "upload") return "Couldn’t upload those images.";
+  if (turn.failedCode === "not_found") return "This chat isn’t available.";
+  if (turn.failedCode === "unauthorized") return "Sign in to use Chat.";
+  return "Couldn’t finish that reply.";
+}
 
 function formatShortTime(iso?: string): string {
   if (!iso) return "";
@@ -57,18 +83,18 @@ function SwipeReplyWrap({
 }) {
   const [dx, setDx] = useState(0);
   const [dragging, setDragging] = useState(false);
-  const startRef = useRef<{ x: number; y: number; active: boolean; locked: boolean; firedHaptic: boolean; lastDx: number } | null>(null);
+  const startRef = useRef<{ x: number; y: number; active: boolean; locked: boolean; firedHaptic: boolean; lastDx: number; pointerId: number } | null>(null);
 
   const onPointerDown = (e: React.PointerEvent) => {
     if (!e.isPrimary || e.button > 0) return;
-    const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON") return;
-    startRef.current = { x: e.clientX, y: e.clientY, active: true, locked: false, firedHaptic: false, lastDx: 0 };
+    const target = e.target as HTMLElement | null;
+    if (target?.closest?.("input, textarea, button, a, [role='button']")) return;
+    startRef.current = { x: e.clientX, y: e.clientY, active: true, locked: false, firedHaptic: false, lastDx: 0, pointerId: e.pointerId };
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
     const st = startRef.current;
-    if (!st || !st.active) return;
+    if (!st || !st.active || e.pointerId !== st.pointerId) return;
     const diffX = e.clientX - st.x;
     const diffY = e.clientY - st.y;
     if (!st.locked) {
@@ -78,6 +104,7 @@ function SwipeReplyWrap({
       }
       if (diffX > 10 && diffX > Math.abs(diffY) * 1.25) {
         st.locked = true;
+        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* capture is best-effort */ }
         setDragging(true);
       } else {
         return;
@@ -92,11 +119,17 @@ function SwipeReplyWrap({
     setDx(clamped);
   };
 
-  const finish = () => {
+  const finish = (e?: React.PointerEvent) => {
     const st = startRef.current;
+    if (st && e && e.pointerId !== st.pointerId) return;
     startRef.current = null;
-    if (st && st.lastDx >= 44 && st.locked) {
-      onQuote();
+    if (st) {
+      try {
+        if (e?.currentTarget?.hasPointerCapture?.(st.pointerId)) e.currentTarget.releasePointerCapture(st.pointerId);
+      } catch { /* ignore */ }
+      if (st.lastDx >= 44 && st.locked) {
+        onQuote();
+      }
     }
     setDragging(false);
     setDx(0);
@@ -110,7 +143,7 @@ function SwipeReplyWrap({
       onPointerMove={onPointerMove}
       onPointerUp={finish}
       onPointerCancel={finish}
-      style={{ position: "relative", touchAction: "pan-y" }}
+      style={{ position: "relative", touchAction: "pan-y", userSelect: dragging ? "none" : undefined }}
     >
       {dx > 4 && (
         <div
@@ -188,15 +221,34 @@ function AssistantBubbles({
 }) {
   const bubbles = splitAssistantBubbles(text);
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [copyFailedIdx, setCopyFailedIdx] = useState<number | null>(null);
+  const bubbleTextRefs = useRef<Record<number, HTMLParagraphElement | null>>({});
   if (!bubbles.length) return null;
 
   const handleCopyBubble = async (chunk: string, idx: number) => {
     try {
+      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
       await navigator.clipboard.writeText(chunk);
       setCopiedIdx(idx);
+      setCopyFailedIdx(null);
       haptics.light();
       window.setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1400);
-    } catch { /* ignore */ }
+    } catch {
+      setCopiedIdx(null);
+      setCopyFailedIdx(idx);
+      const el = bubbleTextRefs.current[idx];
+      if (el) {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+        } catch { /* selection fallback is best-effort */ }
+      }
+      haptics.error();
+      window.setTimeout(() => setCopyFailedIdx((c) => (c === idx ? null : c)), 6000);
+    }
   };
 
   const ts = formatShortTime(createdAt);
@@ -215,10 +267,10 @@ function AssistantBubbles({
                 ? "6px 18px 18px 5px"
                 : "6px 18px 18px 6px";
         const row = (
-          <div className="flex items-end gap-1.5 max-w-full">
+          <div className="flex items-end gap-1.5 max-w-full" style={{ width: "100%" }}>
             <div
               style={{
-                maxWidth: "85%",
+                maxWidth: settled ? "min(85%, calc(100% - 70px))" : "85%",
                 width: "fit-content",
                 backgroundColor: "#FDFAF5",
                 border: "1px solid rgba(26, 18, 8, 0.09)",
@@ -227,7 +279,10 @@ function AssistantBubbles({
                 overflowWrap: "anywhere",
               }}
             >
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.46, letterSpacing: "-0.005em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>
+              <p
+                ref={(el) => { bubbleTextRefs.current[i] = el; }}
+                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.46, letterSpacing: "-0.005em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0, userSelect: "text" }}
+              >
                 {renderInlineText(chunk)}
               </p>
             </div>
@@ -249,8 +304,8 @@ function AssistantBubbles({
                     onClick={() => onQuote(chunk)}
                     aria-label={`Reply to this message: ${chunk.slice(0, 60)}`}
                     title="Reply"
-                    className="hidden sm:flex opacity-0 group-hover/bubble:opacity-100 focus-visible:opacity-100 cursor-pointer items-center justify-center rounded-full transition-opacity hover:bg-[#EFE6DA]"
-                    style={{ width: 26, height: 26, border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
+                    className="cursor-pointer flex items-center justify-center rounded-full transition-colors hover:bg-[#EFE6DA]"
+                    style={{ width: 44, height: 44, margin: "-9px -9px -9px 0", border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
                   >
                     <Reply size={13} />
                   </button>
@@ -272,6 +327,11 @@ function AssistantBubbles({
               <SwipeReplyWrap onQuote={() => onQuote(chunk)}>{row}</SwipeReplyWrap>
             ) : (
               row
+            )}
+            {copyFailedIdx === i && (
+              <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#A8401C", marginLeft: 4, marginTop: 2 }}>
+                Couldn’t copy automatically — text selected, copy it manually.
+              </span>
             )}
           </motion.div>
         );
@@ -324,7 +384,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
   const [threads, setThreads] = useState<ChatThreadSummary[]>([]);
   const [threadsCursor, setThreadsCursor] = useState<string | null>(null);
-  const [threadsLoading, setThreadsLoading] = useState(false);
+  const [threadsLoading, setThreadsLoading] = useState(() => !incognito);
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
+  const [threadsError, setThreadsError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [activeThread, setActiveThread] = useState<ChatThreadSummary | null>(null);
   const [turns, setTurns] = useState<UiTurn[]>([]);
@@ -332,10 +394,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [loadingThread, setLoadingThread] = useState(false);
   const [threadReload, setThreadReload] = useState(0);
   const olderLoadRef = useRef(false);
+  const threadsInFlightRef = useRef(false);
+  const threadsErrorCursorRef = useRef<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
   const [threadError, setThreadError] = useState<string | null>(null);
+  const [incognitoEpoch, setIncognitoEpoch] = useState(0);
 
-  const draftBucketKey = isIncognito ? "__incognito__" : routeThreadId || "__new__";
+  const draftBucketKey = isIncognito ? `__incognito__:${incognitoEpoch}` : routeThreadId || "__new__";
   const draftsByThreadRef = useRef<Record<string, string>>({});
   const [draft, setDraftState] = useState("");
   const setDraft = useCallback((value: string) => {
@@ -346,14 +412,23 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [preparing, setPreparing] = useState(false);
   const [skippedNote, setSkippedNote] = useState<string | null>(null);
+  const [memoryNotice, setMemoryNotice] = useState<string | null>(null);
+  const [backgroundNotice, setBackgroundNotice] = useState<string | null>(null);
+  const [attachmentNotice, setAttachmentNotice] = useState<string | null>(null);
   const [refine, setRefine] = useState<{ sourceTurnId: string; tone?: string; optionIndex?: number; bubbleIndex?: number; label: string } | null>(null);
   const [quoteReply, setQuoteReply] = useState<ReplyQuote | null>(null);
   const [editingTurnKey, setEditingTurnKey] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editingBusy, setEditingBusy] = useState(false);
   const [copiedUserKey, setCopiedUserKey] = useState<string | null>(null);
-  const [selectedUserKey, setSelectedUserKey] = useState<string | null>(null);
   const [editingThreadNote, setEditingThreadNote] = useState(false);
   const [threadNoteDraft, setThreadNoteDraft] = useState("");
+  const [threadNoteInitial, setThreadNoteInitial] = useState("");
+  const [threadNoteError, setThreadNoteError] = useState<string | null>(null);
+  const [threadNoteBusy, setThreadNoteBusy] = useState(false);
+  const [draftCancelError, setDraftCancelError] = useState<{ key: string; message: string } | null>(null);
+  const [reconcileBusy, setReconcileBusy] = useState(false);
 
   const [sending, setSending] = useState(false);
   const [waitingSeconds, setWaitingSeconds] = useState(0);
@@ -362,6 +437,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [pendingTurnId, setPendingTurnId] = useState<string | null>(null);
   const [announce, setAnnounce] = useState("");
   const [showJump, setShowJump] = useState(false);
+  const [pendingNewCount, setPendingNewCount] = useState(0);
   const [leaveConfirm, setLeaveConfirm] = useState<(() => void) | null>(null);
   const [lightbox, setLightbox] = useState<{ keys: string[]; idx: number } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -377,12 +453,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const backgroundStreamsRef = useRef(new Map<string, AbortController>());
   const viewAliveRef = useRef(true);
   const activeSendInfoRef = useRef<{ threadId?: string; turnId: string; isIncognito: boolean } | null>(null);
+  const streamedTextRef = useRef("");
+  const prevCompleteCountRef = useRef(0);
+  const draftAnnounceRef = useRef<Set<string>>(new Set());
   const lastVoiceLearnRef = useRef<number>(0);
   const candidateIds = useRef<{ threadId: string; turnId: string } | null>(null);
   const routeUidRef = useRef<string | null>(null);
   // Prevents navigate(`/chat/${tid}`) after sending the first turn from refetching D1 and wiping the live reply (StrictMode-safe)
   const createdInViewRef = useRef<string | null>(null);
   const latestTitlesRef = useRef<Record<string, string>>({});
+  const manualTitlesRef = useRef<Record<string, string>>({});
   const activeThreadId = activeThread?.id || (!isIncognito ? routeThreadId || null : null);
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
@@ -393,39 +473,78 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
   const hasContent = turns.length > 0 || draft.trim().length > 0 || attachments.length > 0 || sending;
 
-  const applyThreadTitle = useCallback((tid: string, nextTitle: string) => {
+  // Blocks TabBar, drawer footer, system Back, and any other router navigation while incognito has content.
+  const incognitoBlocker = useBlocker(
+    ({ nextLocation }) => isIncognito && hasContent && nextLocation.pathname !== "/chat/incognito"
+  );
+
+  const applyThreadTitle = useCallback((tid: string, nextTitle: string, opts?: { manual?: boolean }) => {
     const clean = nextTitle.trim();
     if (!clean) return;
+    if (opts?.manual) {
+      manualTitlesRef.current[tid] = clean;
+    } else if (manualTitlesRef.current[tid]) {
+      // Never let a stale/late auto-title replace a title the user renamed this session.
+      return;
+    }
     latestTitlesRef.current[tid] = clean;
     setActiveThread((a) => (a && a.id === tid ? { ...a, title: clean } : a));
     setThreads((p) => p.map((th) => (th.id === tid ? { ...th, title: clean } : th)));
   }, []);
 
+  const hasPendingStreamText = pendingText.length > 0;
   useEffect(() => {
     setWaitingSeconds(0);
-    if (!sending) return;
+    if (!sending || hasPendingStreamText) return;
     const started = Date.now();
     const timer = window.setInterval(() => setWaitingSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
     return () => window.clearInterval(timer);
-  }, [sending, pendingTurnId]);
+  }, [sending, pendingTurnId, hasPendingStreamText]);
 
   // Load thread list (regular only)
   const loadThreads = useCallback(async (cursor?: string | null) => {
-    if (isIncognito || !authUser) return;
+    if (isIncognito || !authUser) {
+      setThreadsLoading(false);
+      setThreadsLoaded(true);
+      return;
+    }
+    if (threadsInFlightRef.current) return;
+    threadsInFlightRef.current = true;
     setThreadsLoading(true);
+    setThreadsError(null);
     try {
       const res = await listThreads(cursor || undefined);
       const patched = res.threads.map((th) => {
+        const manual = manualTitlesRef.current[th.id];
+        if (manual) return { ...th, title: manual };
         const fresher = latestTitlesRef.current[th.id];
         return fresher && th.title === "New chat" ? { ...th, title: fresher } : th;
       });
-      setThreads((prev) => (cursor ? [...prev, ...patched] : patched));
-      setThreadsCursor(res.nextCursor);
-    } catch { /* keep */ } finally { setThreadsLoading(false); }
+      setThreads((prev) => {
+        if (!cursor) return patched;
+        const seen = new Set(prev.map((th) => th.id));
+        return [...prev, ...patched.filter((th) => !seen.has(th.id))];
+      });
+      setThreadsCursor(res.nextCursor || null);
+      setThreadsError(null);
+      threadsErrorCursorRef.current = null;
+    } catch {
+      threadsErrorCursorRef.current = cursor || null;
+      setThreadsError(cursor ? "Couldn’t load older chats. Try again." : "Couldn’t load chats. Try again.");
+    } finally {
+      threadsInFlightRef.current = false;
+      setThreadsLoading(false);
+      setThreadsLoaded(true);
+    }
   }, [isIncognito, authUser]);
 
   useEffect(() => {
-    if (!isIncognito && authUser) void loadThreads(null);
+    if (isIncognito || !authUser) {
+      setThreadsLoading(false);
+      setThreadsLoaded(true);
+      return;
+    }
+    void loadThreads(null);
   }, [isIncognito, authUser, loadThreads]);
 
   // Restore unfinished draft per thread + auto-focus on desktop thread open
@@ -433,7 +552,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setDraftState(draftsByThreadRef.current[draftBucketKey] || "");
     setQuoteReply(null);
     setEditingTurnKey(null);
+    setEditError(null);
+    setEditingBusy(false);
     setEditingThreadNote(false);
+    setThreadNoteError(null);
+    setThreadNoteBusy(false);
     if (typeof window !== "undefined" && window.matchMedia("(pointer: fine)").matches) {
       requestAnimationFrame(() => textareaRef.current?.focus());
     }
@@ -462,22 +585,37 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
     turnAbortRef.current?.abort();
     turnAbortRef.current = null;
+    activeSendInfoRef.current = null;
+    streamedTextRef.current = "";
+    olderLoadRef.current = false;
+    setOlderError(null);
+    setLoadingOlder(false);
+    setPreparing(false);
+    setPendingText("");
+    setPendingStatusCode("");
+    setPendingTurnId(null);
+    setPendingNewCount(0);
+    setShowJump(false);
+    setEditError(null);
+    setEditingBusy(false);
+    setDraftCancelError(null);
+    setReconcileBusy(false);
+    setBackgroundNotice(null);
+    setAttachmentNotice(null);
+    setSending(false);
+    setRefine(null);
+    setSkippedNote(null);
+    setMemoryNotice(null);
+    followRef.current = true;
+    prevCompleteCountRef.current = 0;
     if (isIncognito) {
       createdInViewRef.current = null;
       setActiveThread(null);
       setTurns([]);
       setThreadError(null);
       setLoadingThread(false);
-      setSending(false);
-      setPendingText("");
-      setPendingStatusCode("");
-      setPendingTurnId(null);
-      setRefine(null);
-      setSkippedNote(null);
       return;
     }
-    olderLoadRef.current = false;
-    setLoadingOlder(false);
     const tid = routeThreadId;
     if (!tid) {
       createdInViewRef.current = null;
@@ -486,29 +624,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setTurnsCursor(null);
       setThreadError(null);
       setLoadingThread(false);
-      setSending(false);
-      setPendingText("");
-      setPendingStatusCode("");
-      setPendingTurnId(null);
-      setRefine(null);
-      setSkippedNote(null);
       candidateIds.current = null;
-      return;
-    }
-    // Just created this thread from /chat during an active first-turn send — keep live optimistic/streaming state
-    if (createdInViewRef.current === tid) {
-      setLoadingThread(false);
       return;
     }
     createdInViewRef.current = null;
     if (!authUser) return;
     let alive = true;
-    setSending(false);
-    setPendingText("");
-    setPendingStatusCode("");
-    setPendingTurnId(null);
-    setRefine(null);
-    setSkippedNote(null);
     setActiveThread(null);
     setTurns([]);
     setAttachments([]);
@@ -517,7 +638,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     getThread(tid)
       .then((res) => {
         if (!alive) return;
-        setActiveThread(res.thread);
+        const manual = manualTitlesRef.current[tid];
+        setActiveThread(manual && res.thread.title !== manual ? { ...res.thread, title: manual } : res.thread);
         setTurns((res.turns || []).map((t) => ({ ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id })));
         setTurnsCursor(res.nextCursor || null);
         requestAnimationFrame(() => scrollToBottom(false));
@@ -536,6 +658,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     return () => {
       viewAliveRef.current = false;
       turnAbortRef.current?.abort();
+      turnAbortRef.current = null;
+      activeSendInfoRef.current = null;
+      streamedTextRef.current = "";
       if (isIncognito) for (const controller of backgroundStreamsRef.current.values()) controller.abort();
     };
   }, [isIncognito]);
@@ -568,6 +693,24 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     return () => vv.removeEventListener("resize", onResize);
   }, []);
 
+  // Chat is a fixed-height app shell: lock document scrolling so the page itself
+  // can never be dragged past the composer or bounce the whole viewport.
+  useEffect(() => {
+    const html = document.documentElement;
+    const body = document.body;
+    const prevHtmlOverflow = html.style.overflow;
+    const prevBodyOverflow = body.style.overflow;
+    const prevOverscroll = body.style.overscrollBehavior;
+    html.style.overflow = "hidden";
+    body.style.overflow = "hidden";
+    body.style.overscrollBehavior = "none";
+    return () => {
+      html.style.overflow = prevHtmlOverflow;
+      body.style.overflow = prevBodyOverflow;
+      body.style.overscrollBehavior = prevOverscroll;
+    };
+  }, []);
+
   // Track route uid to disregard late incognito events
   useEffect(() => {
     routeUidRef.current = `${isIncognito ? "inc" : routeThreadId || "new"}:${authUser?.uid || ""}`;
@@ -581,6 +724,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     } catch { el.scrollTop = el.scrollHeight; }
     followRef.current = true;
     setShowJump(false);
+    setPendingNewCount(0);
   };
 
   const onScroll = () => {
@@ -588,8 +732,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     followRef.current = nearBottom;
-    setShowJump(!nearBottom && turns.length > 0);
-    setSelectedUserKey((cur) => (cur ? null : cur));
+    if (nearBottom) setPendingNewCount(0);
+    setShowJump(!nearBottom && turns.length > 0 && !loadingThread && !threadError);
   };
 
   useEffect(() => {
@@ -601,9 +745,89 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
   }, [turns, pendingText, sending]);
 
-  const guardIncognitoLeave = (fn: () => void) => {
-    if (isIncognito && hasContent) setLeaveConfirm(() => fn);
-    else fn();
+  // Keep the conversation pinned when the composer grows/shrinks (draft, attachments, quote/refine, keyboard).
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      if (loadingThread || threadError) return;
+      if (followRef.current) {
+        el.scrollTop = el.scrollHeight;
+        setShowJump(false);
+        setPendingNewCount(0);
+        return;
+      }
+      const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+      if (nearBottom) {
+        followRef.current = true;
+        setShowJump(false);
+        setPendingNewCount(0);
+      } else {
+        setShowJump(turns.length > 0);
+      }
+    };
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loadingThread, threadError, turns.length]);
+
+  // Count completed replies that arrive while the user is scrolled up.
+  useEffect(() => {
+    const completeCount = turns.filter((turn) => turn.status === "complete").length;
+    const previous = prevCompleteCountRef.current;
+    prevCompleteCountRef.current = completeCount;
+    if (completeCount > previous && !followRef.current && !loadingThread && !threadError) {
+      setPendingNewCount((count) => count + (completeCount - previous));
+      setShowJump(true);
+    }
+  }, [turns, loadingThread, threadError]);
+
+  const resetIncognitoSession = () => {
+    turnAbortRef.current?.abort();
+    turnAbortRef.current = null;
+    activeSendInfoRef.current = null;
+    streamedTextRef.current = "";
+    for (const controller of backgroundStreamsRef.current.values()) controller.abort();
+    backgroundStreamsRef.current.clear();
+    candidateIds.current = null;
+    incognitoSession.current = `inc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    followRef.current = true;
+    prevCompleteCountRef.current = 0;
+    setTurns([]);
+    setDraft("");
+    setAttachments([]);
+    setQuoteReply(null);
+    setRefine(null);
+    setSkippedNote(null);
+    setPreparing(false);
+    setSending(false);
+    setWaitingSeconds(0);
+    setPendingText("");
+    setPendingStatusCode("");
+    setPendingTurnId(null);
+    setShowJump(false);
+    setPendingNewCount(0);
+    setEditingTurnKey(null);
+    setEditingDraft("");
+    setEditError(null);
+    setEditingBusy(false);
+    setEditingThreadNote(false);
+    setThreadNoteError(null);
+    setThreadNoteBusy(false);
+    setOlderError(null);
+    setDraftCancelError(null);
+    setMemoryNotice(null);
+    setBackgroundNotice(null);
+    setAttachmentNotice(null);
+    setReconcileBusy(false);
+    setAnnounce("Started a new incognito chat.");
+    setIncognitoEpoch((epoch) => epoch + 1);
+  };
+
+  const notifyUnavailableAttachments = (turn: any) => {
+    const count = Number(turn?.attachmentsUnavailable || 0);
+    if (!Number.isFinite(count) || count <= 0) return;
+    setAttachmentNotice(`${count} screenshot${count === 1 ? "" : "s"} couldn’t be loaded and ${count === 1 ? "was" : "were"} skipped.`);
   };
 
   const streamTurn = async (input: SendTurnInput, callbacks: StreamCallbacks) => {
@@ -619,9 +843,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     const backgroundError = (code: string, message: string) => {
       if (!ownsStream()) return;
       backgroundStreamsRef.current.delete(localKey);
-      if (!visible()) return;
-      setTurns((previous) => previous.map((turn) => turn.localKey === localKey ? { ...turn, status: "draft_failed", assistantText: text || turn.assistantText, failedCode: code } : turn));
-      setAnnounce(message);
+      if (!viewAliveRef.current) return;
+      if (visible()) {
+        setTurns((previous) => previous.map((turn) => turn.localKey === localKey ? { ...turn, status: "draft_failed", assistantText: text || turn.assistantText, failedCode: code, failedMessage: message } : turn));
+        setAnnounce(message);
+      } else if (code !== "aborted") {
+        setBackgroundNotice(message);
+        setAnnounce(message);
+      }
     };
     try {
       await sendChatTurn(input, {
@@ -629,20 +858,23 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         onAccepted: (id) => { if (ownsStream() && turnAbortRef.current === controller) callbacks.onAccepted?.(id); },
         onDraftStarted: (turn, reconnecting) => {
           if (!ownsStream()) return;
+          notifyUnavailableAttachments(turn);
           background = true;
           text = turn.assistantText || text;
           if (reconnecting) backgroundStreamsRef.current.delete(localKey);
           else backgroundStreamsRef.current.set(localKey, controller);
-          if (!visible()) return;
-          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, assistantText: text, status: "drafting", draftStartedAt: Date.now() } : existing));
           if (turnAbortRef.current === controller) {
             turnAbortRef.current = null;
             activeSendInfoRef.current = null;
             setSending(false);
+            setPreparing(false);
             setPendingText("");
             setPendingTurnId(null);
             setPendingStatusCode("");
+            streamedTextRef.current = "";
           }
+          if (!visible()) return;
+          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, assistantText: text, status: "drafting", draftStartedAt: Date.now() } : existing));
           setAnnounce("Options are generating. You can keep chatting.");
           if (input.mode === "regular") void loadThreads(null);
         },
@@ -657,12 +889,19 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           if (!ownsStream()) return;
           if (!background) { if (turnAbortRef.current === controller) callbacks.onDone?.(turn, title); return; }
           backgroundStreamsRef.current.delete(localKey);
-          if (!visible()) return;
-          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, ...turn, localKey, status: "complete", pendingUpload: undefined } : existing));
+          if (!viewAliveRef.current) return;
+          notifyUnavailableAttachments(turn);
           if (title && input.threadId) applyThreadTitle(input.threadId, title);
-          if (turn.memoryNotice) setSkippedNote(turn.memoryNotice);
-          setAnnounce("Your options are ready");
-          haptics.success();
+          if (turn.memoryNotice) setMemoryNotice(turn.memoryNotice);
+          if (visible()) {
+            setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, ...turn, assistantText: turn.assistantText || text || existing.assistantText, localKey, status: "complete", pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : existing));
+            setAnnounce("Your options are ready");
+            haptics.success();
+          } else {
+            setBackgroundNotice("Your options are ready.");
+            setAnnounce("Your options are ready");
+            haptics.success();
+          }
           if (input.mode === "regular") void loadThreads(null);
         },
         onError: (code, message) => {
@@ -707,7 +946,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     turnAbortRef.current = ctrl;
 
     followRef.current = true;
-    setSelectedUserKey(null);
+    streamedTextRef.current = "";
     setSending(true);
     setPendingText("");
     setPendingStatusCode("thinking");
@@ -785,16 +1024,26 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             signal: ctrl.signal,
             onAccepted: () => { setPendingTurnId(turnKey); },
             onStatus: (c) => { if (routeUidRef.current !== myRoute) return; setPendingStatusCode(c); },
-            onDelta: (t) => { if (routeUidRef.current !== myRoute) return; setPendingText((p) => p + t); },
+            onDelta: (t) => {
+              if (routeUidRef.current !== myRoute) return;
+              streamedTextRef.current += t;
+              setPendingText((p) => p + t);
+            },
             onDone: (turn) => {
               if (routeUidRef.current !== myRoute) return;
+              notifyUnavailableAttachments(turn);
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
-              setTurns((p) => p.map((x) => (x.localKey === turnKey ? { ...x, assistantText: turn.assistantText || "", card: turn.card, status: "complete", id: turn.id || turnKey, createdAt: x.createdAt || new Date().toISOString() } : x)));
+              const doneText = turn.assistantText || streamedTextRef.current || "";
+              streamedTextRef.current = "";
+              setTurns((p) => p.map((x) => (x.localKey === turnKey ? { ...x, assistantText: doneText, card: turn.card, status: "complete", failedCode: undefined, failedMessage: undefined, id: turn.id || turnKey, createdAt: x.createdAt || new Date().toISOString(), pendingUpload: undefined } : x)));
               setPendingText("");
               setPendingTurnId(null);
+              setPendingStatusCode("");
               setSending(false);
+              setPreparing(false);
               setRefine(null);
+              if (turn.memoryNotice) setMemoryNotice(turn.memoryNotice);
               setAnnounce("Reply ready");
               haptics.success();
             },
@@ -802,10 +1051,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               if (routeUidRef.current !== myRoute) return;
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
-              setTurns((p) => p.map((x) => (x.localKey === turnKey ? { ...x, status: "failed", failedCode: c } : x)));
+              const partial = streamedTextRef.current;
+              streamedTextRef.current = "";
+              setTurns((p) => p.map((x) => (x.localKey === turnKey ? { ...x, status: "failed", failedCode: c, failedMessage: m, assistantText: x.assistantText || partial } : x)));
               setPendingText("");
               setPendingTurnId(null);
+              setPendingStatusCode("");
               setSending(false);
+              setPreparing(false);
               setAnnounce(m);
             },
           }
@@ -855,9 +1108,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
           setActiveThread(created.thread);
         } catch {
-          setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: "upstream", pendingUpload: localAttachments } : x)));
+          if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
+          setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: "upstream", failedMessage: "Couldn’t send your message. Try again.", pendingUpload: localAttachments } : x)));
           setSending(false);
+          setPreparing(false);
+          setPendingText("");
+          setPendingStatusCode("");
           setPendingTurnId(null);
+          streamedTextRef.current = "";
           turnAbortRef.current = null;
           activeSendInfoRef.current = null;
           setAnnounce("Couldn’t send your message. Try again.");
@@ -876,13 +1134,18 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
           setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, attachments: keys, pendingUpload: undefined } : x)));
         } catch {
+          if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
           setPreparing(false);
           setSending(false);
+          setPendingText("");
+          setPendingStatusCode("");
           setPendingTurnId(null);
+          streamedTextRef.current = "";
           turnAbortRef.current = null;
           activeSendInfoRef.current = null;
-          setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: "upload", pendingUpload: localAttachments } : x)));
+          setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: "upload", failedMessage: "Couldn’t upload those images.", pendingUpload: localAttachments } : x)));
           setAnnounce("Couldn’t upload images. Tap retry on the message.");
+          setSkippedNote("Couldn’t upload images. Tap retry on the message.");
           return;
         }
         setPreparing(false);
@@ -911,25 +1174,34 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             candidateIds.current = null;
           },
           onStatus: (c) => { if (activeThreadIdRef.current !== threadId) return; setPendingStatusCode(c); },
-          onDelta: (t) => { if (activeThreadIdRef.current !== threadId) return; setPendingText((p) => p + t); },
+          onDelta: (t) => {
+            if (activeThreadIdRef.current !== threadId) return;
+            streamedTextRef.current += t;
+            setPendingText((p) => p + t);
+          },
           onDone: (turn, updatedTitle) => {
             if (activeThreadIdRef.current !== threadId) return;
+            notifyUnavailableAttachments(turn);
             turnAbortRef.current = null;
             activeSendInfoRef.current = null;
             setTurns((p) => {
               const found = p.some((x) => x.localKey === turnId);
+              const doneText = turn.assistantText || streamedTextRef.current || "";
               if (!found) {
-                return [...p, { id: turn.id || turnId, localKey: turnId, threadId, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? (activeQuote || undefined), assistantText: turn.assistantText || "", card: turn.card, status: "complete", attempt: turn.attempt, createdAt: new Date().toISOString() }];
+                return [...p, { id: turn.id || turnId, localKey: turnId, threadId, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? (activeQuote || undefined), assistantText: doneText, card: turn.card, status: "complete", attempt: turn.attempt, createdAt: new Date().toISOString(), pendingUpload: undefined, failedCode: undefined, failedMessage: undefined }];
               }
-              return p.map((x) => (x.localKey === turnId ? { ...x, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? x.replyQuote, assistantText: turn.assistantText || "", card: turn.card, status: "complete", attempt: turn.attempt, pendingUpload: undefined } : x));
+              return p.map((x) => (x.localKey === turnId ? { ...x, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? x.replyQuote, assistantText: doneText, card: turn.card, status: "complete", attempt: turn.attempt, pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : x));
             });
-            setSkippedNote(turn.memoryNotice || null);
+            streamedTextRef.current = "";
+            if (turn.memoryNotice) setMemoryNotice(turn.memoryNotice);
             if (updatedTitle) {
               applyThreadTitle(threadId, updatedTitle);
             }
             setPendingText("");
             setPendingTurnId(null);
+            setPendingStatusCode("");
             setSending(false);
+            setPreparing(false);
             setRefine(null);
             setAnnounce("Reply ready");
             haptics.success();
@@ -942,15 +1214,22 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             if (activeThreadIdRef.current !== threadId) return;
             turnAbortRef.current = null;
             activeSendInfoRef.current = null;
+            const partial = streamedTextRef.current;
+            streamedTextRef.current = "";
             setPendingText("");
-            setSending(false);
-            setAnnounce(message);
+            setPreparing(false);
             if (code === "active") {
+              // Keep sending true while reconciling so Send cannot look available and silently no-op.
               setPendingStatusCode("checking");
+              setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, assistantText: x.assistantText || partial } : x)));
+              setAnnounce(message || "Checking your saved reply…");
               return;
             }
-            setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: code } : x)));
+            setSending(false);
+            setPendingStatusCode("");
             setPendingTurnId(null);
+            setAnnounce(message);
+            setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: code, failedMessage: message, assistantText: x.assistantText || partial } : x)));
           },
         }
       );
@@ -959,17 +1238,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       const aborted = ctrl.signal.aborted;
       turnAbortRef.current = null;
       activeSendInfoRef.current = null;
+      const partial = streamedTextRef.current;
+      streamedTextRef.current = "";
+      const failureMessage = aborted ? "Stopped." : "Couldn’t finish that reply.";
       setSending(false);
       setPreparing(false);
       setPendingText("");
+      setPendingStatusCode("");
       setPendingTurnId(null);
-      if (aborted) {
-        setTurns((p) => p.map((x) => (x.status === "pending" ? { ...x, status: "failed", failedCode: "aborted" } : x)));
-        setAnnounce("Stopped.");
-      } else {
-        setTurns((p) => p.map((x) => (x.status === "pending" ? { ...x, status: "failed", failedCode: "upstream" } : x)));
-        setAnnounce("Couldn’t finish that reply.");
-      }
+      setTurns((p) => p.map((x) => (x.status === "pending" ? { ...x, status: "failed", failedCode: aborted ? "aborted" : "upstream", failedMessage: failureMessage, assistantText: x.assistantText || partial } : x)));
+      setAnnounce(failureMessage);
     }
   };
 
@@ -977,58 +1255,127 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
   const handleStop = () => {
     const info = activeSendInfoRef.current;
+    const partial = streamedTextRef.current;
+    streamedTextRef.current = "";
     turnAbortRef.current?.abort();
     turnAbortRef.current = null;
     activeSendInfoRef.current = null;
     setSending(false);
     setPreparing(false);
     setPendingText("");
+    setPendingStatusCode("");
     setPendingTurnId(null);
+    setReconcileBusy(false);
     setAnnounce("Stopped.");
+    const markAborted = (x: UiTurn): UiTurn => ({ ...x, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", assistantText: x.assistantText || partial });
     if (info && !info.isIncognito && info.threadId && info.turnId) {
-      setTurns((p) => p.map((x) => (x.localKey === info.turnId || x.id === info.turnId ? { ...x, status: "failed", failedCode: "aborted" } : x)));
+      setTurns((p) => p.map((x) => (x.localKey === info.turnId || x.id === info.turnId ? markAborted(x) : x)));
       void abortTurn(info.threadId, info.turnId).catch(() => {});
     } else {
-      setTurns((p) => p.map((x) => (x.status === "pending" ? { ...x, status: "failed", failedCode: "aborted" } : x)));
+      setTurns((p) => p.map((x) => (x.status === "pending" ? markAborted(x) : x)));
+      if (!isIncognito && activeThreadId) {
+        const pending = turns.find((x) => x.status === "pending");
+        if (pending) void abortTurn(activeThreadId, pending.id).catch(() => {});
+      }
     }
   };
 
   const handleSaveEdit = async (turn: UiTurn, idx: number) => {
+    if (editingBusy) return;
     const nextText = editingDraft.trim();
-    if (!nextText && turn.attachments.length === 0) return;
-    if (sending || preparing) return;
-    setEditingTurnKey(null);
-    setEditingDraft("");
-    for (const removed of turns.slice(idx)) backgroundStreamsRef.current.get(removed.localKey)?.abort();
     const r2Keys = turn.attachments.filter((a) => a.startsWith("r2:") || a.startsWith("chat/"));
+    const incognitoImages = isIncognito ? (turn.localImages || []) : [];
+    if (!nextText && (isIncognito ? incognitoImages.length === 0 : r2Keys.length === 0)) {
+      setEditError("Add a message to resend.");
+      return;
+    }
+    if (editingDraft.length > 12_000 || nextText.length > 12_000) {
+      setEditError("Keep your message to 12,000 characters.");
+      return;
+    }
+    if (sending || preparing || activeSendInfoRef.current || loadingThread || threadError || turns.some((x) => x.status === "pending")) {
+      setEditError("Wait for the current reply to finish.");
+      return;
+    }
+    const foundIdx = turns.findIndex((x) => x.localKey === turn.localKey);
+    const useIdx = foundIdx >= 0 ? foundIdx : idx;
+    setEditError(null);
+    setEditingBusy(true);
     if (isIncognito) {
-      setTurns((p) => p.slice(0, idx));
+      setEditingBusy(false);
+      for (const removed of turns.slice(useIdx)) {
+        const controller = backgroundStreamsRef.current.get(removed.localKey);
+        backgroundStreamsRef.current.delete(removed.localKey);
+        controller?.abort();
+      }
+      setEditingTurnKey(null);
+      setEditingDraft("");
+      setTurns((p) => p.slice(0, useIdx));
       await executeSend({
         overrideText: nextText,
-        overrideAttachments: turn.localImages || [],
+        overrideAttachments: incognitoImages,
         overrideQuote: turn.replyQuote || null,
-        priorTurns: turns.slice(0, idx),
+        priorTurns: turns.slice(0, useIdx),
         clearComposer: false,
       });
       return;
     }
     const tid = activeThreadId;
-    if (!tid) return;
+    if (!tid) {
+      setEditingBusy(false);
+      setEditError("Couldn’t edit that message. Try again.");
+      return;
+    }
     try {
       await rewindThread(tid, turn.id, { keepAnchorMedia: r2Keys.length > 0 });
-      setTurns((p) => p.slice(0, idx));
-      candidateIds.current = null;
-      await executeSend({
-        overrideText: nextText,
-        overrideAttachments: [],
-        preservedKeys: r2Keys,
-        overrideQuote: turn.replyQuote || null,
-        overrideThreadId: tid,
-        clearComposer: false,
-      });
     } catch {
-      setSkippedNote("Couldn’t edit that message. Try again.");
+      setEditingBusy(false);
+      setEditError("Couldn’t edit that message. Try again.");
+      return;
     }
+    // Rewind succeeded: now it is safe to close the editor and reslice the transcript.
+    setEditingBusy(false);
+    setEditingTurnKey(null);
+    setEditingDraft("");
+    setEditError(null);
+    for (const removed of turns.slice(useIdx)) {
+      const controller = backgroundStreamsRef.current.get(removed.localKey);
+      backgroundStreamsRef.current.delete(removed.localKey);
+      controller?.abort();
+    }
+    setTurns((p) => p.slice(0, useIdx));
+    candidateIds.current = null;
+    await executeSend({
+      overrideText: nextText,
+      overrideAttachments: [],
+      preservedKeys: r2Keys,
+      overrideQuote: turn.replyQuote || null,
+      overrideThreadId: tid,
+      clearComposer: false,
+    });
+  };
+
+  const canCopyFailedTurn = (turn: UiTurn): boolean =>
+    Boolean(turn.userText.trim()) || Boolean(turn.pendingUpload?.length) || (isIncognito && Boolean(turn.localImages?.length));
+
+  const reuseFailedTurn = (turn: UiTurn) => {
+    if (sending || preparing) return;
+    if (canCopyFailedTurn(turn)) {
+      const restoredImages = turn.pendingUpload?.length ? turn.pendingUpload : (isIncognito ? turn.localImages : undefined);
+      setQuoteReply(turn.replyQuote || null);
+      if (turn.userText) setDraft(turn.userText);
+      if (restoredImages?.length) setAttachments(restoredImages);
+      setSkippedNote(null);
+      setAnnounce(turn.userText ? "Copied to composer." : "Images restored to composer.");
+      requestAnimationFrame(() => textareaRef.current?.focus());
+      return;
+    }
+    // Older screenshot-only failure: open the editor so resend keeps the stored attachments.
+    setEditingTurnKey(turn.localKey);
+    setEditingDraft(turn.userText);
+    setEditError(null);
+    setEditingBusy(false);
+    setAnnounce("Edit and resend to retry this message.");
   };
 
   const retryTurn = async (turn: UiTurn) => {
@@ -1041,9 +1388,13 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       turnAbortRef.current?.abort();
       turnAbortRef.current = ctrl;
       activeSendInfoRef.current = { threadId: tid, turnId: turn.id, isIncognito: false };
+      streamedTextRef.current = "";
       setSending(true);
       setPendingText("");
-      setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending" } : x)));
+      setPendingStatusCode("thinking");
+      setReconcileBusy(false);
+      setEditError(null);
+      setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending", failedCode: undefined, failedMessage: undefined, assistantText: "" } : x)));
       setPendingTurnId(turn.id);
 
       try {
@@ -1054,11 +1405,19 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           activeThreadIdRef.current = tid;
         }
       } catch {
+        if (turnAbortRef.current !== ctrl) return;
         turnAbortRef.current = null;
         activeSendInfoRef.current = null;
         setSending(false);
+        setPreparing(false);
+        setPendingText("");
+        setPendingStatusCode("");
         setPendingTurnId(null);
-        setTurns((p) => p.map((x) => x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: "upstream" } : x));
+        streamedTextRef.current = "";
+        const message = "Couldn’t send your message. Try again.";
+        setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: "upstream", failedMessage: message } : x)));
+        setAnnounce(message);
+        setSkippedNote(message);
         return;
       }
       let keys = turn.attachments.filter((a) => a.startsWith("r2:") || a.startsWith("chat/"));
@@ -1067,14 +1426,21 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         setPendingStatusCode("uploading");
         try {
           keys = await uploadChatImages(tid, turn.id, turn.pendingUpload.map((a) => ({ id: a.id, data: a.data, mimeType: a.mimeType })));
+          if (ctrl.signal.aborted || turnAbortRef.current !== ctrl) return;
           setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, attachments: keys, pendingUpload: undefined } : x)));
         } catch {
+          if (turnAbortRef.current !== ctrl) return;
           setPreparing(false);
           setSending(false);
+          setPendingText("");
+          setPendingStatusCode("");
           setPendingTurnId(null);
+          streamedTextRef.current = "";
           turnAbortRef.current = null;
           activeSendInfoRef.current = null;
-          setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: "upload" } : x)));
+          setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: "upload", failedMessage: "Couldn’t upload those images." } : x)));
+          setAnnounce("Couldn’t upload images. Tap retry on the message.");
+          setSkippedNote("Couldn’t upload images. Tap retry on the message.");
           return;
         }
         setPreparing(false);
@@ -1093,18 +1459,26 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               }
             },
             onStatus: (c) => { if (activeThreadIdRef.current !== tid) return; setPendingStatusCode(c); },
-            onDelta: (t) => { if (activeThreadIdRef.current !== tid) return; setPendingText((p) => p + t); },
+            onDelta: (t) => {
+              if (activeThreadIdRef.current !== tid) return;
+              streamedTextRef.current += t;
+              setPendingText((p) => p + t);
+            },
             onDone: (done, updatedTitle) => {
               if (activeThreadIdRef.current !== tid) return;
+              notifyUnavailableAttachments(done);
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
-              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: done.assistantText || "", card: done.card, status: "complete", pendingUpload: undefined } : x)));
-              setSkippedNote(done.memoryNotice || null);
+              const doneText = done.assistantText || streamedTextRef.current || "";
+              streamedTextRef.current = "";
+              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: doneText, card: done.card, status: "complete", pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : x)));
+              if (done.memoryNotice) setMemoryNotice(done.memoryNotice);
               if (updatedTitle) {
                 applyThreadTitle(tid, updatedTitle);
               }
-              setPendingText(""); setSending(false); setPendingTurnId(null); setAnnounce("Reply ready");
+              setPendingText(""); setSending(false); setPreparing(false); setPendingTurnId(null); setPendingStatusCode(""); setAnnounce("Reply ready");
               haptics.success();
+              void loadThreads(null).catch(() => {});
             },
             onTitle: (nextTitle) => {
               applyThreadTitle(tid, nextTitle);
@@ -1113,22 +1487,33 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               if (activeThreadIdRef.current !== tid) return;
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
+              const partial = streamedTextRef.current;
+              streamedTextRef.current = "";
+              setPendingText("");
+              setPreparing(false);
               if (code === "active") {
-                setSending(false);
                 setPendingStatusCode("checking");
+                setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: x.assistantText || partial } : x)));
+                setAnnounce(message || "Checking your saved reply…");
                 return;
               }
-              setSending(false); setPendingText(""); setPendingTurnId(null);
-              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: code } : x)));
+              setSending(false); setPendingTurnId(null); setPendingStatusCode("");
+              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: code, failedMessage: message, assistantText: x.assistantText || partial } : x)));
               setAnnounce(message);
             },
           }
         );
       } catch {
+        if (turnAbortRef.current !== ctrl) return;
         turnAbortRef.current = null;
         activeSendInfoRef.current = null;
-        setSending(false); setPendingText(""); setPendingTurnId(null);
-        setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: ctrl.signal.aborted ? "aborted" : "upstream" } : x)));
+        const partial = streamedTextRef.current;
+        streamedTextRef.current = "";
+        setSending(false); setPreparing(false); setPendingText(""); setPendingTurnId(null); setPendingStatusCode("");
+        const aborted = ctrl.signal.aborted;
+        const message = aborted ? "Stopped." : "Couldn’t finish that reply.";
+        setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: aborted ? "aborted" : "upstream", failedMessage: message, assistantText: x.assistantText || partial } : x)));
+        setAnnounce(message);
       }
     } else if (isIncognito && (turn.status === "draft_failed" || latestFailed?.localKey === turn.localKey)) {
       const priorTurns = turns.slice(0, turns.findIndex((existing) => existing.localKey === turn.localKey));
@@ -1136,28 +1521,44 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         overrideAttachments: turn.localImages || [],
         overrideQuote: turn.replyQuote || null });
     } else {
-      if (!draft) setDraft(turn.userText);
-      textareaRef.current?.focus();
+      reuseFailedTurn(turn);
     }
   };
 
   const reconcilePending = async () => {
-    if (!pendingTurnId || isIncognito || !activeThreadId) return;
+    if (!pendingTurnId || isIncognito || !activeThreadId || reconcileBusy) return;
+    const targetId = pendingTurnId;
+    setReconcileBusy(true);
     setPendingStatusCode("checking");
-    const saved = await reconcileTurn(activeThreadId, pendingTurnId);
-    if (saved) {
-      if (saved.status === "complete") {
-        setTurns((p) => p.map((x) => (x.localKey === pendingTurnId ? { ...x, assistantText: saved.assistantText || "", card: saved.card, status: "complete" } : x)));
-        setPendingText(""); setSending(false); setPendingTurnId(null); setAnnounce("Reply ready");
-      } else if (saved.status === "pending") {
-        setPendingStatusCode("checking");
-      } else {
-        setTurns((p) => p.map((x) => (x.localKey === pendingTurnId ? { ...x, status: "failed", failedCode: "upstream" } : x)));
-        setPendingText(""); setSending(false); setPendingTurnId(null);
+    try {
+      const saved = await reconcileTurn(activeThreadId, targetId);
+      if (!saved) {
+        const message = "Still working on your last message. Try again in a moment.";
+        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, status: "failed", failedCode: "active", failedMessage: message } : x)));
+        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce(message);
+        return;
       }
-    } else {
-      setTurns((p) => p.map((x) => (x.localKey === pendingTurnId ? { ...x, status: "failed", failedCode: "upstream" } : x)));
-      setPendingText(""); setSending(false); setPendingTurnId(null);
+      if (saved.status === "complete") {
+        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, assistantText: saved.assistantText || x.assistantText, card: saved.card, status: "complete", localKey: x.localKey, failedCode: undefined, failedMessage: undefined } : x)));
+        if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
+        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce("Reply ready"); haptics.success();
+      } else if (saved.status === "pending") {
+        setSending(true);
+        setPendingStatusCode("checking");
+      } else if (saved.status === "drafting") {
+        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, status: "drafting", localKey: x.localKey, draftStartedAt: x.draftStartedAt || (x.createdAt ? Date.parse(x.createdAt) : Date.now()), failedCode: undefined, failedMessage: undefined } : x)));
+        if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
+        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce("Options are still generating.");
+      } else {
+        const failedStatus = saved.status === "draft_failed" ? "draft_failed" : "failed";
+        const message = saved.status === "expired" ? "This reply expired. Try again." : "Couldn’t finish that reply.";
+        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, assistantText: saved.assistantText || x.assistantText, status: failedStatus, localKey: x.localKey, failedCode: "upstream", failedMessage: message } : x)));
+        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce(message);
+      }
+    } catch {
+      setPendingStatusCode("checking");
+    } finally {
+      setReconcileBusy(false);
     }
   };
 
@@ -1165,19 +1566,63 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (isIncognito || loadingThread || !activeThreadId || turnAbortRef.current) return;
     const pending = turns.find((turn) => turn.status === "pending");
     if (!pending) return;
+    const tid = activeThreadId;
     let alive = true;
+    let misses = 0;
+    const applyFailure = (message: string) => {
+      if (!alive) return;
+      setTurns((previous) => previous.map((turn) => (turn.localKey === pending.localKey || turn.id === pending.id ? { ...turn, status: "failed", failedCode: "active", failedMessage: message } : turn)));
+      setSending(false);
+      setPreparing(false);
+      setPendingTurnId(null);
+      setPendingStatusCode("");
+      setPendingText("");
+      streamedTextRef.current = "";
+      setAnnounce(message);
+    };
+    const finish = (saved: any) => {
+      const normalized = saved.status === "expired" ? "failed" : saved.status;
+      const failed = normalized === "failed" || normalized === "draft_failed";
+      const failedMessage = failed ? "Couldn’t finish that reply." : undefined;
+      setTurns((previous) => previous.map((turn) => (turn.localKey === pending.localKey || turn.id === pending.id) ? {
+        ...turn,
+        ...saved,
+        assistantText: saved.assistantText || turn.assistantText,
+        status: normalized,
+        localKey: turn.localKey,
+        pendingUpload: undefined,
+        failedCode: failed ? "upstream" : undefined,
+        failedMessage,
+        draftStartedAt: normalized === "drafting" ? (turn.draftStartedAt || (turn.createdAt ? Date.parse(turn.createdAt) : undefined)) : turn.draftStartedAt,
+      } : turn));
+      if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
+      streamedTextRef.current = "";
+      setPendingText("");
+      setSending(false);
+      setPreparing(false);
+      setPendingTurnId(null);
+      setPendingStatusCode("");
+      if (normalized === "complete") { setAnnounce("Reply ready"); haptics.success(); }
+      else if (normalized === "drafting") setAnnounce("Options are still generating.");
+      else if (failed) setAnnounce("Couldn’t finish that reply.");
+    };
     const check = async () => {
+      if (!alive || turnAbortRef.current) return;
       try {
-        const saved = await reconcileTurn(activeThreadId, pending.id);
-        if (!alive || !saved) return;
-        if (saved.status !== "pending") {
-          setTurns((previous) => previous.map((turn) => turn.id === pending.id
-            ? { ...turn, ...saved, status: saved.status === "expired" ? "failed" : saved.status } : turn));
-          setSending(false);
-          setPendingTurnId(null);
-          setPendingText("");
+        const saved = await reconcileTurn(tid, pending.id);
+        if (!alive) return;
+        if (!saved) {
+          misses += 1;
+          if (misses >= 3) applyFailure("Still working on your last message. Try again in a moment.");
+          return;
         }
-      } catch { /* A later poll recovers temporary network failures. */ }
+        misses = 0;
+        if (saved.status !== "pending") finish(saved);
+      } catch {
+        if (!alive) return;
+        misses += 1;
+        if (misses >= 3) applyFailure("Still working on your last message. Try again in a moment.");
+      }
     };
     setSending(true);
     setPendingTurnId(pending.id);
@@ -1185,18 +1630,43 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     void check();
     const timer = window.setInterval(check, 3000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [turns, isIncognito, loadingThread, activeThreadId, sending]);
+  }, [turns, isIncognito, loadingThread, activeThreadId]);
 
   const recoveringDraftIds = turns.filter((turn) => turn.status === "drafting" && !backgroundStreamsRef.current.has(turn.localKey)).map((turn) => turn.id).join(",");
   useEffect(() => {
     if (isIncognito || !activeThreadId || !recoveringDraftIds) return;
+    const tid = activeThreadId;
     let alive = true;
+    const ids = recoveringDraftIds.split(",").filter(Boolean);
     const check = async () => {
-      await Promise.all(recoveringDraftIds.split(",").map(async (id) => {
+      await Promise.all(ids.map(async (id) => {
         try {
-          const saved = await reconcileTurn(activeThreadId, id);
+          const saved = await reconcileTurn(tid, id);
           if (!alive || !saved) return;
-          setTurns((previous) => previous.map((turn) => turn.id === id ? { ...turn, ...saved, localKey: turn.localKey } : turn));
+          const normalized = saved.status === "expired" ? "failed" : saved.status;
+          setTurns((previous) => previous.map((turn) => turn.id === id ? {
+            ...turn,
+            ...saved,
+            status: normalized,
+            localKey: turn.localKey,
+            draftStartedAt: normalized === "drafting" ? (turn.draftStartedAt || (turn.createdAt ? Date.parse(turn.createdAt) : undefined)) : turn.draftStartedAt,
+            failedCode: normalized === "failed" || normalized === "draft_failed" ? (turn.failedCode || "upstream") : undefined,
+            failedMessage: normalized === "failed" || normalized === "draft_failed" ? turn.failedMessage : undefined,
+          } : turn));
+          if (normalized === "drafting") {
+            for (const key of Array.from(draftAnnounceRef.current)) {
+              if (key.startsWith(`${id}:`)) draftAnnounceRef.current.delete(key);
+            }
+          }
+          if (normalized === "complete" || normalized === "draft_failed" || normalized === "failed") {
+            const key = `${id}:${saved.attempt ?? ""}:${normalized}`;
+            if (!draftAnnounceRef.current.has(key)) {
+              draftAnnounceRef.current.add(key);
+              if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
+              setAnnounce(normalized === "complete" ? "Your options are ready" : "Couldn’t finish those options.");
+              if (normalized === "complete") haptics.success();
+            }
+          }
         } catch { /* Retry the persisted state on the next poll. */ }
       }));
     };
@@ -1206,23 +1676,47 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   }, [recoveringDraftIds, isIncognito, activeThreadId]);
 
   const cancelDraft = async (turn: UiTurn) => {
+    const tid = activeThreadId;
+    setDraftCancelError(null);
     try {
-      if (!isIncognito && activeThreadId) await abortTurn(activeThreadId, turn.id);
-      backgroundStreamsRef.current.get(turn.localKey)?.abort();
-      backgroundStreamsRef.current.delete(turn.localKey);
-      setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? { ...existing, status: "draft_failed", failedCode: "aborted" } : existing));
-      if (!isIncognito && activeThreadId) {
-        const saved = await reconcileTurn(activeThreadId, turn.id);
-        if (saved) setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? { ...existing, ...saved, localKey: existing.localKey, failedCode: saved.status === "complete" ? undefined : "aborted" } : existing));
-      }
-    } catch { setSkippedNote("Couldn’t stop those options. Try again."); }
+      if (!isIncognito && tid) await abortTurn(tid, turn.id);
+    } catch {
+      setDraftCancelError({ key: turn.localKey, message: "Couldn’t stop those options. Try again." });
+      return;
+    }
+    backgroundStreamsRef.current.get(turn.localKey)?.abort();
+    backgroundStreamsRef.current.delete(turn.localKey);
+    setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? { ...existing, status: "draft_failed", failedCode: "aborted", failedMessage: "Stopped." } : existing));
+    if (!isIncognito && tid) {
+      try {
+        const saved = await reconcileTurn(tid, turn.id);
+        if (saved && activeThreadIdRef.current === tid) {
+          const normalized = saved.status === "expired" ? "failed" : saved.status;
+          setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? {
+            ...existing,
+            ...saved,
+            localKey: existing.localKey,
+            status: normalized === "complete" ? "complete" : normalized === "drafting" ? "drafting" : "draft_failed",
+            failedCode: normalized === "complete" ? undefined : "aborted",
+            failedMessage: normalized === "complete" ? undefined : "Stopped.",
+            draftStartedAt: normalized === "drafting" ? (existing.draftStartedAt || (existing.createdAt ? Date.parse(existing.createdAt) : undefined)) : existing.draftStartedAt,
+          } : existing));
+          if (normalized === "complete") {
+            if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
+            setAnnounce("Reply ready");
+            haptics.success();
+          }
+        }
+      } catch { /* The local draft_failed state is already settled. */ }
+    }
   };
 
   const loadOlderMessages = async () => {
     const tid = activeThreadId;
-    if (!tid || !turnsCursor || olderLoadRef.current) return;
+    if (!tid || !turnsCursor || olderLoadRef.current || loadingOlder) return;
     olderLoadRef.current = true;
     setLoadingOlder(true);
+    setOlderError(null);
     const height = scrollRef.current?.scrollHeight || 0;
     const top = scrollRef.current?.scrollTop || 0;
     try {
@@ -1232,21 +1726,84 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setTurns((previous) => [...(result.turns || []).filter((turn) => !previous.some((existing) => existing.id === turn.id)).map((turn) => ({ ...turn, status: turn.status === "expired" ? "failed" : turn.status, localKey: turn.id })), ...previous]);
       setTurnsCursor(result.nextCursor || null);
       requestAnimationFrame(() => { if (scrollRef.current && activeThreadIdRef.current === tid) scrollRef.current.scrollTop = top + scrollRef.current.scrollHeight - height; });
-    } catch { if (activeThreadIdRef.current === tid) setSkippedNote("Couldn’t load older messages. Try again."); }
-    finally { if (activeThreadIdRef.current === tid) { olderLoadRef.current = false; setLoadingOlder(false); } }
+    } catch {
+      if (activeThreadIdRef.current === tid) setOlderError("Couldn’t load older messages. Try again.");
+    } finally {
+      olderLoadRef.current = false;
+      if (activeThreadIdRef.current === tid) setLoadingOlder(false);
+    }
   };
 
   const title = useMemo(() => {
     if (isIncognito) return "Incognito";
     if (activeThread?.title) return activeThread.title;
+    if (threadError || loadingThread || threadsLoading || !threadsLoaded) return "";
+    if (routeThreadId && !activeThread) return "";
     return "New chat";
-  }, [isIncognito, activeThread]);
+  }, [isIncognito, activeThread, threadError, loadingThread, routeThreadId, threadsLoading, threadsLoaded]);
 
   // First visit: full intro. After that (or incognito): one short line. Never persisted.
-  const isFirstTimer = !isIncognito && !threadsLoading && threads.length === 0;
+  const isFirstTimer = !isIncognito && threadsLoaded && !threadsLoading && !threadsError && threads.length === 0;
   const introText = isFirstTimer
-    ? "hey, i'm kai.\n\ndrop screenshots of a chat if you want a straight read, or just tell me what's going on. when you need something to send, i'll put together options you can actually use.\n\nwhat's on your mind?"
-    : "hey — drop a screenshot or tell me what's going on.";
+    ? "hey, i'm kai.\n\nattach screenshots of a chat if you want a straight read, or just tell me what's going on. when you need something to send, i'll put together options you can actually use.\n\nwhat's on your mind?"
+    : "hey — attach a screenshot or tell me what's going on.";
+
+  const openThreadNote = () => {
+    const initial = activeThread?.context_note || "";
+    setThreadNoteDraft(initial);
+    setThreadNoteInitial(initial);
+    setThreadNoteError(null);
+    setThreadNoteBusy(false);
+    setEditingThreadNote(true);
+  };
+
+  const closeThreadNote = () => {
+    if (threadNoteBusy) return;
+    setEditingThreadNote(false);
+    setThreadNoteError(null);
+  };
+
+  const saveThreadNote = async () => {
+    if (!activeThreadId || threadNoteBusy) return;
+    const trimmed = threadNoteDraft.trim().slice(0, 500);
+    setThreadNoteError(null);
+    setThreadNoteBusy(true);
+    try {
+      const updated = await updateThreadNote(activeThreadId, trimmed);
+      setActiveThread(updated.thread);
+      setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
+      setEditingThreadNote(false);
+      haptics.success();
+    } catch {
+      setThreadNoteError("Couldn’t save thread note. Try again.");
+    } finally {
+      setThreadNoteBusy(false);
+    }
+  };
+
+  const handleNewIncognito = () => {
+    if (isIncognito) {
+      if (hasContent) setLeaveConfirm(() => () => resetIncognitoSession());
+      else resetIncognitoSession();
+    } else {
+      navigate("/chat/incognito");
+    }
+  };
+
+  const cancelLeaveConfirm = () => {
+    setLeaveConfirm(null);
+    if (incognitoBlocker.state === "blocked") incognitoBlocker.reset();
+  };
+
+  const confirmLeave = () => {
+    if (leaveConfirm) {
+      const fn = leaveConfirm;
+      setLeaveConfirm(null);
+      fn();
+      return;
+    }
+    if (incognitoBlocker.state === "blocked") incognitoBlocker.proceed();
+  };
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (!e.dataTransfer?.types?.includes("Files")) return;
@@ -1272,6 +1829,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (files.length) setDroppedFiles(files);
   };
 
+  const leaveModalOpen = Boolean(leaveConfirm) || incognitoBlocker.state === "blocked";
+
   return (
     <div
       className="chat-shell"
@@ -1279,7 +1838,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      style={{ position: "relative", height: "100dvh", display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: "minmax(0, 1fr)", backgroundColor: "#F5EFE6", paddingTop: "env(safe-area-inset-top)", paddingBottom: 0, paddingLeft: "env(safe-area-inset-left)", paddingRight: "env(safe-area-inset-right)" }}
+      style={{ position: "relative", height: "100dvh", maxHeight: "100dvh", width: "100%", overflow: "hidden", overscrollBehavior: "none", display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gridTemplateRows: "minmax(0, 1fr)", backgroundColor: "#F5EFE6", paddingTop: "env(safe-area-inset-top)", paddingBottom: 0, paddingLeft: "env(safe-area-inset-left)", paddingRight: "env(safe-area-inset-right)" }}
     >
       <AnimatePresence>
         {dragActive && (
@@ -1301,7 +1860,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             <div style={{ width: 52, height: 52, borderRadius: 16, backgroundColor: "#F5E8E0", display: "flex", alignItems: "center", justifyContent: "center", color: "#C8522A" }}>
               <ImagePlus size={26} />
             </div>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208", margin: 0 }}>Drop screenshots to attach</p>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208", margin: 0 }}>Drop images to attach</p>
             <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)", margin: 0 }}>PNG, JPEG, or WebP (up to 10 images)</p>
           </motion.div>
         )}
@@ -1318,15 +1877,20 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             <DesktopThreadList
               threads={threads} activeId={activeThreadId} hasMore={Boolean(threadsCursor)}
               onLoadMore={() => void loadThreads(threadsCursor)} loading={threadsLoading}
-              onOpen={(id) => guardIncognitoLeave(() => navigate(`/chat/${id}`))}
-              onNew={() => guardIncognitoLeave(() => navigate("/chat"))}
-              onNewIncognito={() => navigate("/chat/incognito")}
-              onRename={async (id, t) => { await renameThread(id, t); await loadThreads(null); if (activeThread?.id === id) setActiveThread((a) => (a ? { ...a, title: t } : a)); }}
+              error={threadsError} onRetry={() => void loadThreads(threadsErrorCursorRef.current)}
+              onOpen={(id) => navigate(`/chat/${id}`)}
+              onNew={() => navigate("/chat")}
+              onNewIncognito={() => handleNewIncognito()}
+              onRename={async (id, t) => {
+                await renameThread(id, t);
+                applyThreadTitle(id, t, { manual: true });
+              }}
               onDelete={async (id) => {
                 setDeletingId(id);
                 try {
                   await deleteThread(id);
                   setThreads((p) => p.filter((x) => x.id !== id));
+                  setActiveThread((a) => (a && a.id === id ? null : a));
                   if (activeThreadId === id) navigate("/chat");
                 } finally {
                   setDeletingId(null);
@@ -1352,7 +1916,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                 </span>
                 <span className="flex-1" />
                 <span id="incognito-desc" className="sr-only">Uses saved memory. This chat won’t be saved.</span>
-                <button type="button" onClick={() => guardIncognitoLeave(() => navigate("/chat"))} aria-label="Close incognito chat" className="cursor-pointer transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, padding: "0 14px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
+                <button type="button" onClick={() => navigate("/chat")} aria-label="Close incognito chat" className="cursor-pointer transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, padding: "0 14px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
                   Close
                 </button>
               </>
@@ -1375,15 +1939,18 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                     onRename={async (t) => {
                       if (activeThreadId) {
                         await renameThread(activeThreadId, t);
-                        setActiveThread((a) => (a ? { ...a, title: t } : a));
-                        void loadThreads(null);
+                        applyThreadTitle(activeThreadId, t, { manual: true });
                       }
                     }}
-                    onOpenNote={() => {
-                      setThreadNoteDraft(activeThread?.context_note || "");
-                      setEditingThreadNote(true);
+                    onOpenNote={openThreadNote}
+                    onDelete={async () => {
+                      if (!activeThreadId) return;
+                      const id = activeThreadId;
+                      await deleteThread(id);
+                      setThreads((p) => p.filter((x) => x.id !== id));
+                      setActiveThread((a) => (a && a.id === id ? null : a));
+                      navigate("/chat");
                     }}
-                    onDelete={async () => { if (activeThreadId) { await deleteThread(activeThreadId); navigate("/chat"); } }}
                     currentTitle={title}
                   />
                 )}
@@ -1395,10 +1962,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             <div style={{ borderBottom: "1px solid #EAE0D2", backgroundColor: "#FBF7F0", padding: "6px 16px" }}>
               <button
                 type="button"
-                onClick={() => {
-                  setThreadNoteDraft(activeThread.context_note || "");
-                  setEditingThreadNote(true);
-                }}
+                onClick={openThreadNote}
                 title="Edit thread note"
                 className="cursor-pointer w-full flex items-center gap-2 text-left max-w-[680px] mx-auto hover:opacity-80"
                 style={{ background: "none", border: "none", padding: 0 }}
@@ -1411,7 +1975,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             </div>
           )}
 
-          <div ref={scrollRef} onScroll={onScroll} onClick={() => setSelectedUserKey((cur) => (cur ? null : cur))} role="log" aria-label="Conversation" style={{ flex: 1, overflowY: "auto", padding: isDesktop ? "18px 24px" : "14px 16px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="Conversation" style={{ flex: 1, minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: isDesktop ? "18px 24px" : "14px 16px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {threadError ? (
               <div style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid #E8E0D4", padding: 20, textAlign: "center" }}>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>{threadError}</p>
@@ -1427,23 +1991,35 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               </div>
             ) : turns.length === 0 && !sending ? (
               <div style={{ paddingTop: 44, paddingBottom: 24, maxWidth: 560, margin: "0 auto", width: "100%" }}>
-                {!threadsLoading || isIncognito ? (
+                {isIncognito || (threadsLoaded && !threadsLoading) ? (
                   <>
                     <AssistantBubbles text={introText} />
                     {isIncognito && (
-                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)", marginTop: 10 }}>
-                        Off the record — nothing in this chat gets saved.
+                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)", marginTop: 10 }}>
+                        Off the record - nothing in this chat gets saved. Saved memory can still shape replies.
                       </p>
                     )}
                   </>
-                ) : null}
+                ) : (
+                  <div aria-hidden="true" style={{ height: 44, width: "72%", borderRadius: 18, backgroundColor: "#EFE6DA", opacity: 0.7 }} />
+                )}
               </div>
             ) : (
               <div>
                 {turnsCursor && (
-                  <button type="button" onClick={() => void loadOlderMessages()} disabled={loadingOlder} className="cursor-pointer w-full mb-3 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
-                    {loadingOlder ? "Loading…" : "Load older messages"}
-                  </button>
+                  <>
+                    {olderError && (
+                      <div role="alert" className="flex items-center justify-between gap-2 mb-2" style={{ padding: "0 2px" }}>
+                        <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C" }}>{olderError}</span>
+                        <button type="button" onClick={() => { setOlderError(null); void loadOlderMessages(); }} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208" }}>
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    <button type="button" onClick={() => void loadOlderMessages()} disabled={loadingOlder} className="cursor-pointer w-full mb-3 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", opacity: loadingOlder ? 0.6 : 1 }}>
+                      {loadingOlder ? "Loading…" : "Load older messages"}
+                    </button>
+                  </>
                 )}
                 {turns.map((t, turnIdx) => {
                   const isEditingThis = editingTurnKey === t.localKey;
@@ -1493,10 +2069,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                             <textarea
                               autoFocus
                               value={editingDraft}
-                              onChange={(e) => setEditingDraft(e.target.value)}
+                              maxLength={12_000}
+                              disabled={editingBusy}
+                              onChange={(e) => { setEditingDraft(e.target.value); if (editError) setEditError(null); }}
                               rows={3}
                               onKeyDown={(e) => {
-                                if (e.key === "Escape") { setEditingTurnKey(null); setEditingDraft(""); return; }
+                                if (e.key === "Escape") { if (!editingBusy) { setEditingTurnKey(null); setEditingDraft(""); setEditError(null); } return; }
                                 if (e.nativeEvent.isComposing) return;
                                 const isFinePointer = window.matchMedia("(pointer: fine)").matches;
                                 if (e.key === "Enter" && ((e.metaKey || e.ctrlKey) || (!e.shiftKey && isFinePointer))) {
@@ -1516,26 +2094,31 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 color: "#1A1208",
                               }}
                             />
+                            {editError && (
+                              <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{editError}</p>
+                            )}
                             <div className="flex items-center justify-between gap-2 mt-2 pt-2 border-t border-[#E8E0D4]">
                               <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.5)" }}>
-                                Resending rewinds chat to here
+                                Resending rewinds chat to here · {editingDraft.length.toLocaleString()} / 12,000
                               </span>
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => { setEditingTurnKey(null); setEditingDraft(""); }}
+                                  disabled={editingBusy}
+                                  onClick={() => { if (!editingBusy) { setEditingTurnKey(null); setEditingDraft(""); setEditError(null); } }}
                                   className="cursor-pointer px-3 py-1.5 rounded-full text-xs font-semibold"
-                                  style={{ border: "1px solid #E8E0D4", background: "transparent", color: "#1A1208" }}
+                                  style={{ border: "1px solid #E8E0D4", background: "transparent", color: "#1A1208", opacity: editingBusy ? 0.5 : 1 }}
                                 >
                                   Cancel
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={editingBusy}
                                   onClick={() => void handleSaveEdit(t, turnIdx)}
                                   className="cursor-pointer px-3.5 py-1.5 rounded-full text-xs font-semibold text-white"
-                                  style={{ border: "none", backgroundColor: "#A8401C" }}
+                                  style={{ border: "none", backgroundColor: "#A8401C", opacity: editingBusy ? 0.6 : 1 }}
                                 >
-                                  Save &amp; resend
+                                  {editingBusy ? "Resending…" : "Save & resend"}
                                 </button>
                               </div>
                             </div>
@@ -1544,15 +2127,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       ) : (
                         <SwipeReplyWrap onQuote={quoteUser}>
                           <div className="group flex flex-col items-end mb-1.5">
-                            <div className="flex items-end justify-end gap-1 max-w-full">
-                              <div className={`${selectedUserKey === t.localKey ? "flex" : "hidden group-hover:flex group-focus-within:flex"} items-center gap-0.5 shrink-0 mb-0.5`}>
+                            <div className="flex items-end justify-end gap-1 max-w-full" style={{ width: "100%" }}>
+                              <div className="flex items-center gap-0.5 shrink-0 mb-0.5">
                                 {!sending && t.status !== "pending" && (
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      setSelectedUserKey(null);
                                       setEditingTurnKey(t.localKey);
                                       setEditingDraft(t.userText);
+                                      setEditError(null);
+                                      setEditingBusy(false);
                                     }}
                                     aria-label="Edit and rewind to here"
                                     title="Edit"
@@ -1582,7 +2166,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => { setSelectedUserKey(null); quoteUser(); }}
+                                  onClick={() => quoteUser()}
                                   aria-label="Reply to your message"
                                   title="Reply"
                                   className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
@@ -1592,8 +2176,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 </button>
                               </div>
                               <div
-                                onClick={(e) => { e.stopPropagation(); setSelectedUserKey((cur) => (cur === t.localKey ? null : t.localKey)); }}
-                                style={{ maxWidth: "100%", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere", cursor: "pointer" }}
+                                style={{ maxWidth: "calc(100% - 88px)", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere" }}
                               >
                                 {t.replyQuote && (
                                   <div
@@ -1631,35 +2214,43 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                           </div>
                         </SwipeReplyWrap>
                       )}
-                      {t.status === "failed" || t.status === "draft_failed" ? (
-                        <div style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 16, padding: "12px 14px", maxWidth: "85%" }}>
-                          {t.status === "draft_failed" && t.assistantText && <p style={{ whiteSpace: "pre-wrap", marginBottom: 12 }}>{t.assistantText}</p>}
-                          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
-                            {t.failedCode === "allowance"
-                              ? "Chat is at its usage limit. Try again later."
-                              : t.failedCode === "aborted"
-                                ? "Stopped."
-                                 : t.failedCode === "timeout"
-                                  ? "That reply took too long. Try again."
-                                : t.failedCode === "interrupted"
-                                  ? "Connection interrupted. Retry to recover your reply."
-                                : t.failedCode === "upload"
-                                  ? "Couldn’t upload those images."
-                                  : "Couldn’t finish that reply."}
-                          </p>
-                          <div className="flex gap-2 mt-2">
-                            {t.status === "draft_failed" || turns[turns.length - 1]?.localKey === t.localKey ? (
-                              <button type="button" onClick={() => void retryTurn(t)} disabled={sending || turns.some((turn) => turn.status === "drafting")} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>Retry</button>
-                            ) : (
-                              <button type="button" onClick={() => void retryTurn(t)} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>Send again</button>
+                      {t.status === "failed" || t.status === "draft_failed" ? (() => {
+                        const latestFailed = turns[turns.length - 1]?.localKey === t.localKey;
+                        const draftRunning = turns.some((turn) => turn.status === "drafting");
+                        const retryable = isRetryableFailure(t.failedCode);
+                        return (
+                          <>
+                            {t.assistantText && (
+                              <div style={{ marginBottom: 8, maxWidth: "85%" }}>
+                                <AssistantBubbles text={t.assistantText} settled={false} prefersReducedMotion={prefersReducedMotion} />
+                              </div>
                             )}
-                          </div>
-                        </div>
-                      ) : (() => {
+                            <div style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 16, padding: "12px 14px", maxWidth: "85%" }}>
+                              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
+                                {failedCopyFor(t)}
+                              </p>
+                              <div className="flex gap-2 mt-2 items-center flex-wrap">
+                                {t.status === "draft_failed" || latestFailed ? (
+                                  retryable ? (
+                                    <button type="button" onClick={() => void retryTurn(t)} disabled={sending || draftRunning} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, opacity: sending || draftRunning ? 0.55 : 1 }}>Retry</button>
+                                  ) : null
+                                ) : (
+                                  <button type="button" onClick={() => reuseFailedTurn(t)} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>{canCopyFailedTurn(t) ? "Copy to composer" : "Edit to resend"}</button>
+                                )}
+                              </div>
+                              {draftRunning && (t.status === "draft_failed" || latestFailed) && retryable && (
+                                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)", marginTop: 6 }}>
+                                  Reply options are still generating. Wait for them or cancel them to retry.
+                                </p>
+                              )}
+                            </div>
+                          </>
+                        );
+                      })() : (() => {
                         const isThisTurnPending = Boolean(pendingTurnId) && (t.localKey === pendingTurnId || t.id === pendingTurnId);
                         const displayAssistantText = isThisTurnPending ? (pendingText || t.assistantText) : t.assistantText;
                         const statusLabel = statusWhisperFor(pendingStatusCode);
-                        const whisper = isThisTurnPending ? (waitingSeconds >= 20 ? `${statusLabel || "Still thinking…"} · ${waitingSeconds}s` : statusLabel) : null;
+                        const whisper = isThisTurnPending && !displayAssistantText ? (waitingSeconds >= 20 ? `${statusLabel || "Still thinking…"} · ${waitingSeconds}s` : statusLabel) : null;
                         return (
                           <div style={{ maxWidth: "65ch" }} aria-busy={isThisTurnPending && sending ? true : undefined}>
                             {displayAssistantText ? (
@@ -1700,11 +2291,22 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                               )}
                             </AnimatePresence>
                             {isThisTurnPending && pendingStatusCode === "checking" && (
-                              <button type="button" onClick={() => void reconcilePending()} className="cursor-pointer mt-2" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
-                                Check again
-                              </button>
+                              <div className="flex items-center gap-2.5 flex-wrap mt-2">
+                                <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
+                                  Checking your saved reply…
+                                </span>
+                                <button type="button" onClick={() => void reconcilePending()} disabled={reconcileBusy} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", opacity: reconcileBusy ? 0.55 : 1 }}>
+                                  Check again
+                                </button>
+                              </div>
                             )}
-                            {t.status === "drafting" && <DraftProgress startedAt={t.draftStartedAt} onCancel={() => void cancelDraft(t)} />}
+                            {t.status === "drafting" && (
+                              <DraftProgress
+                                startedAt={t.draftStartedAt || (t.createdAt && Number.isFinite(Date.parse(t.createdAt)) ? Date.parse(t.createdAt) : undefined)}
+                                onCancel={() => void cancelDraft(t)}
+                                error={draftCancelError?.key === t.localKey ? draftCancelError.message : null}
+                              />
+                            )}
                             {t.card ? (
                               <ChatReplyCard
                                 turnId={t.id}
@@ -1763,9 +2365,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                         </motion.div>
                       )}
                       {pendingStatusCode === "checking" && (
-                        <button type="button" onClick={() => void reconcilePending()} className="cursor-pointer mt-2" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
-                          Check again
-                        </button>
+                        <div className="flex items-center gap-2.5 flex-wrap mt-2">
+                          <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
+                            Checking your saved reply…
+                          </span>
+                          <button type="button" onClick={() => void reconcilePending()} disabled={reconcileBusy} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", opacity: reconcileBusy ? 0.55 : 1 }}>
+                            Check again
+                          </button>
+                        </div>
                       )}
                     </motion.article>
                   )}
@@ -1773,7 +2380,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               </div>
             )}
             <AnimatePresence>
-              {showJump && (
+              {showJump && !loadingThread && !threadError && turns.length > 0 && (
                 <motion.button
                   key="jump-latest"
                   type="button"
@@ -1785,20 +2392,53 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                   className="cursor-pointer inline-flex items-center gap-1.5"
                   style={{ position: "sticky", bottom: 8, marginLeft: "auto", height: 38, padding: "0 14px", borderRadius: 999, border: "1px solid rgba(26, 18, 8, 0.12)", backgroundColor: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", boxShadow: "0 2px 10px rgba(26,18,8,0.08)" }}
                 >
-                  <ArrowDown size={14} /> Latest
+                  <ArrowDown size={14} /> {pendingNewCount > 0 ? (pendingNewCount === 1 ? "1 new message" : `${pendingNewCount} new messages`) : "Latest"}
                 </motion.button>
               )}
             </AnimatePresence>
           </div>
 
-          <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "8px 24px calc(8px + env(safe-area-inset-bottom))" : "8px 16px calc(8px + env(safe-area-inset-bottom))" }}>
+          {(memoryNotice || backgroundNotice || attachmentNotice) && (
+            <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "0 24px 4px" : "0 16px 4px", display: "flex", flexDirection: "column", gap: 6 }}>
+              {memoryNotice && (
+                <div role="status" className="flex items-center gap-2" style={{ backgroundColor: "#FBF7F0", border: "1px solid #E8E0D4", borderRadius: 12, padding: "8px 10px" }}>
+                  <Brain size={14} color="#C8522A" className="shrink-0" aria-hidden="true" />
+                  <span style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "rgba(26,18,8,0.72)" }}>{memoryNotice}</span>
+                  <button type="button" onClick={() => navigate("/settings/memory")} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#1A1208" }}>
+                    Open Memory
+                  </button>
+                  <button type="button" onClick={() => setMemoryNotice(null)} aria-label="Dismiss memory notice" className="cursor-pointer shrink-0 flex items-center justify-center" style={{ width: 32, height: 32, border: "none", background: "none", color: "rgba(26,18,8,0.5)" }}>
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
+              {backgroundNotice && (
+                <div role="status" className="flex items-center gap-2" style={{ backgroundColor: "#FBF7F0", border: "1px solid #E8E0D4", borderRadius: 12, padding: "8px 10px" }}>
+                  <span style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "rgba(26,18,8,0.72)" }}>{backgroundNotice}</span>
+                  <button type="button" onClick={() => setBackgroundNotice(null)} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.55)" }}>
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              {attachmentNotice && (
+                <div role="status" className="flex items-center gap-2" style={{ backgroundColor: "#FBF7F0", border: "1px solid #E8E0D4", borderRadius: 12, padding: "8px 10px" }}>
+                  <span style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "rgba(26,18,8,0.72)" }}>{attachmentNotice}</span>
+                  <button type="button" onClick={() => setAttachmentNotice(null)} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 10px", borderRadius: 9, border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.55)" }}>
+                    Dismiss
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "8px 24px" : "8px 16px", paddingBottom: (!isDesktop && !keyboardOpen) ? 8 : "calc(8px + env(safe-area-inset-bottom))" }}>
             <ChatComposer key={draftBucketKey}
               draft={draft}
               onDraftChange={setDraft}
               attachments={attachments}
               onAttachmentsChange={setAttachments}
               sending={sending}
-              preparing={preparing}
+              preparing={preparing || loadingThread || Boolean(threadError)}
               onSend={() => void doSend()}
               onStop={handleStop}
               quoteReply={quoteReply}
@@ -1825,15 +2465,21 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           hasMore={Boolean(threadsCursor)}
           onLoadMore={() => void loadThreads(threadsCursor)}
           loading={threadsLoading}
-          onOpenThread={(id) => { setDrawerOpen(false); guardIncognitoLeave(() => navigate(`/chat/${id}`)); }}
-          onNewChat={() => { setDrawerOpen(false); guardIncognitoLeave(() => navigate("/chat")); }}
-          onNewIncognito={() => { setDrawerOpen(false); navigate("/chat/incognito"); }}
-          onRename={async (id, t) => { await renameThread(id, t); await loadThreads(null); if (activeThread?.id === id) setActiveThread((a) => (a ? { ...a, title: t } : a)); }}
+          error={threadsError}
+          onRetry={() => void loadThreads(threadsErrorCursorRef.current)}
+          onOpenThread={(id) => { setDrawerOpen(false); navigate(`/chat/${id}`); }}
+          onNewChat={() => { setDrawerOpen(false); navigate("/chat"); }}
+          onNewIncognito={() => { setDrawerOpen(false); handleNewIncognito(); }}
+          onRename={async (id, t) => {
+            await renameThread(id, t);
+            applyThreadTitle(id, t, { manual: true });
+          }}
           onDelete={async (id) => {
             setDeletingId(id);
             try {
               await deleteThread(id);
               setThreads((p) => p.filter((x) => x.id !== id));
+              setActiveThread((a) => (a && a.id === id ? null : a));
               if (activeThreadId === id) navigate("/chat");
             } finally {
               setDeletingId(null);
@@ -1852,7 +2498,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             style={{ position: "fixed", inset: 0, zIndex: 92, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
-            onClick={() => setEditingThreadNote(false)}
+            onClick={() => { if (!threadNoteBusy && threadNoteDraft.trim() === threadNoteInitial.trim()) closeThreadNote(); }}
           >
             <motion.div
               role="dialog"
@@ -1863,7 +2509,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               exit={{ opacity: 0, scale: 0.96, y: 8 }}
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => { if (e.key === "Escape") setEditingThreadNote(false); }}
+              onKeyDown={(e) => { if (e.key === "Escape") closeThreadNote(); }}
               style={{ width: "100%", maxWidth: 400, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}
             >
               <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Thread note</h3>
@@ -1874,30 +2520,24 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                 autoFocus
                 rows={4}
                 maxLength={500}
+                disabled={threadNoteBusy}
                 value={threadNoteDraft}
-                onChange={(e) => setThreadNoteDraft(e.target.value)}
+                onChange={(e) => { setThreadNoteDraft(e.target.value); if (threadNoteError) setThreadNoteError(null); }}
                 placeholder="e.g., Met Maya on Hinge last Friday, she works nights as a nurse…"
                 style={{ width: "100%", marginTop: 12, borderRadius: 12, border: "1px solid #E8E0D4", padding: "10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", backgroundColor: "#fff", resize: "vertical" }}
               />
+              {threadNoteError && (
+                <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C", marginTop: 6 }}>{threadNoteError}</p>
+              )}
               <div className="flex gap-2 mt-4">
-                <button type="button" onClick={() => setEditingThreadNote(false)} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Cancel</button>
+                <button type="button" disabled={threadNoteBusy} onClick={closeThreadNote} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208", opacity: threadNoteBusy ? 0.5 : 1 }}>Cancel</button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    const trimmed = threadNoteDraft.trim().slice(0, 500);
-                    try {
-                      const updated = await updateThreadNote(activeThreadId, trimmed);
-                      setActiveThread(updated.thread);
-                      setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
-                      setEditingThreadNote(false);
-                      haptics.success();
-                    } catch {
-                      setSkippedNote("Couldn’t save thread note. Try again.");
-                    }
-                  }}
-                  className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}
+                  disabled={threadNoteBusy}
+                  onClick={() => void saveThreadNote()}
+                  className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: threadNoteBusy ? 0.6 : 1 }}
                 >
-                  Save
+                  {threadNoteBusy ? "Saving…" : "Save"}
                 </button>
               </div>
             </motion.div>
@@ -1906,7 +2546,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       </AnimatePresence>
 
       <AnimatePresence>
-        {leaveConfirm && (
+        {leaveModalOpen && (
           <motion.div
             key="leave-incognito-modal"
             initial={{ opacity: 0 }}
@@ -1914,7 +2554,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             style={{ position: "fixed", inset: 0, zIndex: 90, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
-            onClick={() => setLeaveConfirm(null)}
+            onClick={cancelLeaveConfirm}
           >
             <motion.div
               role="dialog"
@@ -1925,14 +2565,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               exit={{ opacity: 0, scale: 0.96, y: 8 }}
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => { if (e.key === "Escape") setLeaveConfirm(null); }}
+              onKeyDown={(e) => { if (e.key === "Escape") cancelLeaveConfirm(); }}
               style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}
             >
               <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Leave incognito chat?</h3>
               <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8 }}>This chat won’t be saved. Leaving discards it.</p>
               <div className="flex gap-2 mt-4">
-                <button type="button" autoFocus onClick={() => setLeaveConfirm(null)} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Stay</button>
-                <button type="button" onClick={() => { const fn = leaveConfirm; setLeaveConfirm(null); fn(); }} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Leave chat</button>
+                <button type="button" autoFocus onClick={cancelLeaveConfirm} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>Stay</button>
+                <button type="button" onClick={confirmLeave} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Leave chat</button>
               </div>
             </motion.div>
           </motion.div>
@@ -2040,11 +2680,13 @@ function ChatImage({ srcOrKey, index, total, onOpen, onImageLoad }: { srcOrKey: 
   );
 }
 
-function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: string | null; hasMore: boolean; onLoadMore: () => void; loading: boolean; onOpen: (id: string) => void; onNew: () => void; onNewIncognito: () => void; onRename: (id: string, t: string) => Promise<void>; onDelete: (id: string) => Promise<void>; deletingId: string | null }) {
+function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: string | null; hasMore: boolean; onLoadMore: () => void; loading: boolean; error?: string | null; onRetry?: () => void; onOpen: (id: string) => void; onNew: () => void; onNewIncognito: () => void; onRename: (id: string, t: string) => Promise<void>; onDelete: (id: string) => Promise<void>; deletingId: string | null }) {
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renameBusy, setRenameBusy] = useState(false);
   const [confirming, setConfirming] = useState<{ id: string; title: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -2057,6 +2699,23 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
     window.addEventListener("click", onClick);
     return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("click", onClick); };
   }, [menuFor]);
+
+  const saveRename = async () => {
+    if (!renaming || renameBusy) return;
+    const t = renaming.title.trim();
+    if (t.length < 1 || t.length > 56) { setRenameError("Use 1–56 characters."); return; }
+    setRenameBusy(true);
+    setRenameError(null);
+    try {
+      await props.onRename(renaming.id, t);
+      setRenaming(null);
+      setRenameError(null);
+    } catch {
+      setRenameError("Couldn’t save. Try again.");
+    } finally {
+      setRenameBusy(false);
+    }
+  };
 
   const q = searchQuery.trim().toLowerCase();
   const filteredThreads = q ? props.threads.filter((t) => t.title.toLowerCase().includes(q)) : props.threads;
@@ -2107,8 +2766,21 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
         </div>
       </div>
       <nav aria-label="Saved chats" className="flex-1 overflow-y-auto" style={{ padding: "4px 8px" }}>
-        {filteredThreads.length === 0 && !props.loading ? (
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px" }}>{q ? "No matching chats" : "No saved chats yet"}</p>
+        {props.loading && props.threads.length === 0 ? (
+          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px" }}>Loading chats…</p>
+        ) : props.error && props.threads.length === 0 ? (
+          <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px" }}>
+            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C" }}>{props.error}</span>
+            {props.onRetry && (
+              <button type="button" onClick={props.onRetry} disabled={props.loading} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}>
+                Retry
+              </button>
+            )}
+          </div>
+        ) : filteredThreads.length === 0 ? (
+          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px" }}>
+            {q ? (props.hasMore ? "No matches in loaded chats yet." : "No matching chats") : "No saved chats yet"}
+          </p>
         ) : (
           filteredThreads.map((t) => (
             <div key={t.id} style={{ position: "relative" }}>
@@ -2136,10 +2808,23 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
         {renaming && (
           <div role="dialog" aria-label="Rename chat" style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, margin: "4px 8px", padding: 12 }}>
             <label htmlFor="desktop-rename" className="sr-only">Chat title</label>
-            <input id="desktop-rename" autoFocus value={renaming.title} onChange={(e) => setRenaming({ ...renaming, title: e.target.value })} onKeyDown={(e) => { if (e.key === "Escape") setRenaming(null); if (e.key === "Enter") { const t = renaming.title.trim(); if (t.length >= 1 && t.length <= 56) void props.onRename(renaming.id, t).then(() => setRenaming(null)); } }} style={{ width: "100%", height: 40, borderRadius: 10, border: "1px solid #E8E0D4", padding: "0 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, backgroundColor: "#fff" }} />
+            <input
+              id="desktop-rename"
+              autoFocus
+              value={renaming.title}
+              maxLength={56}
+              disabled={renameBusy}
+              onChange={(e) => { setRenaming({ ...renaming, title: e.target.value }); if (renameError) setRenameError(null); }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") { if (!renameBusy) { setRenaming(null); setRenameError(null); } }
+                if (e.key === "Enter") { e.preventDefault(); void saveRename(); }
+              }}
+              style={{ width: "100%", height: 40, borderRadius: 10, border: "1px solid #E8E0D4", padding: "0 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, backgroundColor: "#fff" }}
+            />
+            {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{renameError}</p>}
             <div className="flex gap-2 mt-2">
-              <button type="button" onClick={() => setRenaming(null)} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontSize: 13, fontWeight: 600 }}>Cancel</button>
-              <button type="button" onClick={() => { const t = renaming.title.trim(); if (t.length < 1 || t.length > 56) return; void props.onRename(renaming.id, t).then(() => setRenaming(null)); }} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontSize: 13, fontWeight: 600 }}>Save</button>
+              <button type="button" onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }} disabled={renameBusy} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontSize: 13, fontWeight: 600, opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
+              <button type="button" onClick={() => void saveRename()} disabled={renameBusy} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontSize: 13, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}>{renameBusy ? "Saving…" : "Save"}</button>
             </div>
           </div>
         )}
@@ -2166,9 +2851,19 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
             </div>
           </div>
         )}
+        {props.error && props.threads.length > 0 && (
+          <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px" }}>
+            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C" }}>{props.error}</span>
+            {props.onRetry && (
+              <button type="button" onClick={props.onRetry} disabled={props.loading} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}>
+                Retry
+              </button>
+            )}
+          </div>
+        )}
         {props.hasMore && (
-          <button type="button" onClick={props.onLoadMore} className="cursor-pointer w-full mt-2 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
-            Load older chats
+          <button type="button" onClick={props.onLoadMore} disabled={props.loading} className="cursor-pointer w-full mt-2 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", opacity: props.loading ? 0.55 : 1 }}>
+            {props.loading ? "Loading…" : "Load older chats"}
           </button>
         )}
       </nav>
@@ -2211,24 +2906,52 @@ function ThreadOverflowMenu({ onRename, onOpenNote, onDelete, currentTitle }: { 
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [value, setValue] = useState(currentTitle);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [renameBusy, setRenameBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   useEffect(() => {
     if (!open && !renaming && !confirming) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setOpen(false); setRenaming(false); setConfirming(false); } };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || renameBusy || deleteBusy) return;
+      setOpen(false);
+      setRenaming(false);
+      setRenameError(null);
+      setConfirming(false);
+    };
     const onClick = () => { if (open) setOpen(false); };
     window.addEventListener("keydown", onKey);
     window.addEventListener("click", onClick);
     return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("click", onClick); };
-  }, [open, renaming, confirming]);
+  }, [open, renaming, confirming, renameBusy, deleteBusy]);
+
+  const submitRename = async () => {
+    if (renameBusy) return;
+    const t = value.trim();
+    if (t.length < 1 || t.length > 56) { setRenameError("Use 1–56 characters."); return; }
+    setRenameBusy(true);
+    setRenameError(null);
+    try {
+      await onRename(t);
+      setRenaming(false);
+      setRenameError(null);
+    } catch {
+      setRenameError("Couldn’t save. Try again.");
+    } finally {
+      setRenameBusy(false);
+    }
+  };
 
   return (
     <div style={{ position: "relative" }} onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        onClick={() => { if (renaming || confirming) { setRenaming(false); setConfirming(false); setOpen(false); } else setOpen((v) => !v); }}
+        onClick={() => {
+          if (renameBusy || deleteBusy) return;
+          if (renaming || confirming) { setRenaming(false); setConfirming(false); setOpen(false); setRenameError(null); } else setOpen((v) => !v);
+        }}
         aria-label={open ? "Close chat options" : "Chat options"}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -2239,13 +2962,13 @@ function ThreadOverflowMenu({ onRename, onOpenNote, onDelete, currentTitle }: { 
       </button>
       {open && !renaming && !confirming && (
         <div role="menu" style={{ position: "absolute", top: 46, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, minWidth: 165, boxShadow: "0 8px 24px rgba(26,18,8,0.12)" }}>
-          <button type="button" role="menuitem" onClick={() => { setValue(currentTitle); setRenaming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50 rounded-t-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
+          <button type="button" role="menuitem" onClick={() => { setValue(currentTitle); setRenameError(null); setRenaming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50 rounded-t-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
             <Pencil size={15} /> Rename
           </button>
           <button type="button" role="menuitem" onClick={() => { setOpen(false); onOpenNote(); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
             <NotebookPen size={15} /> Thread note
           </button>
-          <button type="button" role="menuitem" onClick={() => { setConfirming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-b-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#A8401C" }}>
+          <button type="button" role="menuitem" onClick={() => { setDeleteError(null); setConfirming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-b-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#A8401C" }}>
             <Trash2 size={15} /> Delete
           </button>
         </div>
@@ -2253,10 +2976,21 @@ function ThreadOverflowMenu({ onRename, onOpenNote, onDelete, currentTitle }: { 
       {renaming && (
         <div role="dialog" aria-label="Rename chat" style={{ position: "absolute", top: 46, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 14, padding: 12, boxShadow: "0 8px 24px rgba(26,18,8,0.12)", width: 260 }}>
           <label htmlFor="chat-rename" className="sr-only">Chat title</label>
-          <input id="chat-rename" autoFocus value={value} onChange={(e) => setValue(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { const t = value.trim(); if (t.length >= 1 && t.length <= 56) void onRename(t).then(() => setRenaming(false)); } }} style={{ width: "100%", height: 42, borderRadius: 10, border: "1px solid #E8E0D4", padding: "0 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, backgroundColor: "#fff" }} />
+          <input
+            id="chat-rename"
+            autoFocus
+            value={value}
+            disabled={renameBusy}
+            onChange={(e) => { setValue(e.target.value); if (renameError) setRenameError(null); }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") { e.preventDefault(); void submitRename(); }
+            }}
+            style={{ width: "100%", height: 42, borderRadius: 10, border: "1px solid #E8E0D4", padding: "0 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, backgroundColor: "#fff" }}
+          />
+          {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{renameError}</p>}
           <div className="flex gap-2 mt-2">
-            <button type="button" onClick={() => setRenaming(false)} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontWeight: 600, fontSize: 13 }}>Cancel</button>
-            <button type="button" onClick={() => { const t = value.trim(); if (t.length < 1 || t.length > 56) return; void onRename(t).then(() => setRenaming(false)); }} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontWeight: 600, fontSize: 13 }}>Save</button>
+            <button type="button" disabled={renameBusy} onClick={() => { if (!renameBusy) { setRenaming(false); setRenameError(null); } }} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontWeight: 600, fontSize: 13, opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
+            <button type="button" disabled={renameBusy} onClick={() => void submitRename()} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontWeight: 600, fontSize: 13, opacity: renameBusy ? 0.6 : 1 }}>{renameBusy ? "Saving…" : "Save"}</button>
           </div>
         </div>
       )}
@@ -2266,16 +3000,16 @@ function ThreadOverflowMenu({ onRename, onOpenNote, onDelete, currentTitle }: { 
           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.6)", marginTop: 6 }}>This removes the conversation and its screenshots. Saved memory stays.</p>
           {deleteError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{deleteError}</p>}
           <div className="flex gap-2 mt-3">
-            <button type="button" autoFocus onClick={() => { setConfirming(false); setDeleteError(null); }} disabled={deleteBusy} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontWeight: 600, fontSize: 13 }}>Cancel</button>
+            <button type="button" autoFocus onClick={() => { setConfirming(false); setDeleteError(null); }} disabled={deleteBusy} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontWeight: 600, fontSize: 13, opacity: deleteBusy ? 0.5 : 1 }}>Cancel</button>
             <button
               type="button"
               disabled={deleteBusy}
               onClick={() => {
                 setDeleteBusy(true);
                 setDeleteError(null);
-                void onDelete().catch(() => setDeleteError("Couldn’t finish deleting. Try again.")).finally(() => setDeleteBusy(false));
+                void onDelete().then(() => { setConfirming(false); setDeleteError(null); }).catch(() => setDeleteError("Couldn’t finish deleting. Try again.")).finally(() => setDeleteBusy(false));
               }}
-              className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontWeight: 600, fontSize: 13 }}
+              className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontWeight: 600, fontSize: 13, opacity: deleteBusy ? 0.6 : 1 }}
             >
               {deleteError ? "Retry" : deleteBusy ? "Deleting…" : "Delete"}
             </button>
@@ -2293,13 +3027,16 @@ export function useSignOutClear() {
 void useSignOutClear;
 
 
-function DraftProgress({ startedAt, onCancel }: { startedAt?: number; onCancel: () => void }) {
-  const start = useRef(startedAt || Date.now());
-  const [elapsed, setElapsed] = useState(0);
+function DraftProgress({ startedAt, onCancel, error }: { startedAt?: number; onCancel: () => void; error?: string | null }) {
+  const fallbackStartRef = useRef(Date.now());
+  const start = typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : fallbackStartRef.current;
+  const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - start) / 1000)));
   useEffect(() => {
-    const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - start.current) / 1000)), 1000);
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [start]);
   return (
     <div style={{ marginTop: 10, padding: "12px 14px", border: "1px solid #E8E0D4", borderRadius: 16, backgroundColor: "#FDFAF5" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -2307,6 +3044,7 @@ function DraftProgress({ startedAt, onCancel }: { startedAt?: number; onCancel: 
         <span style={{ fontSize: 13 }}>Writing your options{elapsed >= 10 ? ` · ${elapsed}s` : "…"}</span>
         <button type="button" onClick={onCancel} style={{ marginLeft: "auto", border: "none", background: "transparent", padding: "8px 10px", cursor: "pointer", color: "#A8401C" }}>Cancel options</button>
       </div>
+      {error && <p role="alert" style={{ marginTop: 6, fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C" }}>{error}</p>}
       <p style={{ marginTop: 5, fontSize: 12, color: "rgba(26,18,8,0.55)" }}>You can keep chatting while these generate.</p>
     </div>
   );

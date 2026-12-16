@@ -111,6 +111,8 @@ const QUICK_MODEL_CHAIN: readonly ModelSpec[] = [
 const REQUIRED_TABS = ["real", "smooth", "playful", "bold", "yourStyle"] as const;
 const MAX_IMAGES = 10;
 const MAX_PAYLOAD_BYTES = 18 * 1024 * 1024;
+const QUICK_TOTAL_BUDGET_MS = 120_000;
+const MIN_ATTEMPT_MS = 10_000;
 
 function toDataUrl(img: ImagePart): string {
   return buildDataUrl(img.mimeType, img.data);
@@ -154,10 +156,11 @@ async function callOpenCodeModel(
   uid: string,
   prompt: string,
   images: ImagePart[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs: number = spec.timeoutMs
 ): Promise<Record<string, unknown>> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), spec.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
@@ -348,10 +351,18 @@ export async function onRequest(context: any) {
     try {
       const errors: string[] = [];
       const db = (env as any).RIZZBOT_DATA;
+      const deadline = Date.now() + QUICK_TOTAL_BUDGET_MS;
 
       for (let i = 0; i < QUICK_MODEL_CHAIN.length; i++) {
         if (request.signal.aborted) return;
         const spec = QUICK_MODEL_CHAIN[i];
+        const remainingMs = deadline - Date.now();
+        if (remainingMs < MIN_ATTEMPT_MS) {
+          console.warn(`[opencode/quick] Skipping ${spec.id}: ${remainingMs}ms left in shared budget`);
+          errors.push(`${spec.id}: skipped (shared ${QUICK_TOTAL_BUDGET_MS}ms budget exhausted)`);
+          break;
+        }
+        const attemptTimeoutMs = Math.min(spec.timeoutMs, remainingMs);
         await writeEvent({
           type: "status",
           model: spec.id,
@@ -361,7 +372,15 @@ export async function onRequest(context: any) {
 
         const t0 = Date.now();
         try {
-          const result = await callOpenCodeModel(spec, apiKey, uid, body.prompt, images, request.signal);
+          const result = await callOpenCodeModel(
+            spec,
+            apiKey,
+            uid,
+            body.prompt,
+            images,
+            request.signal,
+            attemptTimeoutMs
+          );
           telemetry(context, db, {
             endpoint: "opencode/quick",
             model: spec.id,
@@ -392,9 +411,13 @@ export async function onRequest(context: any) {
         }
       }
 
+      const failureErrors = errors.filter((error) => !error.includes(": skipped (shared "));
       await writeEvent({
         type: "error",
-        code: errors.every((error) => /HTTP (402|429)/.test(error)) ? "allowance" : "upstream",
+        code:
+          failureErrors.length > 0 && failureErrors.every((error) => /HTTP (402|429)/.test(error))
+            ? "allowance"
+            : "upstream",
         message: "Couldn’t finish the analysis. Please try again.",
         details: errors,
       });

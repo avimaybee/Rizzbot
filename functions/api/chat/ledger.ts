@@ -79,10 +79,12 @@ export async function onRequest(context: any) {
       const text = typeof body?.text === "string" ? body.text.trim() : "";
       if (!id || !text || text.length > MAX_TEXT) return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
       let found = false;
+      const hasLabel = typeof body?.label === "string";
+      const nextLabel = hasLabel ? (body.label.trim() ? body.label.trim().slice(0, 60) : undefined) : undefined;
       entries = entries.map((e) => {
         if (e.id !== id) return e;
         found = true;
-        return { ...e, text, label: typeof body?.label === "string" && body.label.trim() ? body.label.trim().slice(0, 60) : e.label, source: "user" as const };
+        return { ...e, text, label: hasLabel ? nextLabel : e.label, source: "user" as const };
       });
       if (!found) return new Response(JSON.stringify({ error: "not_found" }), { status: 404, headers: cors });
     } else if (op === "delete") {

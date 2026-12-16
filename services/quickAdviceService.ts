@@ -18,6 +18,62 @@ export interface QuickModelStatus {
   attempt: number;
 }
 
+export const QUICK_PROMPT_LIMIT = 24_000;
+
+const FRIENDLY_NETWORK_ERROR = "Connection hiccup — check your internet and try again.";
+const FRIENDLY_TIMEOUT_ERROR = "That took too long — check your connection and try again.";
+
+function quickErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message || "";
+  return typeof error === "string" ? error : "";
+}
+
+/** Map raw fetch/network failures to calm, human copy while preserving aborts. */
+export function toFriendlyQuickError(error: unknown, signal?: AbortSignal): Error {
+  const name = error && typeof error === "object" ? (error as { name?: string }).name : "";
+  if (signal?.aborted || name === "AbortError") {
+    return error instanceof Error ? error : new DOMException("Aborted", "AbortError");
+  }
+  const raw = quickErrorMessage(error);
+  const lower = raw.toLowerCase();
+  if (name === "TimeoutError" || /timed?\s*out|timeout|took too long/.test(lower)) {
+    return new Error(FRIENDLY_TIMEOUT_ERROR);
+  }
+  if (
+    error instanceof TypeError ||
+    /failed to fetch|load failed|networkerror|network request failed|fetch failed|offline|internet connection|err_internet_disconnected|err_network/.test(lower) ||
+    (typeof navigator !== "undefined" && navigator.onLine === false)
+  ) {
+    return new Error(FRIENDLY_NETWORK_ERROR);
+  }
+  if (error instanceof Error) return error;
+  return new Error("Couldn’t finish the analysis. Please try again.");
+}
+
+export interface QuickPromptRequest {
+  theirMessage?: string;
+  goal?: string;
+  yourDraft?: string;
+  context?: string;
+  userStyle?: UserStyleProfile | null;
+  screenshots?: string[];
+  userId?: string;
+}
+
+export function buildQuickPromptFromRequest(req: QuickPromptRequest): string {
+  const images = Array.isArray(req.screenshots) ? req.screenshots.slice(0, 10) : [];
+  const bias = req.userId ? getPromptBias(req.userId) : '';
+  return buildQuickModePrompt({
+    inputText: req.theirMessage || '',
+    goalText: req.goal ?? '',
+    stage: req.context,
+    userDraft: req.yourDraft,
+    styleProfile: req.userStyle,
+    imageCount: images.length,
+    feedbackContext: bias,
+  });
+}
+
 export function formatAbstractStyleHints(
   profile?: UserStyleProfile | null
 ): string {
@@ -47,15 +103,20 @@ export function formatAbstractStyleHints(
 
 export function buildQuickModePrompt(params: {
   inputText: string;
+  goalText?: string;
   stage?: string;
   userDraft?: string;
   styleProfile?: UserStyleProfile | null;
   imageCount: number;
   feedbackContext?: string;
 }): string {
-  const { inputText, stage, userDraft, styleProfile, imageCount, feedbackContext } = params;
+  const { inputText, goalText, stage, userDraft, styleProfile, imageCount, feedbackContext } = params;
   const trimmedInput = (inputText || '').trim();
   const trimmedDraft = userDraft?.trim() || '';
+  const hasSeparateGoal = goalText !== undefined;
+  const trimmedGoal = (goalText ?? '').trim();
+  const isDefaultPlaceholder =
+    trimmedInput === 'Analyze the conversation screenshot';
 
   const sections: string[] = [
     `RELATIONSHIP STAGE: ${stage || 'talking'}`,
@@ -63,9 +124,21 @@ export function buildQuickModePrompt(params: {
   ];
 
   if (imageCount > 0) {
-    const isDefaultPlaceholder =
-      trimmedInput === 'Analyze the conversation screenshot';
-    if (trimmedInput && !isDefaultPlaceholder) {
+    if (hasSeparateGoal) {
+      if (trimmedInput && !isDefaultPlaceholder) {
+        sections.push(`THEIR MESSAGE / CONVERSATION CONTEXT:\n${trimmedInput}`);
+      }
+      if (trimmedGoal) {
+        sections.push(
+          `USER'S PRIVATE GOAL / DIRECTION (BEHIND-THE-SCENES COACHING ONLY — NEVER RECITE OR CONFESS THIS WORDING TO THE OTHER PERSON):\n${trimmedGoal}`
+        );
+      } else {
+        sections.push(
+          `USER'S PRIVATE GOAL / DIRECTION: None specified — read the screenshot thread carefully and craft the sharpest replies for every unreplied topic.`
+        );
+      }
+    } else if (trimmedInput && !isDefaultPlaceholder) {
+      // Legacy positional callers passed the private goal as the first argument.
       sections.push(
         `USER'S PRIVATE GOAL / DIRECTION (BEHIND-THE-SCENES COACHING ONLY — NEVER RECITE OR CONFESS THIS WORDING TO THE OTHER PERSON):\n${trimmedInput}`
       );
@@ -76,6 +149,11 @@ export function buildQuickModePrompt(params: {
     }
   } else {
     sections.push(`THEIR MESSAGE / CONVERSATION CONTEXT:\n${trimmedInput}`);
+    if (hasSeparateGoal && trimmedGoal) {
+      sections.push(
+        `USER'S PRIVATE GOAL / DIRECTION (BEHIND-THE-SCENES COACHING ONLY — NEVER RECITE OR CONFESS THIS WORDING TO THE OTHER PERSON):\n${trimmedGoal}`
+      );
+    }
   }
 
   if (trimmedDraft) {
@@ -109,26 +187,44 @@ async function postQuickNDJSON(
   signal?: AbortSignal
 ): Promise<QuickAdviceResponse> {
   const authHeaders = await getAuthHeaders();
-  const response = await authenticatedFetch('/api/opencode/quick', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeaders,
-    },
-    body: JSON.stringify({ prompt, images }),
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await authenticatedFetch('/api/opencode/quick', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({ prompt, images }),
+      signal,
+    });
+  } catch (error) {
+    throw toFriendlyQuickError(error, signal);
+  }
 
   if (!response.ok) {
+    let bodyMessage = "";
+    try {
+      const data = (await response.json()) as { error?: unknown; message?: unknown };
+      const candidate =
+        typeof data?.error === "string" ? data.error :
+        typeof data?.message === "string" ? data.message : "";
+      if (candidate.trim()) bodyMessage = candidate.trim().slice(0, 240);
+    } catch {
+      // Keep the status-based friendly copy below.
+    }
     const message = response.status === 401 ? "Sign in again to use Quick Mode."
       : response.status === 429 ? "You’ve sent several requests. Wait a moment and try again."
-      : response.status === 413 ? "That input is too large. Try fewer screenshots or shorter text."
-      : "Couldn’t start the analysis. Please try again.";
+      : response.status === 413
+        ? (bodyMessage && !/payload too large/i.test(bodyMessage)
+          ? bodyMessage
+          : "That input is too large. Try fewer screenshots or shorter text.")
+        : bodyMessage || "Couldn’t start the analysis. Please try again.";
     throw new Error(message);
   }
 
   if (!response.body) {
-    throw new Error('Empty response stream from /api/opencode/quick');
+    throw new Error('Couldn’t finish the analysis. Please try again.');
   }
 
   const reader = response.body.getReader();
@@ -167,7 +263,15 @@ async function postQuickNDJSON(
           continue;
         }
         if (event.type === 'error') {
-          throw new Error(event.code === 'allowance' ? 'The AI service is at its usage limit. Try again later.' : 'Couldn’t finish the analysis. Please try again.');
+          const serverMessage =
+            typeof event.message === 'string' && event.message.trim()
+              ? event.message.trim()
+              : typeof event.error === 'string' && event.error.trim()
+              ? event.error.trim()
+              : '';
+          throw new Error(event.code === 'allowance'
+            ? 'The AI service is at its usage limit. Try again later.'
+            : serverMessage || 'Couldn’t finish the analysis. Please try again.');
         }
         if (event.type === 'result') {
           const rawData = (event.data ?? {}) as Partial<QuickAdviceResponse>;
@@ -182,6 +286,8 @@ async function postQuickNDJSON(
     }
 
     throw new Error('Connection interrupted before the analysis finished. Please try again.');
+  } catch (error) {
+    throw toFriendlyQuickError(error, signal);
   } finally {
     void reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -196,6 +302,7 @@ async function postQuickNDJSON(
 export async function getQuickAdvice(
   inputOrRequest: string | {
     theirMessage?: string;
+    goal?: string;
     yourDraft?: string;
     context?: string;
     userStyle?: UserStyleProfile | null;
@@ -215,6 +322,7 @@ export async function getQuickAdvice(
   if (typeof inputOrRequest === 'object' && inputOrRequest !== null) {
     const req = inputOrRequest as {
       theirMessage?: string;
+      goal?: string;
       yourDraft?: string;
       context?: string;
       userStyle?: UserStyleProfile | null;
@@ -224,15 +332,7 @@ export async function getQuickAdvice(
     };
     const screenshots = Array.isArray(req.screenshots) ? req.screenshots : [];
     const images: QuickImageAttachment[] = screenshots.slice(0, 10).map(toImageAttachment);
-    const bias = req.userId ? getPromptBias(req.userId) : '';
-    const prompt = buildQuickModePrompt({
-      inputText: req.theirMessage || '',
-      stage: req.context,
-      userDraft: req.yourDraft,
-      styleProfile: req.userStyle,
-      imageCount: images.length,
-      feedbackContext: bias,
-    });
+    const prompt = buildQuickPromptFromRequest(req);
     // onStatus passed as 2nd arg in object form
     const statusCb = typeof image === 'function' ? (image as unknown as (s: QuickModelStatus) => void) : undefined;
     return postQuickNDJSON(prompt, images, statusCb, req.signal);

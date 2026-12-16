@@ -1,8 +1,180 @@
+import { useEffect, useRef } from "react";
 import { RouterProvider } from "react-router";
+import { MotionConfig } from "motion/react";
 import { router } from "./routes";
 import { ToastProvider } from "./components/ui/Toast";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AppProvider, useAppContext } from "./app-context";
+
+const WELLBEING_TITLE_ID = "wellbeing-modal-title";
+
+function WellbeingDialog({
+  title,
+  message,
+  onDismiss,
+  onDismissForDay,
+}: {
+  title: string;
+  message: string;
+  onDismiss: () => void;
+  onDismissForDay: () => void;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const primaryButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    primaryButtonRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onDismiss();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusable = Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = previousOverflow;
+      if (previousFocus && document.contains(previousFocus)) {
+        previousFocus.focus();
+      }
+    };
+  }, [onDismiss]);
+
+  return (
+    <div
+      className="fixed inset-0 z-[80] flex items-center justify-center overflow-y-auto px-5"
+      style={{
+        backgroundColor: "rgba(26,18,8,0.45)",
+        paddingTop: "calc(20px + env(safe-area-inset-top))",
+        paddingRight: "calc(20px + env(safe-area-inset-right))",
+        paddingBottom: "calc(20px + env(safe-area-inset-bottom))",
+        paddingLeft: "calc(20px + env(safe-area-inset-left))",
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={WELLBEING_TITLE_ID}
+        tabIndex={-1}
+        className="w-full max-w-[390px]"
+        style={{
+          backgroundColor: "#FDFAF5",
+          borderRadius: 24,
+          padding: 24,
+          boxShadow: "0 20px 60px rgba(26,18,8,0.2)",
+          maxHeight: "calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 40px)",
+          overflowY: "auto",
+          WebkitOverflowScrolling: "touch",
+        }}
+      >
+        <p
+          style={{
+            fontFamily: "'DM Sans', sans-serif",
+            fontSize: 11,
+            letterSpacing: "0.15em",
+            textTransform: "uppercase",
+            color: "rgba(26,18,8,0.45)",
+          }}
+        >
+          Wellbeing
+        </p>
+        <p
+          id={WELLBEING_TITLE_ID}
+          style={{
+            marginTop: 8,
+            fontFamily: "'Cormorant Garamond', serif",
+            fontSize: 30,
+            fontStyle: "italic",
+            color: "#1A1208",
+            lineHeight: 1.15,
+          }}
+        >
+          {title}
+        </p>
+        <p
+          style={{
+            marginTop: 12,
+            fontFamily: "'DM Sans', sans-serif",
+            fontSize: 14,
+            color: "rgba(26,18,8,0.6)",
+            lineHeight: 1.6,
+          }}
+        >
+          {message}
+        </p>
+        <div className="mt-5 flex flex-col gap-2">
+          <button
+            ref={primaryButtonRef}
+            type="button"
+            onClick={onDismiss}
+            style={{
+              height: 48,
+              borderRadius: 999,
+              border: "none",
+              backgroundColor: "#C8522A",
+              color: "#FFFFFF",
+              fontFamily: "'DM Sans', sans-serif",
+              fontSize: 14,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            I am good, continue
+          </button>
+          <button
+            type="button"
+            onClick={onDismissForDay}
+            style={{
+              height: 48,
+              borderRadius: 999,
+              border: "1px solid #E8E0D4",
+              backgroundColor: "transparent",
+              color: "rgba(26,18,8,0.65)",
+              fontFamily: "'DM Sans', sans-serif",
+              fontSize: 14,
+              fontWeight: 500,
+              cursor: "pointer",
+            }}
+          >
+            Skip reminders today
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function WellbeingModal() {
   const { wellbeingCheckIn, dismissWellbeing, dismissWellbeingForDay } = useAppContext();
@@ -33,89 +205,12 @@ function WellbeingModal() {
   }[wellbeingCheckIn.reason];
 
   return (
-    <div
-      className="fixed inset-0 z-[80] flex items-center justify-center px-5"
-      style={{ backgroundColor: "rgba(26,18,8,0.45)" }}
-    >
-      <div
-        className="w-full max-w-[390px]"
-        style={{
-          backgroundColor: "#FDFAF5",
-          borderRadius: 24,
-          padding: 24,
-          boxShadow: "0 20px 60px rgba(26,18,8,0.2)",
-        }}
-      >
-        <p
-          style={{
-            fontFamily: "'DM Sans', sans-serif",
-            fontSize: 11,
-            letterSpacing: "0.15em",
-            textTransform: "uppercase",
-            color: "rgba(26,18,8,0.45)",
-          }}
-        >
-          Wellbeing
-        </p>
-        <p
-          style={{
-            marginTop: 8,
-            fontFamily: "'Cormorant Garamond', serif",
-            fontSize: 30,
-            fontStyle: "italic",
-            color: "#1A1208",
-            lineHeight: 1.15,
-          }}
-        >
-          {content.title}
-        </p>
-        <p
-          style={{
-            marginTop: 12,
-            fontFamily: "'DM Sans', sans-serif",
-            fontSize: 14,
-            color: "rgba(26,18,8,0.6)",
-            lineHeight: 1.6,
-          }}
-        >
-          {content.message}
-        </p>
-        <div className="mt-5 flex flex-col gap-2">
-          <button
-            onClick={dismissWellbeing}
-            style={{
-              height: 48,
-              borderRadius: 999,
-              border: "none",
-              backgroundColor: "#C8522A",
-              color: "#FFFFFF",
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 14,
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
-            I am good, continue
-          </button>
-          <button
-            onClick={dismissWellbeingForDay}
-            style={{
-              height: 48,
-              borderRadius: 999,
-              border: "1px solid #E8E0D4",
-              backgroundColor: "transparent",
-              color: "rgba(26,18,8,0.65)",
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 14,
-              fontWeight: 500,
-              cursor: "pointer",
-            }}
-          >
-            Skip reminders today
-          </button>
-        </div>
-      </div>
-    </div>
+    <WellbeingDialog
+      title={content.title}
+      message={content.message}
+      onDismiss={dismissWellbeing}
+      onDismissForDay={dismissWellbeingForDay}
+    />
   );
 }
 
@@ -128,9 +223,10 @@ function AppRouter() {
         className="min-h-screen flex items-center justify-center"
         style={{ backgroundColor: "#F5EFE6" }}
       >
-        <div className="text-center">
+        <div className="text-center" role="status" aria-live="polite">
           <div
             className="animate-spin"
+            aria-hidden="true"
             style={{
               width: 34,
               height: 34,
@@ -145,7 +241,7 @@ function AppRouter() {
               marginTop: 10,
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 13,
-              color: "rgba(26,18,8,0.45)",
+              color: "rgba(26,18,8,0.7)",
             }}
           >
             getting things ready…
@@ -167,10 +263,12 @@ function AppRouter() {
 
 export default function App() {
   return (
-    <AppProvider>
-      <ToastProvider>
-        <AppRouter />
-      </ToastProvider>
-    </AppProvider>
+    <MotionConfig reducedMotion="user">
+      <AppProvider>
+        <ToastProvider>
+          <AppRouter />
+        </ToastProvider>
+      </AppProvider>
+    </MotionConfig>
   );
 }

@@ -10,6 +10,8 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   GoogleAuthProvider,
   sendPasswordResetEmail,
   signOut,
@@ -55,8 +57,99 @@ export interface AuthUser {
 }
 
 // ============================================
+// AUTH ERROR COPY
+// ============================================
+
+const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  'auth/invalid-credential': 'Email or password is incorrect.',
+  'auth/invalid-login-credentials': 'Email or password is incorrect.',
+  'auth/wrong-password': 'Email or password is incorrect.',
+  'auth/user-not-found': 'Email or password is incorrect.',
+  'auth/invalid-email': 'Enter a valid email address.',
+  'auth/missing-email': 'Enter your email address.',
+  'auth/missing-password': 'Enter your password.',
+  'auth/email-already-in-use': 'An account with this email already exists. Sign in instead.',
+  'auth/weak-password': 'Password must be at least 6 characters.',
+  'auth/popup-closed-by-user': 'Google sign-in was cancelled.',
+  'auth/cancelled-popup-request': 'Google sign-in was cancelled.',
+  'auth/user-cancelled': 'Google sign-in was cancelled.',
+  'auth/popup-blocked': 'Your browser blocked the sign-in pop-up. Allow pop-ups and try again.',
+  'auth/network-request-failed': 'Network error. Check your connection and try again.',
+  'auth/too-many-requests': 'Too many attempts. Wait a moment and try again.',
+  'auth/operation-not-allowed': 'This sign-in method is not enabled. Try another way to sign in.',
+  'auth/account-exists-with-different-credential': 'An account with this email already exists with a different sign-in method.',
+  'auth/user-disabled': 'This account has been disabled.',
+  'auth/operation-not-supported-in-this-environment': 'Google sign-in is not available in this browser.',
+  'auth/unauthorized-domain': 'Google sign-in is not set up for this site yet.',
+  'auth/internal-error': 'Something went wrong. Please try again.',
+};
+
+const AUTH_CODE_PATTERN = /auth\/[a-z0-9-]+/i;
+
+const getAuthErrorCode = (error: unknown): string | null => {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string') {
+      const match = code.match(AUTH_CODE_PATTERN);
+      if (match) return match[0].toLowerCase();
+    }
+  }
+  if (error instanceof Error) {
+    const match = error.message.match(AUTH_CODE_PATTERN);
+    if (match) return match[0].toLowerCase();
+  }
+  return null;
+};
+
+/**
+ * Convert raw Firebase auth errors into short, user-facing copy.
+ * Never returns raw "Firebase: Error (auth/...)" messages.
+ */
+export const getAuthErrorMessage = (error: unknown): string => {
+  const code = getAuthErrorCode(error);
+  if (code) {
+    return AUTH_ERROR_MESSAGES[code] || 'Something went wrong. Please try again.';
+  }
+  if (error instanceof Error) {
+    const message = error.message.trim();
+    if (message && !/firebase/i.test(message) && !message.includes('auth/')) {
+      return message;
+    }
+  }
+  return 'Something went wrong. Please try again.';
+};
+
+// ============================================
 // AUTH FUNCTIONS
 // ============================================
+
+const toAuthUser = (user: User, fallbackProvider = 'password'): AuthUser => ({
+  uid: user.uid,
+  email: user.email,
+  displayName: user.displayName,
+  photoURL: user.photoURL,
+  providerId: user.providerData[0]?.providerId || fallbackProvider,
+});
+
+const POPUP_FALLBACK_CODES = new Set([
+  'auth/popup-blocked',
+  'auth/operation-not-supported-in-this-environment',
+  'auth/web-storage-unsupported',
+  'auth/unsupported-persistence-type',
+]);
+
+const shouldUseRedirectForGoogle = (): boolean => {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isMobile =
+    /Android|iPhone|iPad|iPod|Mobile|Windows Phone/i.test(ua) ||
+    (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+  const isStandalone =
+    (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  const isInAppBrowser = /Instagram|FBAN|FBAV|FB_IAB|Messenger|Line\/|TikTok|Bytedance|Snapchat|MicroMessenger|WhatsApp/i.test(ua);
+  return isMobile || isStandalone || isInAppBrowser;
+};
 
 /**
  * Sign up a new user with email and password
@@ -75,16 +168,10 @@ export const signUpWithEmail = async (
       await updateProfile(user, { displayName });
     }
 
-    return {
-      uid: user.uid,
-      email: user.email,
-      displayName: user.displayName,
-      photoURL: user.photoURL,
-      providerId: userCredential.user.providerData[0]?.providerId || 'password',
-    };
+    return toAuthUser(user, 'password');
   } catch (error) {
     logger.error('Sign up error:', error);
-    throw error;
+    throw new Error(getAuthErrorMessage(error));
   }
 };
 
@@ -97,40 +184,62 @@ export const signInWithEmail = async (
 ): Promise<AuthUser> => {
   try {
     const userCredential = await signInWithEmailAndPassword(auth, email, password);
-    const user = userCredential.user;
-
-    return {
-      uid: user.uid,
-      email: user.email,
-      displayName: user.displayName,
-      photoURL: user.photoURL,
-      providerId: userCredential.user.providerData[0]?.providerId || 'password',
-    };
+    return toAuthUser(userCredential.user, 'password');
   } catch (error) {
     logger.error('Sign in error:', error);
-    throw error;
+    throw new Error(getAuthErrorMessage(error));
   }
 };
 
 /**
- * Sign in with Google
+ * Sign in with Google.
+ * Uses popup on desktop and redirect on mobile / standalone PWA / in-app browsers.
+ * Returns null when a redirect has been started (the page navigates away).
  */
-export const signInWithGoogle = async (): Promise<AuthUser> => {
-  try {
-    const provider = new GoogleAuthProvider();
-    const userCredential = await signInWithPopup(auth, provider);
-    const user = userCredential.user;
+export const signInWithGoogle = async (): Promise<AuthUser | null> => {
+  const provider = new GoogleAuthProvider();
 
-    return {
-      uid: user.uid,
-      email: user.email,
-      displayName: user.displayName,
-      photoURL: user.photoURL,
-      providerId: userCredential.user.providerData[0]?.providerId || 'google.com',
-    };
+  if (shouldUseRedirectForGoogle()) {
+    try {
+      await signInWithRedirect(auth, provider);
+      return null;
+    } catch (error) {
+      logger.error('Google redirect sign in error:', error);
+      throw new Error(getAuthErrorMessage(error));
+    }
+  }
+
+  try {
+    const userCredential = await signInWithPopup(auth, provider);
+    return toAuthUser(userCredential.user, 'google.com');
   } catch (error) {
     logger.error('Google sign in error:', error);
-    throw error;
+    const code = getAuthErrorCode(error);
+    if (code && POPUP_FALLBACK_CODES.has(code)) {
+      try {
+        await signInWithRedirect(auth, provider);
+        return null;
+      } catch (redirectError) {
+        logger.error('Google redirect sign in error:', redirectError);
+        throw new Error(getAuthErrorMessage(redirectError));
+      }
+    }
+    throw new Error(getAuthErrorMessage(error));
+  }
+};
+
+/**
+ * Complete a Google sign-in that returned via redirect.
+ * Returns null when there is no pending redirect result.
+ */
+export const completeGoogleRedirectSignIn = async (): Promise<AuthUser | null> => {
+  try {
+    const userCredential = await getRedirectResult(auth);
+    if (!userCredential?.user) return null;
+    return toAuthUser(userCredential.user, 'google.com');
+  } catch (error) {
+    logger.error('Google redirect result error:', error);
+    throw new Error(getAuthErrorMessage(error));
   }
 };
 
@@ -142,7 +251,10 @@ export const resetPassword = async (email: string): Promise<void> => {
     await sendPasswordResetEmail(auth, email);
   } catch (error) {
     logger.error('Password reset error:', error);
-    throw error;
+    if (getAuthErrorCode(error) === 'auth/user-not-found') {
+      throw new Error('No account found with that email address.');
+    }
+    throw new Error(getAuthErrorMessage(error));
   }
 };
 

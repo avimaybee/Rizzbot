@@ -1,10 +1,15 @@
 import { expect, test, describe } from "bun:test";
 import {
+  applyLedgerPatch,
   buildConversationalMessages,
   buildDraftUserData,
   buildRevisionUserData,
+  finalizeRevisionVariations,
+  findLeakedStrings,
   formatContinuationStart,
   getSystemFor,
+  hasLedgerPatchChanges,
+  resolveRevisionSource,
   sanitizeRelationshipStage,
   validateLedgerPatchArgs,
   validateRevisionCard,
@@ -52,6 +57,11 @@ test("explicit memory requests are detected for the save safety net", () => {
     "save this for later",
     "keep in mind i work nights",
     "just memorise this",
+    "forget that i like coffee",
+    "forget my ex's name",
+    "remove the memory about my birthday",
+    "delete that memory",
+    "update my memory about Maya",
   ];
   for (const t of yes) expect(EXPLICIT_MEMORY_RE.test(t)).toBe(true);
   const no = [
@@ -165,15 +175,109 @@ describe("chat system boundaries (015B)", () => {
     expect(data).toContain("revise only this line");
   });
 
-  test("ledger patch rejects deletes, clears, manual edits, and oversize", () => {
-    const existing = [{ id: "m1", text: "Maya is my ex", source: "user" as const }];
+  test("ledger patch validates adds, explicit updates, explicit deletes, and oversize", () => {
+    const existing = [
+      { id: "m1", text: "Maya is my ex", source: "user" as const },
+      { id: "a1", text: "Likes coffee", source: "agent" as const },
+    ];
+    expect(() => validateLedgerPatchArgs({}, existing)).toThrow();
     expect(() => validateLedgerPatchArgs({ upserts: [] }, existing)).toThrow();
     expect(() => validateLedgerPatchArgs({ upserts: [1, 2, 3, 4] }, existing)).toThrow();
-    expect(() => validateLedgerPatchArgs({ upserts: [{ id: "m1", text: "changed" }] }, existing)).toThrow("manual");
     expect(() => validateLedgerPatchArgs({ upserts: [{ id: "nope", text: "x" }] }, existing)).toThrow("unknown");
     expect(() => validateLedgerPatchArgs({ upserts: [{ text: "x".repeat(251) }] }, existing)).toThrow();
+    expect(() => validateLedgerPatchArgs({ deletes: [{ id: "missing" }] }, existing)).toThrow("unknown");
+    expect(() => validateLedgerPatchArgs({ deletes: [1, 2, 3, 4].map((n) => ({ id: `x${n}` })) }, existing)).toThrow();
     const ok = validateLedgerPatchArgs({ upserts: [{ text: "Prefers evening plans" }] }, existing);
-    expect(ok[0].text).toBe("Prefers evening plans");
+    expect(ok.upserts[0].text).toBe("Prefers evening plans");
+    expect(hasLedgerPatchChanges(ok)).toBe(true);
+    // Explicit user requests can update or forget manual entries too.
+    const updateManual = validateLedgerPatchArgs({ upserts: [{ id: "m1", text: "Maya is my friend now" }] }, existing);
+    expect(updateManual.upserts[0]).toMatchObject({ id: "m1", text: "Maya is my friend now" });
+    const del = validateLedgerPatchArgs({ deletes: [{ id: "a1" }] }, existing);
+    expect(del).toEqual({ upserts: [], deletes: ["a1"] });
+    expect(hasLedgerPatchChanges({ upserts: [], deletes: [] })).toBe(false);
+  });
+
+  test("ledger patch applies changes without disturbing untouched entries", () => {
+    const existing = [
+      { id: "m1", text: "Maya is my ex", source: "user" as const },
+      { id: "a1", text: "Likes coffee", source: "agent" as const },
+    ];
+    const patch = validateLedgerPatchArgs({
+      upserts: [{ id: "m1", text: "Maya is my friend now" }, { text: "Has a cat named Pebble" }],
+      deletes: [{ id: "a1" }],
+    }, existing);
+    const applied = applyLedgerPatch(existing, patch);
+    expect(applied.changed).toBe(true);
+    expect(applied.entries.map((e) => e.text)).toEqual(["Maya is my friend now", "Has a cat named Pebble"]);
+    expect(applied.entries[0].source).toBe("user");
+    expect(applied.entries[1].source).toBe("agent");
+    // Original snapshot is not mutated.
+    expect(existing.map((e) => e.text)).toEqual(["Maya is my ex", "Likes coffee"]);
+  });
+
+  test("line-only revisions preserve untouched bubbles and quote targets deterministically", () => {
+    const deckCard = {
+      suggestions: {
+        playful: [{
+          bubbles: [
+            { replyTo: "her: friday?", text: "might be free\nlet me check" },
+            { replyTo: "her: cool", text: "sounds good 😂" },
+          ],
+        }],
+      },
+    };
+    const source = resolveRevisionSource(deckCard, { tone: "playful", optionIndex: 0, bubbleIndex: 1 });
+    expect(source?.bubbles).toEqual([
+      { replyTo: "her: friday?", text: "might be free\nlet me check" },
+      { replyTo: "her: cool", text: "sounds good 😂" },
+    ]);
+    const variations = finalizeRevisionVariations(
+      [{ bubbles: [{ text: "sounds good", replyTo: null }] }],
+      source,
+      1,
+    );
+    expect(variations).toEqual([{
+      bubbles: [
+        { replyTo: "her: friday?", text: "might be free\nlet me check" },
+        { replyTo: "her: cool", text: "sounds good" },
+      ],
+    }]);
+    // A model that ignores a line-only request and returns extra bubbles is rejected.
+    expect(() => finalizeRevisionVariations(
+      [{ bubbles: [{ text: "a", replyTo: null }, { text: "b", replyTo: null }] }],
+      source,
+      1,
+    )).toThrow();
+    // Mixed output keeps only the valid one-bubble replacement; explicit quote changes are honored.
+    const mixed = finalizeRevisionVariations([
+      { bubbles: [{ text: "a", replyTo: null }, { text: "b", replyTo: null }] },
+      { bubbles: [{ text: "ok", replyTo: "her: new quote" }] },
+    ], source, 1);
+    expect(mixed).toHaveLength(1);
+    expect(mixed[0].bubbles[1]).toEqual({ text: "ok", replyTo: "her: new quote" });
+    expect(mixed[0].bubbles[0]).toEqual({ replyTo: "her: friday?", text: "might be free\nlet me check" });
+  });
+
+  test("revision cards can be revised again while preserving structured quotes", () => {
+    const revisionCard = {
+      kind: "revision",
+      variations: [{ bubbles: [
+        { replyTo: null, text: "hey" },
+        { replyTo: "him: u around?", text: "yeah what's up" },
+      ] }],
+    };
+    const source = resolveRevisionSource(revisionCard, { optionIndex: 0, bubbleIndex: 1 });
+    const out = finalizeRevisionVariations([{ bubbles: [{ text: "yeah, what's up?", replyTo: null }] }], source, 1);
+    expect(out).toEqual([{ bubbles: [
+      { replyTo: null, text: "hey" },
+      { replyTo: "him: u around?", text: "yeah, what's up?" },
+    ] }]);
+  });
+
+  test("private drafting markers do not appear in clean sendable text", () => {
+    expect(findLeakedStrings("sounds good, see you friday", ["seem too eager", "Maya is my ex"])).toEqual([]);
+    expect(findLeakedStrings("i won't seem too eager", ["seem too eager"])).toEqual(["seem too eager"]);
   });
 
   test("revision card validator enforces shape", () => {
@@ -464,6 +568,8 @@ test("voice learning respects the server-side opt-out before spending a model ca
 
 
 import { onRequest as savedThreadHandler } from "../api/chat/threads/[id]";
+import { onRequest as therapistSessionsHandler } from "../api/therapist_sessions";
+import { onRequest as transcribeHandler } from "../api/voice/transcribe";
 
 test("deleting chats reports R2 failure and preserves chats created during cleanup", async () => {
   const db = sqliteD1();
@@ -526,8 +632,28 @@ test("voice learning cannot replace samples reset while its model request is run
 
 
 import { readChatStream } from "../../services/chatStream";
+import { onRequest as apiMiddleware } from "../api/_middleware";
 
-test("reply generation releases the chat lock, streams useful commentary, and finishes its own card", async () => {
+test("passive voice learning has its own bounded rate limit and does not consume foreground AI quota", async () => {
+  const db = sqliteD1();
+  const call = (path: string) => apiMiddleware({
+    request: new Request(`https://test${path}`, { method: "POST", headers: { Authorization: "Bearer mock_token" } }),
+    env: { ENVIRONMENT: "local", RIZZBOT_DATA: db },
+    next: async () => new Response("ok"),
+  });
+  try {
+    for (let i = 0; i < 6; i++) expect((await call("/api/voice/learn")).status).toBe(200);
+    const blocked = await call("/api/voice/learn");
+    expect(blocked.status).toBe(429);
+    const body = await blocked.json() as any;
+    expect(body.error).toBe("rate_limited");
+    expect(Number(blocked.headers.get("Retry-After"))).toBeGreaterThan(0);
+    // Foreground AI requests still get their own 15/min bucket.
+    expect((await call("/api/opencode/quick")).status).toBe(200);
+  } finally { db.sqlite.close(); }
+});
+
+test("reply generation releases the chat lock, skips unsolicited commentary, and finishes its own card", async () => {
   const db = sqliteD1();
   await ensureAppSchema(db);
   const now = new Date().toISOString();
@@ -537,26 +663,25 @@ test("reply generation releases the chat lock, streams useful commentary, and fi
   let release: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let sawActiveContext = false;
+  let whileDraftingCalls = 0;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
+    if (init.headers["x-opencode-session"]?.endsWith("-while-drafting")) whileDraftingCalls++;
     if (!body.stream) { await gate; return Response.json({ output_text: JSON.stringify(deck) }); }
-    const commentary = init.headers["x-opencode-session"].endsWith("-while-drafting");
-    if (!commentary) {
-      sawActiveContext = JSON.stringify(body.input).includes("still generating");
-      expect(body.tools.some((tool: any) => tool.name === "draft_replies")).toBe(false);
-    }
-    const text = commentary ? "one useful observation while the options generate" : "yes, we can talk through that";
+    sawActiveContext = JSON.stringify(body.input).includes("still generating");
+    expect(body.tools.some((tool: any) => tool.name === "draft_replies")).toBe(false);
+    const text = "yes, we can talk through that";
     return new Response(`data: ${JSON.stringify({type:"response.output_text.delta",delta:text})}\n\ndata: {"type":"response.completed","response":{"output":[]}}\n\n`);
   }) as any;
   const context = (id: string, text: string, action?: string) => ({ env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" }, data: {user:{uid:"test"}}, waitUntil: () => {}, request: new Request("https://test/api/opencode/thread", {method:"POST",body:JSON.stringify({threadId:"parallel-test",turnId:id,text,action})}) });
   let started: () => void;
   const handoff = new Promise<void>((resolve) => { started = resolve; });
   let finished = false;
-  let commentaryText = "";
+  let deltaText = "";
   try {
     const response = await threadHandler(context("parallel-draft","give me options","draft"));
-    const reading = readChatStream(response.body!, {onDraftStarted: () => started(), onDelta: (text) => {commentaryText += text;}, onDone: () => {finished = true;}});
+    const reading = readChatStream(response.body!, {onDraftStarted: () => started(), onDelta: (text) => {deltaText += text;}, onDone: () => {finished = true;}});
     await handoff;
     expect((await db.prepare("SELECT status FROM chat_turns WHERE id='parallel-draft'").first())?.status).toBe("drafting");
     const followup = await threadHandler(context("parallel-chat","can we talk about the context meanwhile?"));
@@ -565,11 +690,234 @@ test("reply generation releases the chat lock, streams useful commentary, and fi
     expect(sawActiveContext).toBe(true);
     release!();
     await reading;
-    expect(commentaryText).toContain("one useful observation");
+    expect(deltaText).toBe("");
+    expect(whileDraftingCalls).toBe(0);
     expect(finished).toBe(true);
     expect((await db.prepare("SELECT status FROM chat_turns WHERE id='parallel-chat'").first())?.status).toBe("complete");
     expect((await db.prepare("SELECT card_json FROM chat_turns WHERE id='parallel-draft'").first())?.card_json).toContain('"kind":"deck"');
   } finally { release!(); globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("explicit remember/update/forget works even with auto-save memory off", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('mem-explicit','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  await db.prepare("INSERT INTO chat_ledgers VALUES ('test',?,0,?)").bind(JSON.stringify([
+    { id: "m1", text: "Maya is my ex", source: "user" },
+    { id: "a1", text: "Likes coffee", source: "agent" },
+  ]), now).run();
+  const originalFetch = globalThis.fetch;
+  let advertisedTools: string[] = [];
+  let extractionCalls = 0;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (String(body.instructions || "").startsWith("Extract ONLY")) extractionCalls++;
+    advertisedTools = (body.tools || []).map((tool: any) => tool.name);
+    const args = JSON.stringify({
+      upserts: [{ text: "My name is Avi" }, { id: "m1", text: "Maya is a friend now" }],
+      deletes: [{ id: "a1" }],
+    });
+    const sse = [
+      `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "noted" })}`,
+      `data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "function_call", name: "update_ledger", arguments: args }] } })}`,
+      "",
+    ].join("\n\n");
+    return new Response(sse);
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "mem-explicit", turnId: "mem-turn", text: "Remember my name is Avi, update Maya to a friend, and forget that I like coffee" }) }),
+    });
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    expect(events.some((event) => event.type === "done")).toBe(true);
+    expect(advertisedTools).toContain("update_ledger");
+    const stored = JSON.parse(((await db.prepare("SELECT entries_json FROM chat_ledgers WHERE uid='test'").first()) as any).entries_json);
+    expect(stored.map((entry: any) => entry.text)).toEqual(["Maya is a friend now", "My name is Avi"]);
+    expect(stored.find((entry: any) => entry.id === "m1")?.source).toBe("user");
+    expect(extractionCalls).toBe(0);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("explicit forget still succeeds through the structured fallback when the model skips the tool", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('mem-fallback','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  await db.prepare("INSERT INTO chat_ledgers VALUES ('test',?,0,?)").bind(JSON.stringify([{ id: "a1", text: "Likes coffee", source: "agent" }]), now).run();
+  const originalFetch = globalThis.fetch;
+  let extractionCalls = 0;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (String(body.instructions || "").startsWith("Extract ONLY")) {
+      extractionCalls++;
+      expect(JSON.stringify(body.input)).toContain("[a1] Likes coffee");
+      return Response.json({ output_text: JSON.stringify({ deletes: [{ id: "a1" }] }) });
+    }
+    return new Response(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "done" })}\n\ndata: {"type":"response.completed","response":{"output":[]}}\n\n`);
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "mem-fallback", turnId: "forget-turn", text: "please forget that I like coffee" }) }),
+    });
+    expect(await response.text()).toContain('"type":"done"');
+    expect(extractionCalls).toBe(1);
+    const stored = JSON.parse(((await db.prepare("SELECT entries_json FROM chat_ledgers WHERE uid='test'").first()) as any).entries_json);
+    expect(stored).toEqual([]);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("incognito never advertises memory tools or writes memory/thread rows", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const originalFetch = globalThis.fetch;
+  let sentBody: any = null;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    sentBody = JSON.parse(init.body);
+    return new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: "private reply" }, finish_reason: null }] })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`
+    );
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ mode: "incognito", text: "remember my name is Avi", images: [], priorTurns: [] }) }),
+    });
+    expect(await response.text()).toContain('"type":"done"');
+    const toolNames = (sentBody.tools || []).map((tool: any) => tool.name || tool.function?.name);
+    expect(toolNames).not.toContain("update_ledger");
+    expect((await db.prepare("SELECT count(*) AS n FROM chat_turns").first())?.n).toBe(0);
+    expect((await db.prepare("SELECT count(*) AS n FROM chat_ledgers").first())?.n).toBe(0);
+    const forged = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ mode: "incognito", text: "hi", tools: [{ type: "function", function: { name: "update_ledger" } }] }) }),
+    });
+    expect(forged.status).toBe(400);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("legacy therapist sessions return an empty list for users with no mapping", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  try {
+    const response = await therapistSessionsHandler({
+      env: { RIZZBOT_DATA: db },
+      data: { user: { uid: "brand-new-user" } },
+      request: new Request("https://test/api/therapist_sessions?anon_id=brand-new-user"),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.sessions).toEqual([]);
+    expect(body.pagination.total).toBe(0);
+  } finally { db.sqlite.close(); }
+});
+
+test("regular and incognito refine routes keep sibling bubbles and quotes intact", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('refine-test','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const sourceCard = {
+    v: 1, kind: "deck", summary: "read",
+    suggestions: {
+      playful: [{
+        bubbles: [
+          { replyTo: "her: friday?", text: "might be free\nlet me check" },
+          { replyTo: "her: cool", text: "sounds good 😂" },
+        ],
+      }],
+    },
+  };
+  await db.prepare("INSERT INTO chat_turns (id,thread_id,uid,user_text,attachments,assistant_text,card_json,status,attempt,started_at,created_at) VALUES ('source-turn','refine-test','test','msg','[]','reply',?,'complete',1,?,?)")
+    .bind(JSON.stringify(sourceCard), now, now).run();
+  const originalFetch = globalThis.fetch;
+  const calls: any[] = [];
+  globalThis.fetch = (async (url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    const revised = JSON.stringify({ variations: [{ bubbles: [{ text: "sounds good", replyTo: null }] }] });
+    if (String(url).endsWith("/responses") && !body.stream) {
+      return Response.json({ output_text: revised });
+    }
+    return Response.json({ choices: [{ message: { content: revised } }] });
+  }) as any;
+  const expected = [
+    { replyTo: "her: friday?", text: "might be free\nlet me check" },
+    { replyTo: "her: cool", text: "sounds good" },
+  ];
+  try {
+    const regular = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", {
+        method: "POST",
+        body: JSON.stringify({
+          threadId: "refine-test", turnId: "regular-refine", text: "drop the emoji", action: "refine",
+          ref: { sourceTurnId: "source-turn", tone: "playful", optionIndex: 0, bubbleIndex: 1 },
+        }),
+      }),
+    });
+    const regularEvents = (await regular.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const regularDone = regularEvents.find((event) => event.type === "done");
+    expect(regularDone?.turn.card.variations[0].bubbles).toEqual(expected);
+    expect(calls).toHaveLength(1);
+
+    calls.length = 0;
+    const incognito = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", {
+        method: "POST",
+        body: JSON.stringify({
+          mode: "incognito", turnId: "inc-refine", text: "drop the emoji", action: "refine",
+          ref: { card: sourceCard, sourceTurnId: "source-turn", tone: "playful", optionIndex: 0, bubbleIndex: 1 },
+        }),
+      }),
+    });
+    const incognitoEvents = (await incognito.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const incognitoDone = incognitoEvents.find((event) => event.type === "done");
+    expect(incognitoDone?.turn.card.variations[0].bubbles).toEqual(expected);
+    expect(calls).toHaveLength(1);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("dictation mode asks the fallback model for a verbatim transcript", async () => {
+  const originalFetch = globalThis.fetch;
+  let sent: any = null;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    sent = JSON.parse(init.body);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ transcript: "hey um so yeah" }) } }] });
+  }) as any;
+  try {
+    const form = new FormData();
+    form.append("audio", new Blob([new Uint8Array(64).fill(1)], { type: "audio/webm" }), "recording.webm");
+    form.append("mode", "dictation");
+    const response = await transcribeHandler({
+      env: { OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      request: new Request("https://test/api/voice/transcribe", { method: "POST", body: form }),
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(await response.text())).toEqual({ transcript: "hey um so yeah" });
+    const promptText = sent.messages[0].content.map((part: any) => part.text || "").join(" ");
+    expect(promptText).toContain("verbatim");
+    expect(promptText).not.toContain("emotionalTone");
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("a cancelled draft cannot commit a late card and can retry after a later chat turn", async () => {

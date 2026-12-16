@@ -67,6 +67,7 @@ export interface SessionResult {
     theirMessage?: string;
     yourDraft?: string;
     context?: string;
+    goal?: string;
   };
   response?: {
     vibeCheck?: any;
@@ -83,6 +84,20 @@ export interface SessionResult {
     detectedMeta?: any;
     context?: string;
   };
+  /** Normalized legacy Therapist session payload for History replay. */
+  therapist?: {
+    messages?: Array<{
+      role: "user" | "therapist";
+      content: string;
+      timestamp?: number;
+    }>;
+    themes?: string[];
+    summary?: string;
+    emotionalState?: string;
+    relationshipDynamic?: string;
+    attachmentStyle?: string;
+    customNotes?: string;
+  };
 }
 
 export interface Session {
@@ -92,6 +107,7 @@ export interface Session {
   anon_id?: string;
   result: string;
   mode?: 'simulator' | 'quick' | 'therapist';
+  interaction_id?: string;
   persona_name?: string;
   headline?: string;
   ghost_risk?: number;
@@ -286,12 +302,12 @@ export async function getSessions(identifier?: string | number, limit = 20, offs
 
   const res = await authenticatedFetch(`/api/sessions?${params}`);
 
-  // Handle 404 (no sessions found - this is normal for new users)
+  // A 404 from GET /api/sessions means the verified account's DB user mapping
+  // is missing — not that history is empty. Surface it so the UI can offer a
+  // retry instead of showing a false "no sessions yet" empty state.
   if (res.status === 404) {
-    return {
-      sessions: [],
-      pagination: { total: 0, limit, offset, hasMore: false }
-    };
+    logDbError('getSessions: user mapping not found (404)');
+    throw new Error("History is temporarily unavailable. Please try again.");
   }
 
   // Check content type before parsing JSON

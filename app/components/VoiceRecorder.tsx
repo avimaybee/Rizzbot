@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Mic, X, ArrowUp, RotateCcw } from 'lucide-react';
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { transcribeAudio, TranscriptionResponse } from '../../services/voiceService';
@@ -13,10 +13,18 @@ const VoiceRecorder: React.FC<VoiceRecorderProps> = ({ mode, onTranscriptionComp
   const { isRecording, recordingTime, error, startRecording, stopRecording } = useVoiceRecorder();
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [transcriptionError, setTranscriptionError] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
 
   // Auto-start recording the moment the bar appears
   useEffect(() => {
+    mountedRef.current = true;
     void startRecording();
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -24,20 +32,33 @@ const VoiceRecorder: React.FC<VoiceRecorderProps> = ({ mode, onTranscriptionComp
     if (isTranscribing) return;
     setTranscriptionError(null);
     const blob = await stopRecording();
-    if (!blob) return;
+    if (!blob || !mountedRef.current) return;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setIsTranscribing(true);
     try {
-      const result = await transcribeAudio(blob, mode);
+      const result = await transcribeAudio(blob, mode, controller.signal);
+      if (controller.signal.aborted || !mountedRef.current) return;
       onTranscriptionComplete(result);
     } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) return;
       console.error('Transcription error:', err);
       setTranscriptionError('Transcription failed. Please try again.');
-      setIsTranscribing(false);
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        if (mountedRef.current) setIsTranscribing(false);
+      }
     }
   };
 
   const handleCancel = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     void stopRecording();
+    setIsTranscribing(false);
+    setTranscriptionError(null);
     onCancel();
   };
 
@@ -63,22 +84,21 @@ const VoiceRecorder: React.FC<VoiceRecorderProps> = ({ mode, onTranscriptionComp
       <button
         type="button"
         onClick={handleCancel}
-        disabled={isTranscribing}
         style={{
-          width: 40,
+          width: 44,
           height: 44,
           borderRadius: 12,
           border: "none",
           backgroundColor: "transparent",
           color: "rgba(26,18,8,0.45)",
-          cursor: isTranscribing ? "default" : "pointer",
+          cursor: "pointer",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
           flexShrink: 0,
-          opacity: isTranscribing ? 0.4 : 1,
         }}
         title="Cancel"
+        aria-label="Cancel recording"
       >
         <X size={20} />
       </button>

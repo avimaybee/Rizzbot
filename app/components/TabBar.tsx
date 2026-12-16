@@ -22,7 +22,9 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
       aria-label="Primary"
       className={embedded ? "w-full shrink-0" : "fixed bottom-0 left-0 right-0 z-50"}
       style={{
-        padding: embedded ? "2px 16px 6px" : "6px 16px calc(6px + env(safe-area-inset-bottom))",
+        padding: embedded
+          ? "2px 16px calc(3px + env(safe-area-inset-bottom))"
+          : "3px 16px calc(3px + env(safe-area-inset-bottom))",
         backgroundColor: "#F5EFE6",
         borderTop: embedded ? "none" : "1px solid rgba(26, 18, 8, 0.08)",
       }}
@@ -37,10 +39,9 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
         }}
       >
         {tabs.map((tab) => {
+          const isQuickRoute = location.pathname === "/quick";
           const isActive =
-            tab.path === "/chat"
-              ? location.pathname.startsWith("/chat")
-              : location.pathname === tab.path;
+            tab.path === "/quick" ? isQuickRoute : !isQuickRoute;
           const Icon = tab.icon;
           return (
             <button
@@ -53,7 +54,7 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
               aria-current={isActive ? "page" : undefined}
               className="relative flex-1 flex items-center justify-center gap-1.5 cursor-pointer transition-colors active:scale-[0.98]"
               style={{
-                height: 32,
+                height: 44,
                 borderRadius: 9,
                 border: "none",
                 backgroundColor: "transparent",

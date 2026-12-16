@@ -94,9 +94,17 @@ async function verifyFirebaseToken(token: string, projectId: string) {
 // Table is created lazily; each isolate caches readiness after first success.
 const AI_RATE_LIMIT_WINDOW_MS = 60_000;
 const AI_RATE_LIMIT_MAX = 15;
+// Passive learning is an expensive vision call; cap it separately so it cannot
+// drain foreground AI quota and cannot be hammered without limit.
+const LEARN_RATE_LIMIT_MAX = 6;
 let rateTableReady = false;
 
+function isPassiveLearnEndpoint(pathname: string): boolean {
+  return pathname === "/api/voice/learn" || pathname.startsWith("/api/voice/learn/");
+}
+
 function isAiEndpoint(pathname: string): boolean {
+  if (isPassiveLearnEndpoint(pathname)) return false;
   return (
     pathname.startsWith("/api/opencode") ||
     pathname.startsWith("/api/voice")
@@ -114,9 +122,14 @@ function resolveDb(env: any): any {
   );
 }
 
-async function isAiRateLimited(db: any, uid: string, now: number): Promise<boolean> {
+async function checkAiRateLimit(
+  db: any,
+  uid: string,
+  max: number,
+  now: number
+): Promise<{ limited: boolean; retryAfterSeconds: number }> {
   try {
-    if (!db) return false;
+    if (!db) return { limited: false, retryAfterSeconds: 0 };
     if (!rateTableReady) {
       await db
         .prepare(
@@ -132,14 +145,21 @@ async function isAiRateLimited(db: any, uid: string, now: number): Promise<boole
     // Global expiry keeps the table tiny (single-user scale: a handful of rows)
     await db.prepare(`DELETE FROM ai_rate_limits WHERE ts < ?`).bind(cutoff).run();
     const row = (await db
-      .prepare(`SELECT COUNT(*) as n FROM ai_rate_limits WHERE uid = ? AND ts >= ?`)
+      .prepare(`SELECT COUNT(*) as n, MIN(ts) as oldest FROM ai_rate_limits WHERE uid = ? AND ts >= ?`)
       .bind(uid, cutoff)
       .first()) as any;
-    if ((row?.n ?? 0) >= AI_RATE_LIMIT_MAX) return true;
+    if ((row?.n ?? 0) >= max) {
+      const oldest = typeof row?.oldest === "number" ? row.oldest : cutoff;
+      const retryAfterSeconds = Math.min(
+        Math.ceil(AI_RATE_LIMIT_WINDOW_MS / 1000),
+        Math.max(1, Math.ceil((oldest + AI_RATE_LIMIT_WINDOW_MS - now) / 1000))
+      );
+      return { limited: true, retryAfterSeconds };
+    }
     await db.prepare(`INSERT INTO ai_rate_limits (uid, ts) VALUES (?, ?)`).bind(uid, now).run();
-    return false;
+    return { limited: false, retryAfterSeconds: 0 };
   } catch {
-    return false;
+    return { limited: false, retryAfterSeconds: 0 };
   }
 }
 
@@ -214,17 +234,31 @@ export async function onRequest(context: any) {
         picture: decodedToken.picture
     };
 
-    // Rate-limit AI proxy endpoints strictly; data CRUD endpoints are exempted
-    if (isAiEndpoint(url.pathname)) {
-      if (await isAiRateLimited(resolveDb(env), String(decodedToken.sub || "anon"), Date.now())) {
-        return new Response(JSON.stringify({ error: "Rate limited: too many AI requests. Try again in a minute." }), {
-          status: 429,
-          headers: {
-            "Content-Type": "application/json",
-            ...corsHeadersFor(request),
-            "Retry-After": "60",
+    // Rate-limit AI proxy endpoints strictly; passive learning has its own bucket
+    // and data CRUD endpoints remain exempt.
+    const uidKey = String(decodedToken.sub || "anon");
+    const limit = isAiEndpoint(url.pathname)
+      ? { key: uidKey, max: AI_RATE_LIMIT_MAX }
+      : isPassiveLearnEndpoint(url.pathname)
+        ? { key: `${uidKey}:learn`, max: LEARN_RATE_LIMIT_MAX }
+        : null;
+    if (limit) {
+      const rate = await checkAiRateLimit(resolveDb(env), limit.key, limit.max, Date.now());
+      if (rate.limited) {
+        return new Response(
+          JSON.stringify({
+            error: "rate_limited",
+            message: `You're going a bit fast — try again in ${rate.retryAfterSeconds}s.`,
+          }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              ...corsHeadersFor(request),
+              "Retry-After": String(rate.retryAfterSeconds),
+            }
           }
-        });
+        );
       }
     }
 

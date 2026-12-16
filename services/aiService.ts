@@ -1,5 +1,5 @@
 import { authenticatedFetch } from "./authHeaders";
-import { SimResult, Persona, SimAnalysisResult, UserStyleProfile, ClinicalNotes, TherapistResponse } from "../types";
+import { SimResult, Persona, SimAnalysisResult, UserStyleProfile, StyleExtractionResponse, ClinicalNotes, TherapistResponse } from "../types";
 import { getAuthHeaders } from "./authHeaders";
 import { logger } from "./logger";
 
@@ -23,6 +23,7 @@ async function opencodeGenerate(args: {
   prompt: string;
   images?: Array<{ mimeType: string; data: string }>;
   effort?: "medium" | "low" | "high";
+  signal?: AbortSignal;
 }): Promise<{ text: string; model: string }> {
   const authHeaders = await getAuthHeaders();
   const res = await authenticatedFetch("/api/opencode/generate", {
@@ -38,6 +39,7 @@ async function opencodeGenerate(args: {
       images: args.images ?? [],
       effort: args.effort ?? "medium",
     }),
+    signal: args.signal,
   });
   if (!res.ok) {
     const err = await res.text().catch(() => "");
@@ -152,7 +154,24 @@ export const analyzeSimulation = async (
 
 // ---------- Style extraction ----------
 
-export const extractUserStyle = async (request: { screenshots?: string[]; sampleTexts?: string[] }): Promise<any> => {
+const analysisErrorMessage = (error: unknown): string => {
+  const raw = error instanceof Error ? error.message : "";
+  if (!raw) return "Couldn’t analyze your texts. Try again.";
+  if (/account_changed/i.test(raw)) return "Your session changed. Sign in again to analyze.";
+  const statusMatch = raw.match(/^opencode\/generate\s+(\d+)/);
+  if (statusMatch) {
+    const status = Number(statusMatch[1]);
+    if (status === 401 || status === 403) return "Your session expired. Sign in again to analyze.";
+    if (status === 429) return "Analysis is busy right now. Try again in a minute.";
+    if (status >= 500) return "The analysis service is having trouble. Try again shortly.";
+    return "Couldn’t analyze your texts. Try again.";
+  }
+  if (/failed to fetch|network|load failed|networkerror/i.test(raw)) return "Couldn’t reach the analysis service. Check your connection.";
+  if (/invalid json|unexpected token/i.test(raw)) return "The analysis came back incomplete. Try again.";
+  return raw.length <= 120 ? raw : "Couldn’t analyze your texts. Try again.";
+};
+
+export const extractUserStyle = async (request: { screenshots?: string[]; sampleTexts?: string[]; signal?: AbortSignal }): Promise<StyleExtractionResponse> => {
   const images = (request.screenshots || []).map((b) => {
     const m = b.match(/^data:([^;]+);base64,/);
     return { mimeType: m ? m[1] : "image/png", data: b.replace(/^data:image\/(png|jpeg|jpg|webp);base64,/, "") };
@@ -164,10 +183,15 @@ export const extractUserStyle = async (request: { screenshots?: string[]; sample
       prompt,
       images,
       effort: "low",
+      signal: request.signal,
     });
-    return cleanJson(text);
-  } catch {
-    throw new Error("Couldn’t analyze your texting style. Try again.");
+    return cleanJson(text) as StyleExtractionResponse;
+  } catch (error) {
+    if (request.signal?.aborted) {
+      const reason = request.signal.reason;
+      throw reason instanceof Error ? reason : new Error("Analysis canceled.");
+    }
+    throw new Error(analysisErrorMessage(error));
   }
 };
 

@@ -1,12 +1,18 @@
-/* Rizzbot service worker — app-shell cache with network-first navigation.
- * API calls are never cached (they carry auth tokens).
+/* Rizzbot service worker — build-time precache with network-first navigation.
+ * API calls are never intercepted or cached (they carry auth tokens).
+ * PRECACHE_URLS and CACHE_NAME are injected by vite.config.ts at build time.
  */
-const CACHE_NAME = "rizzbot-v3";
-const APP_SHELL = ["/", "/index.html", "/logo.png", "/icon-192.png", "/icon-512.png", "/manifest.webmanifest"];
+const PRECACHE_URLS = /* @precache */ ["/index.html"];
+const CACHE_NAME = /* @version */ "rizzbot-dev";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        cache.addAll(PRECACHE_URLS.map((url) => new Request(url, { cache: "reload" })))
+      )
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -14,37 +20,49 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("rizzbot-") && k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith("rizzbot-") && key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
-  const url = new URL(request.url);
-
-  // Never intercept API calls
-  if (url.pathname.startsWith("/api/")) return;
-  // Same-origin GETs only
   if (request.method !== "GET") return;
-  if (url.origin !== self.location.origin) return;
 
-  // Navigation requests: network-first, fall back to cached shell (offline)
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  // Never intercept API calls or our own service worker script.
+  if (url.pathname.startsWith("/api/") || url.pathname === "/sw.js") return;
+  if (request.headers.has("range")) return;
+
+  // Navigations: network-first, fall back to the cached app shell when offline.
   if (request.mode === "navigate") {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (!response.ok) return caches.match("/index.html").then((cached) => cached || response);
-          const copy = response.clone();
-          event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", copy)));
-          return response;
+          if (response.ok) {
+            const copy = response.clone();
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", copy))
+            );
+            return response;
+          }
+          return caches.match("/index.html").then((cached) => cached || response);
         })
-        .catch(() => caches.match("/index.html"))
+        .catch(() =>
+          caches.match("/index.html").then((cached) => cached || Response.error())
+        )
     );
     return;
   }
 
-  // Static assets: cache-first, then network + cache
+  // Same-origin static assets (JS/CSS chunks, images, icons): cache-first, then network.
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
@@ -52,11 +70,13 @@ self.addEventListener("fetch", (event) => {
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)));
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy))
+            );
           }
           return response;
         })
-        .catch(() => caches.match(request));
+        .catch(() => caches.match(request).then((fallback) => fallback || Response.error()));
     })
   );
 });

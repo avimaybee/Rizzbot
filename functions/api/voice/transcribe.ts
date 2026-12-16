@@ -3,6 +3,9 @@ import { telemetry } from "../../lib/telemetry";
 
 const GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // Groq Whisper limit: 25 MB
+// Shared server budget leaves margin under the browser's 45s abort so fallbacks
+// always have usable time and the client gets a real error instead of a hang.
+const TRANSCRIBE_TOTAL_BUDGET_MS = 35_000;
 const SILENCE_HALLUCINATION_RE = /^(thank you\.?|thanks\.?|thanks for watching\.?|bye\.?|you\.?|\.+)$/i;
 
 function isLikelySilenceHallucination(transcript: string, data: any): boolean {
@@ -10,7 +13,11 @@ function isLikelySilenceHallucination(transcript: string, data: any): boolean {
   if (segs.length > 0 && segs.every((s: any) => typeof s?.no_speech_prob === "number" && s.no_speech_prob > 0.65)) {
     return true;
   }
-  const dur = typeof data?.duration === "number" ? data.duration : 0;
+  const dur = typeof data?.duration === "number"
+    ? data.duration
+    : typeof data?.transcription_info?.duration === "number"
+      ? data.transcription_info.duration
+      : 0;
   if (dur > 0 && dur <= 2.6 && SILENCE_HALLUCINATION_RE.test(transcript.trim())) {
     const lowConf = segs.some((s: any) => typeof s?.avg_logprob === "number" && s.avg_logprob < -0.2);
     if (lowConf || segs.length === 0) return true;
@@ -28,6 +35,26 @@ function filenameForMime(mime: string, originalName?: string): string {
   if (m.includes("webm")) return "recording.webm";
   if (originalName && /\.[a-z0-9]{2,5}$/i.test(originalName)) return originalName;
   return "recording.webm";
+}
+
+function audioFormatForMime(mime: string): string {
+  const m = (mime || "").toLowerCase();
+  if (m.includes("wav")) return "wav";
+  if (m.includes("mp3") || m.includes("mpeg")) return "mp3";
+  if (m.includes("webm")) return "webm";
+  if (m.includes("ogg") || m.includes("opus")) return "ogg";
+  if (m.includes("mp4") || m.includes("m4a") || m.includes("aac")) return "m4a";
+  return "wav";
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Transcription took too long. Try again.")), Math.max(0, ms));
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); }
+    );
+  });
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -64,7 +91,11 @@ export async function onRequest(context: { env: any; request: Request; data?: an
   try {
     const formData = await request.formData();
     const audioFile = formData.get("audio") as File | null;
-    const mode = (formData.get("mode") as "therapist" | "practice" | "myvoice") || "therapist";
+    const rawMode = formData.get("mode") as string | null;
+    const mode: "dictation" | "therapist" | "practice" | "myvoice" =
+      rawMode === "dictation" || rawMode === "practice" || rawMode === "myvoice" || rawMode === "therapist"
+        ? rawMode
+        : "therapist";
     const audioBase64Field = formData.get("audioBase64") as string | null;
     const audioMimeField = formData.get("mimeType") as string | null;
 
@@ -73,7 +104,7 @@ export async function onRequest(context: { env: any; request: Request; data?: an
     }
 
     if (audioFile && audioFile.size > MAX_AUDIO_BYTES) {
-      return new Response(JSON.stringify({ error: "Audio recording is too large (max 25MB)" }), { status: 400, headers: corsHeaders });
+      return new Response(JSON.stringify({ error: "Audio recording is too large (max 25MB)" }), { status: 413, headers: corsHeaders });
     }
 
     const mimeType = audioFile?.type || audioMimeField || "audio/webm";
@@ -95,11 +126,23 @@ export async function onRequest(context: { env: any; request: Request; data?: an
       return new Response(JSON.stringify({ error: "No speech detected in recording." }), { status: 400, headers: corsHeaders });
     }
 
+    const startedAt = Date.now();
+    const remainingBudgetMs = () => TRANSCRIBE_TOTAL_BUDGET_MS - (Date.now() - startedAt);
+    const budgetSignal = (capMs: number): AbortSignal => {
+      const remaining = remainingBudgetMs();
+      if (remaining <= 500) throw new Error("Transcription took too long. Try again.");
+      const timeout = AbortSignal.timeout(Math.min(capMs, remaining));
+      return request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+    };
+
     // 1) Primary: Groq OpenAI Whisper (fast, compressed multipart upload, supports multi-minute audio)
     if (groqKey) {
-      const groqModels = ["whisper-large-v3-turbo", "whisper-large-v3"];
+      const groqModels = [
+        { model: "whisper-large-v3-turbo", timeoutMs: 16_000 },
+        { model: "whisper-large-v3", timeoutMs: 12_000 },
+      ];
       const fileName = filenameForMime(mimeType, audioFile?.name);
-      for (const model of groqModels) {
+      for (const { model, timeoutMs } of groqModels) {
         try {
           const t0 = Date.now();
           const upstreamForm = new FormData();
@@ -112,7 +155,7 @@ export async function onRequest(context: { env: any; request: Request; data?: an
             method: "POST",
             headers: { Authorization: `Bearer ${groqKey}` },
             body: upstreamForm,
-            signal: AbortSignal.timeout(40_000),
+            signal: budgetSignal(timeoutMs),
           });
 
           if (!res.ok) {
@@ -153,8 +196,9 @@ export async function onRequest(context: { env: any; request: Request; data?: an
       const cleanBase64 = audioBase64Field
         ? (audioBase64Field.includes(",") ? audioBase64Field.split(",")[1] : audioBase64Field)
         : bytesToBase64(audioBytes);
-      const audioFormat = mimeType.includes("wav") ? "wav" : mimeType.includes("mp3") || mimeType.includes("mpeg") ? "mp3" : "wav";
+      const audioFormat = audioFormatForMime(mimeType);
       const prompts: Record<string, string> = {
+        dictation: `Transcribe this voice note verbatim, exactly as spoken. Preserve the speaker's own words, fillers, hesitations, slang, names, and any Hinglish or other language mixing. Do NOT clean up grammar, translate, summarize, or add emotional labels. If the audio is unintelligible or silent, return an empty transcript. Return JSON with: transcript.`,
         therapist: `Transcribe this voice note accurately. Preserve tone, hesitations, uncertainty, and emotionally meaningful phrasing. Return JSON with: transcript, cleanedTranscript, unclearSegments, emotionalTone, containsDirectQuestion. Do not rewrite the user's meaning.`,
         practice: `Transcribe this voice note accurately. If the user is brainstorming a text reply, extract the intended message as draftText. If the user is venting or explaining context, return contextSummary. Return JSON with: transcript, draftText, contextSummary, confidenceNote, needsUserConfirmation.`,
         myvoice: `Transcribe this voice note accurately as spoken. Return JSON with: transcript, cleanedTranscript.`,
@@ -182,7 +226,7 @@ export async function onRequest(context: { env: any; request: Request; data?: an
             ],
             response_format: { type: "json_object" },
           }),
-          signal: AbortSignal.timeout(40_000),
+          signal: budgetSignal(18_000),
         });
         if (!res.ok) throw new Error(`mimo-v2.6-flash HTTP ${res.status}`);
         const data = (await res.json()) as any;
@@ -198,13 +242,25 @@ export async function onRequest(context: { env: any; request: Request; data?: an
     // 3) Optional Cloudflare Workers AI Whisper fallback
     const ai = (env as any).AI;
     if (ai) {
-      const whisper = await ai.run("@cf/openai/whisper-large-v3-turbo", { audio: Array.from(audioBytes) });
-      const transcript = typeof whisper?.text === "string" ? whisper.text.trim() : JSON.stringify(whisper);
+      const remaining = remainingBudgetMs();
+      if (remaining <= 500) throw new Error("Transcription took too long. Try again.");
+      const whisper = await withTimeout(
+        Promise.resolve().then(() => ai.run("@cf/openai/whisper-large-v3-turbo", { audio: Array.from(audioBytes) })),
+        remaining
+      );
+      const transcript = typeof whisper?.text === "string" ? whisper.text.trim() : "";
+      if (!transcript || isLikelySilenceHallucination(transcript, whisper)) {
+        return new Response(
+          JSON.stringify({ error: "Didn’t catch any speech in that recording." }),
+          { status: 422, headers: corsHeaders }
+        );
+      }
       return new Response(JSON.stringify({ transcript, cleanedTranscript: transcript, mode }), {
         headers: { ...corsHeaders, "X-Model-Used": "cf-whisper-large-v3-turbo" },
       });
     }
 
+    if (remainingBudgetMs() <= 500) throw new Error("Transcription took too long. Try again.");
     throw new Error("All transcription providers failed");
   } catch (error: any) {
     console.error("Transcription Route Error:", error);

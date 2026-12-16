@@ -53,8 +53,9 @@ function ScreenFallback() {
 
 /** Lazy screens load in their own chunk; each gets a crash boundary + loader. */
 function LazyScreen({ children }: { children: React.ReactNode }) {
+  const { authUser } = useAppContext();
   return (
-    <ErrorBoundary label="screen">
+    <ErrorBoundary label="screen" signedIn={Boolean(authUser)}>
       <Suspense fallback={<ScreenFallback />}>{children}</Suspense>
     </ErrorBoundary>
   );
@@ -66,6 +67,61 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   if (authLoading) return <ScreenFallback />;
   if (!authUser) return <Navigate to="/auth" replace state={{ from: location.pathname }} />;
   return children;
+}
+
+function RouteBoundary({ label, children }: { label: string; children: React.ReactNode }) {
+  const { authUser } = useAppContext();
+  return (
+    <ErrorBoundary label={label} signedIn={Boolean(authUser)}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function SplashRoute() {
+  const { authUser, authLoading } = useAppContext();
+  if (!authLoading && authUser) return <Navigate to="/chat" replace />;
+  return (
+    <RouteBoundary label="splash">
+      <SplashScreen />
+    </RouteBoundary>
+  );
+}
+
+function OnboardingRoute() {
+  const { authUser, authLoading } = useAppContext();
+  if (authLoading) return <ScreenFallback />;
+  if (authUser) return <Navigate to="/chat" replace />;
+  return (
+    <LazyScreen>
+      <OnboardingScreen />
+    </LazyScreen>
+  );
+}
+
+function AuthRoute() {
+  return (
+    <RouteBoundary label="auth">
+      <AuthScreen />
+    </RouteBoundary>
+  );
+}
+
+function NotFoundRoute() {
+  const { authUser } = useAppContext();
+  return (
+    <RouteBoundary label="not-found">
+      <NotFoundScreen isSignedIn={Boolean(authUser)} />
+    </RouteBoundary>
+  );
+}
+
+function TabBarLayoutRoute() {
+  return (
+    <RouteBoundary label="tabbar">
+      <TabBarLayout />
+    </RouteBoundary>
+  );
 }
 
 /** Layout that persists the TabBar across all main authenticated pages */
@@ -139,13 +195,13 @@ function ProtectedMemory() {
 }
 
 export const router = createBrowserRouter([
-  { path: "/", Component: SplashScreen },
-  { path: "/onboarding", Component: () => (<LazyScreen><OnboardingScreen /></LazyScreen>) },
-  { path: "/auth", Component: AuthScreen },
-  { path: "*", Component: NotFoundScreen },
+  { path: "/", Component: SplashRoute },
+  { path: "/onboarding", Component: OnboardingRoute },
+  { path: "/auth", Component: AuthRoute },
+  { path: "*", Component: NotFoundRoute },
   {
     // Layout route: renders TabBar once, persists across all child pages
-    Component: TabBarLayout,
+    Component: TabBarLayoutRoute,
     children: [
       { path: "/home", Component: RedirectToChat },
       { path: "/chat", Component: ProtectedChat },

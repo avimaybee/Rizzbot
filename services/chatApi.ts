@@ -207,13 +207,23 @@ export async function getLedger(): Promise<{ entries: LedgerEntry[]; revision: n
 
 export async function patchLedger(body: { revision: number; op: "add" | "edit" | "delete" | "clear"; id?: string; text?: string; label?: string }): Promise<{ entries: LedgerEntry[]; revision: number }> {
   const res = await authed(`/api/chat/ledger`, { method: "PATCH", body: JSON.stringify(body) });
-  if (res.status === 409) {
-    const data = await res.json().catch(() => ({}));
-    const err: any = new Error("conflict");
+  if (!res.ok) {
+    const data: any = await res.json().catch(() => ({}));
+    const code =
+      res.status === 409
+        ? (data?.error === "limit" ? "limit" : "conflict")
+        : res.status === 404
+          ? "not_found"
+          : res.status === 401
+            ? "unauthorized"
+            : typeof data?.error === "string" && data.error
+              ? data.error
+              : "unavailable";
+    const err: any = new Error(code);
+    err.status = res.status;
     err.data = data;
     throw err;
   }
-  if (!res.ok) throw new Error("unavailable");
   return res.json();
 }
 

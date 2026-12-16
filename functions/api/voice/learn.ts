@@ -42,6 +42,14 @@ OUTPUT ONLY RAW VALID JSON matching:
   "cadenceNotes": "string"
 }`;
 
+const LEARN_PRIMARY_TIMEOUT_MS = 55_000;
+const LEARN_FALLBACK_TIMEOUT_MS = 30_000;
+
+function budgetSignal(capMs: number, requestSignal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(capMs);
+  return requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;
+}
+
 function cleanJson(text: string): any {
   return cleanJsonObject(text);
 }
@@ -50,7 +58,8 @@ async function callVoiceModel(
   apiKey: string,
   uid: string,
   images: Array<{ mimeType: string; data: string }>,
-  priorSamples: string[]
+  priorSamples: string[],
+  requestSignal?: AbortSignal
 ): Promise<any> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
@@ -70,39 +79,35 @@ async function callVoiceModel(
 
   // Primary: muse-spark-1.3-contributor low via responses API
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 55_000);
-    try {
-      const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
-        method: "POST",
-        headers,
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: "muse-spark-1.3-contributor",
-          instructions: VOICE_EXTRACTION_INSTRUCTION,
-          input: [{ role: "user", content: [...images.map((img) => ({ type: "input_image", image_url: toDataUrl(img.mimeType, img.data) })), { type: "input_text", text: `PRIOR SAMPLES:\n${priorSamples.slice(-20).join("\n")}` }] }],
-          reasoning: { effort: "low" },
-          text: { format: { type: "json_object" } },
-        }),
-      });
-      if (!res.ok) throw new Error(`muse-spark HTTP ${res.status}`);
-      const data = (await res.json()) as any;
-      let raw = data.output_text as string || "";
-      if (!raw && Array.isArray(data.output)) {
-        raw = data.output.flatMap((o: any) => (o.type === "message" ? (o.content || []).map((c: any) => c.text || "") : [])).join("");
-      }
-      if (raw.trim()) return cleanJson(raw);
-      throw new Error("empty primary");
-    } finally {
-      clearTimeout(timer);
+    const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
+      method: "POST",
+      headers,
+      signal: budgetSignal(LEARN_PRIMARY_TIMEOUT_MS, requestSignal),
+      body: JSON.stringify({
+        model: "muse-spark-1.3-contributor",
+        instructions: VOICE_EXTRACTION_INSTRUCTION,
+        input: [{ role: "user", content: [...images.map((img) => ({ type: "input_image", image_url: toDataUrl(img.mimeType, img.data) })), { type: "input_text", text: `PRIOR SAMPLES:\n${priorSamples.slice(-20).join("\n")}` }] }],
+        reasoning: { effort: "low" },
+        text: { format: { type: "json_object" } },
+      }),
+    });
+    if (!res.ok) throw new Error(`muse-spark HTTP ${res.status}`);
+    const data = (await res.json()) as any;
+    let raw = data.output_text as string || "";
+    if (!raw && Array.isArray(data.output)) {
+      raw = data.output.flatMap((o: any) => (o.type === "message" ? (o.content || []).map((c: any) => c.text || "") : [])).join("");
     }
+    if (raw.trim()) return cleanJson(raw);
+    throw new Error("empty primary");
   } catch (e) {
+    if (requestSignal?.aborted) throw e;
     console.warn("[voice/learn] primary failed, trying fallback:", (e as Error).message);
   }
 
   const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
     method: "POST",
     headers,
+    signal: budgetSignal(LEARN_FALLBACK_TIMEOUT_MS, requestSignal),
     body: JSON.stringify({
       model: "hy4-flash-free",
       reasoning_effort: "high",
@@ -172,7 +177,7 @@ export async function onRequest(context: any) {
 
     priorSamples = Array.isArray(priorSamples) ? priorSamples.filter((sample) => typeof sample === "string") : [];
     const t0 = Date.now();
-    const parsed = await callVoiceModel(apiKey, uid, images, priorSamples);
+    const parsed = await callVoiceModel(apiKey, uid, images, priorSamples, request.signal);
     telemetry(context, db, { endpoint: "voice/learn", model: "muse-spark-1.3-contributor+hy4", latencyMs: Date.now() - t0, ok: true, uid });
     const extracted: string[] = Array.isArray(parsed.userMessages)
       ? parsed.userMessages

@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { GrainOverlay } from "./GrainOverlay";
 import { ImageWithFallback } from "./figma/ImageWithFallback";
-import { Mail } from "lucide-react";
+import { ChevronLeft, Mail } from "lucide-react";
 import {
+  completeGoogleRedirectSignIn,
+  getAuthErrorMessage,
   resetPassword,
   signInWithEmail,
   signInWithGoogle,
@@ -45,9 +47,12 @@ export function AuthScreen() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"google" | "email" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [showEmailForm, setShowEmailForm] = useState(false);
+  const redirectCheckedRef = useRef(false);
+  const loading = pendingAction !== null;
 
   useEffect(() => {
     if (authUser) {
@@ -58,20 +63,36 @@ export function AuthScreen() {
     }
   }, [authUser, navigate, location.state]);
 
+  useEffect(() => {
+    if (redirectCheckedRef.current) return;
+    redirectCheckedRef.current = true;
+    void completeGoogleRedirectSignIn().catch((err: unknown) => {
+      setError(getAuthErrorMessage(err));
+    });
+  }, []);
+
+  const handleBack = () => {
+    navigate("/");
+  };
+
   const handleGoogle = async () => {
     setError(null);
-    setLoading(true);
+    setSuccessMessage(null);
+    setPendingAction("google");
     try {
       await signInWithGoogle();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Google sign-in failed";
-      setError(message);
+      setError(getAuthErrorMessage(err));
     } finally {
-      setLoading(false);
+      setPendingAction(null);
     }
   };
 
-  const handleEmailSubmit = async () => {
+  const handleEmailSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError(null);
+    setSuccessMessage(null);
+
     if (!email.trim()) {
       setError("Email is required.");
       return;
@@ -81,8 +102,7 @@ export function AuthScreen() {
       return;
     }
 
-    setError(null);
-    setLoading(true);
+    setPendingAction("email");
     try {
       if (mode === "signup") {
         await signUpWithEmail(email.trim(), password, displayName.trim() || undefined);
@@ -90,24 +110,68 @@ export function AuthScreen() {
         await signInWithEmail(email.trim(), password);
       } else {
         await resetPassword(email.trim());
-        setError("Reset link sent. Check your email.");
+        setSuccessMessage("Reset link sent. Check your email.");
       }
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Authentication failed";
-      setError(message);
+      setError(getAuthErrorMessage(err));
     } finally {
-      setLoading(false);
+      setPendingAction(null);
     }
   };
 
+  const handleModeChange = (nextMode: EmailMode) => {
+    setMode(nextMode);
+    setError(null);
+    setSuccessMessage(null);
+  };
+
+  const handleToggleEmailForm = () => {
+    setShowEmailForm((prev) => !prev);
+    setError(null);
+    setSuccessMessage(null);
+  };
+
+  const emailSubmitLabel =
+    pendingAction === "email"
+      ? mode === "reset"
+        ? "Sending…"
+        : mode === "signup"
+          ? "Creating account…"
+          : "Signing in…"
+      : mode === "reset"
+        ? "Send reset link"
+        : "Continue";
+
   return (
     <div
-      className="relative min-h-screen overflow-hidden"
-      style={{ backgroundColor: "#F5EFE6" }}
+      className="relative flex min-h-screen flex-col"
+      style={{ backgroundColor: "#F5EFE6", minHeight: "100dvh" }}
     >
       <GrainOverlay />
 
-      <div className="relative w-full" style={{ height: "38%" }}>
+      <button
+        type="button"
+        onClick={handleBack}
+        aria-label="Back"
+        className="absolute left-4 z-30 flex items-center justify-center cursor-pointer"
+        style={{
+          top: "max(16px, env(safe-area-inset-top, 0px))",
+          width: 40,
+          height: 40,
+          borderRadius: 100,
+          border: "1px solid #E8E0D4",
+          backgroundColor: "rgba(253, 250, 245, 0.92)",
+          color: "#1A1208",
+          boxShadow: "0 2px 10px rgba(26, 18, 8, 0.08)",
+        }}
+      >
+        <ChevronLeft size={20} aria-hidden="true" />
+      </button>
+
+      <div
+        className="relative w-full shrink-0 h-[38vh]"
+        style={{ height: "38dvh" }}
+      >
         {photos.map((photo, i) => (
           <div
             key={i}
@@ -140,13 +204,14 @@ export function AuthScreen() {
       </div>
 
       <div
-        className="absolute bottom-0 left-0 right-0 z-20"
+        className="relative z-20 flex-1 mt-[10vh] min-h-[52vh]"
         style={{
           backgroundColor: "#FDFAF5",
           borderTopLeftRadius: 28,
           borderTopRightRadius: 28,
           boxShadow: "0 -4px 30px rgba(26, 18, 8, 0.08)",
-          minHeight: "52%",
+          marginTop: "10dvh",
+          minHeight: "52dvh",
         }}
       >
         <div className="flex justify-center pt-3">
@@ -160,7 +225,10 @@ export function AuthScreen() {
           />
         </div>
 
-        <div className="px-5 pt-6 pb-6 flex flex-col items-center">
+        <div
+          className="px-5 pt-6 flex flex-col items-center"
+          style={{ paddingBottom: "calc(24px + env(safe-area-inset-bottom, 0px))" }}
+        >
           <img src="/logo.png" alt="Rizzbot" style={{ width: 40, height: 40, borderRadius: 10, marginBottom: 16 }} />
           <p
             style={{
@@ -200,8 +268,38 @@ export function AuthScreen() {
             Sign in to keep your chats, memories, and texting style in sync.
           </p>
 
+          {error && (
+            <p
+              role="alert"
+              className="w-full mt-4 text-center"
+              style={{
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13,
+                lineHeight: 1.45,
+                color: "#C8522A",
+              }}
+            >
+              {error}
+            </p>
+          )}
+          {successMessage && (
+            <p
+              role="status"
+              className="w-full mt-4 text-center"
+              style={{
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13,
+                lineHeight: 1.45,
+                color: "#2F6B3A",
+              }}
+            >
+              {successMessage}
+            </p>
+          )}
+
           <div className="w-full mt-5 flex flex-col gap-2">
             <button
+              type="button"
               onClick={handleGoogle}
               disabled={loading}
               className="w-full flex items-center justify-center gap-3 cursor-pointer"
@@ -217,29 +315,44 @@ export function AuthScreen() {
                 opacity: loading ? 0.6 : 1,
               }}
             >
-              <svg width="18" height="18" viewBox="0 0 18 18">
-                <path
-                  d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.615z"
-                  fill="#4285F4"
+              {pendingAction === "google" ? (
+                <span
+                  aria-hidden="true"
+                  className="inline-block animate-spin"
+                  style={{
+                    width: 16,
+                    height: 16,
+                    borderRadius: "50%",
+                    border: "2px solid rgba(26, 18, 8, 0.25)",
+                    borderTopColor: "#1A1208",
+                  }}
                 />
-                <path
-                  d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332C2.438 15.983 5.482 18 9 18z"
-                  fill="#34A853"
-                />
-                <path
-                  d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707s.102-1.167.282-1.707V4.961H.957C.347 6.175 0 7.547 0 9s.348 2.825.957 4.039l3.007-2.332z"
-                  fill="#FBBC05"
-                />
-                <path
-                  d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0 5.482 0 2.438 2.017.957 4.961L3.964 7.293C4.672 5.163 6.656 3.58 9 3.58z"
-                  fill="#EA4335"
-                />
-              </svg>
-              Continue with Google
+              ) : (
+                <svg width="18" height="18" viewBox="0 0 18 18">
+                  <path
+                    d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.615z"
+                    fill="#4285F4"
+                  />
+                  <path
+                    d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332C2.438 15.983 5.482 18 9 18z"
+                    fill="#34A853"
+                  />
+                  <path
+                    d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707s.102-1.167.282-1.707V4.961H.957C.347 6.175 0 7.547 0 9s.348 2.825.957 4.039l3.007-2.332z"
+                    fill="#FBBC05"
+                  />
+                  <path
+                    d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0 5.482 0 2.438 2.017.957 4.961L3.964 7.293C4.672 5.163 6.656 3.58 9 3.58z"
+                    fill="#EA4335"
+                  />
+                </svg>
+              )}
+              {pendingAction === "google" ? "Signing in…" : "Continue with Google"}
             </button>
 
             <button
-              onClick={() => setShowEmailForm((prev) => !prev)}
+              type="button"
+              onClick={handleToggleEmailForm}
               disabled={loading}
               className="w-full flex items-center justify-center gap-3 cursor-pointer transition-colors"
               style={{
@@ -273,7 +386,10 @@ export function AuthScreen() {
                 {(["signin", "signup", "reset"] as EmailMode[]).map((m) => (
                   <button
                     key={m}
-                    onClick={() => setMode(m)}
+                    type="button"
+                    onClick={() => handleModeChange(m)}
+                    disabled={loading}
+                    aria-pressed={mode === m}
                     style={{
                       borderRadius: 999,
                       padding: "6px 12px",
@@ -290,68 +406,99 @@ export function AuthScreen() {
                 ))}
               </div>
 
-              {mode === "signup" && (
+              <form onSubmit={handleEmailSubmit} noValidate>
+                {mode === "signup" && (
+                  <>
+                    <label htmlFor="auth-display-name" className="sr-only">
+                      Display name
+                    </label>
+                    <input
+                      id="auth-display-name"
+                      name="name"
+                      type="text"
+                      autoComplete="name"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="Display name (optional)"
+                      className="w-full mb-2 h-[42px] px-3 rounded-[12px] border border-[#E8E0D4] bg-[#FFFFFF] outline-none text-[14px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
+                      style={{ fontFamily: "'DM Sans', sans-serif" }}
+                    />
+                  </>
+                )}
+
+                <label htmlFor="auth-email" className="sr-only">
+                  Email
+                </label>
                 <input
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="Display name (optional)"
+                  id="auth-email"
+                  name="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="Email"
+                  type="email"
+                  inputMode="email"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  required
                   className="w-full mb-2 h-[42px] px-3 rounded-[12px] border border-[#E8E0D4] bg-[#FFFFFF] outline-none text-[14px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
                   style={{ fontFamily: "'DM Sans', sans-serif" }}
                 />
-              )}
 
-              <input
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="Email"
-                type="email"
-                className="w-full mb-2 h-[42px] px-3 rounded-[12px] border border-[#E8E0D4] bg-[#FFFFFF] outline-none text-[14px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
-                style={{ fontFamily: "'DM Sans', sans-serif" }}
-              />
+                {mode !== "reset" && (
+                  <>
+                    <label htmlFor="auth-password" className="sr-only">
+                      Password
+                    </label>
+                    <input
+                      id="auth-password"
+                      name="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Password"
+                      type="password"
+                      autoComplete={mode === "signup" ? "new-password" : "current-password"}
+                      required
+                      minLength={6}
+                      className="w-full mb-2 h-[42px] px-3 rounded-[12px] border border-[#E8E0D4] bg-[#FFFFFF] outline-none text-[14px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
+                      style={{ fontFamily: "'DM Sans', sans-serif" }}
+                    />
+                  </>
+                )}
 
-              {mode !== "reset" && (
-                <input
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Password"
-                  type="password"
-                  className="w-full mb-2 h-[42px] px-3 rounded-[12px] border border-[#E8E0D4] bg-[#FFFFFF] outline-none text-[14px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
-                  style={{ fontFamily: "'DM Sans', sans-serif" }}
-                />
-              )}
-
-              {error && (
-                <p
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full flex items-center justify-center gap-2"
                   style={{
-                    marginBottom: 8,
+                    height: 42,
+                    borderRadius: 12,
+                    border: "none",
+                    backgroundColor: "#C8522A",
+                    color: "#FFFFFF",
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 12,
-                    color: error.toLowerCase().includes("sent") ? "#7A9E7E" : "#C8522A",
+                    fontSize: 14,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    opacity: loading ? 0.7 : 1,
                   }}
                 >
-                  {error}
-                </p>
-              )}
-
-              <button
-                onClick={handleEmailSubmit}
-                disabled={loading}
-                style={{
-                  width: "100%",
-                  height: 42,
-                  borderRadius: 12,
-                  border: "none",
-                  backgroundColor: "#C8522A",
-                  color: "#FFFFFF",
-                  fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 14,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                  opacity: loading ? 0.7 : 1,
-                }}
-              >
-                {loading ? "Please wait..." : mode === "reset" ? "Send reset link" : "Continue"}
-              </button>
+                  {pendingAction === "email" && (
+                    <span
+                      aria-hidden="true"
+                      className="inline-block animate-spin"
+                      style={{
+                        width: 14,
+                        height: 14,
+                        borderRadius: "50%",
+                        border: "2px solid rgba(255, 255, 255, 0.35)",
+                        borderTopColor: "#FFFFFF",
+                      }}
+                    />
+                  )}
+                  {emailSubmitLabel}
+                </button>
+              </form>
             </div>
           )}
         </div>

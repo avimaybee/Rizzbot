@@ -2,8 +2,10 @@ import { useNavigate } from "react-router";
 import { GrainOverlay } from "./GrainOverlay";
 import { MicroIllustrations } from "./MicroIllustrations";
 
-export function NotFoundScreen() {
+export function NotFoundScreen({ isSignedIn = false }: { isSignedIn?: boolean }) {
     const navigate = useNavigate();
+    const destination = isSignedIn ? "/chat" : "/";
+    const ctaLabel = isSignedIn ? "Back to Chat →" : "Back to Start →";
 
     return (
         <div className="relative min-h-[100svh] flex flex-col items-center justify-center px-6" style={{ backgroundColor: "#F5EFE6" }}>
@@ -48,7 +50,8 @@ export function NotFoundScreen() {
                     This page doesn't exist. Let's get you back on track.
                 </p>
                 <button
-                    onClick={() => navigate("/chat")}
+                    type="button"
+                    onClick={() => navigate(destination, { replace: true })}
                     className="hover-scale fade-press cursor-pointer"
                     style={{
                         margin: "32px auto 0",
@@ -65,7 +68,7 @@ export function NotFoundScreen() {
                         boxShadow: "0 4px 14px rgba(200,82,42,0.25)",
                     }}
                 >
-                    Back to Chat →
+                    {ctaLabel}
                 </button>
             </div>
         </div>

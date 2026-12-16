@@ -57,6 +57,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [recording, setRecording] = useState(false);
+  const [requestingMic, setRequestingMic] = useState(false);
   const [recordingTime, setRecordingTime] = useState(0);
   const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
@@ -82,6 +83,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const analyserActiveRef = useRef(false);
   const autoStopTriggeredRef = useRef(false);
   const lightboxReturnRef = useRef<HTMLElement | null>(null);
+  const lightboxRef = useRef<HTMLDivElement | null>(null);
+  const transcribeAbortRef = useRef<AbortController | null>(null);
 
   // Refs prevent stale closures inside MediaRecorder/transcription callbacks
   const draftRef = useRef(draft);
@@ -119,6 +122,8 @@ export function ChatComposer(props: ChatComposerProps) {
       mountedRef.current = false;
       fileQueueRef.current = [];
       cancelledRef.current = true;
+      transcribeAbortRef.current?.abort();
+      transcribeAbortRef.current = null;
       try {
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
           mediaRecorderRef.current.stop();
@@ -127,6 +132,61 @@ export function ChatComposer(props: ChatComposerProps) {
       cleanupAudioHardware();
     };
   }, []);
+
+  // Lightbox focus management: move focus in, trap Tab, and restore on close.
+  const lightboxOpen = lightbox !== null;
+  const attachmentsLengthRef = useRef(attachments.length);
+  attachmentsLengthRef.current = attachments.length;
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const overlay = lightboxRef.current;
+    if (!overlay) return;
+    const previous = lightboxReturnRef.current || (document.activeElement as HTMLElement | null);
+    const getFocusable = () => Array.from(
+      overlay.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    ).filter((el) => el.getClientRects().length > 0);
+    const initial = getFocusable()[0] || overlay;
+    initial.focus({ preventScroll: true });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setLightbox(null);
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        setLightbox((cur) => (cur !== null && cur < attachmentsLengthRef.current - 1 ? cur + 1 : cur));
+        return;
+      }
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        setLightbox((cur) => (cur !== null && cur > 0 ? cur - 1 : cur));
+        return;
+      }
+      if (event.key === "Tab") {
+        const items = getFocusable();
+        if (!items.length) { event.preventDefault(); overlay.focus({ preventScroll: true }); return; }
+        const first = items[0];
+        const last = items[items.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && (active === first || !overlay.contains(active))) {
+          event.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!event.shiftKey && (active === last || !overlay.contains(active))) {
+          event.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      const target = previous;
+      if (target && typeof target.focus === "function") {
+        window.requestAnimationFrame(() => { try { target.focus({ preventScroll: true }); } catch { /* ignore */ } });
+      }
+    };
+  }, [lightboxOpen]);
 
   useEffect(() => {
     const el = props.textareaRef.current;
@@ -206,17 +266,21 @@ export function ChatComposer(props: ChatComposerProps) {
       setVoiceError("No speech detected — check your mic or speak a bit closer.");
       return;
     }
+    transcribeAbortRef.current?.abort();
+    const controller = new AbortController();
+    transcribeAbortRef.current = controller;
     setTranscribing(true);
     setVoiceError(null);
     try {
-      const result = await transcribeAudio(blob, "therapist");
-      if (!mountedRef.current) return;
-      const text = (result.cleanedTranscript || result.transcript || "").trim();
+      const result = await transcribeAudio(blob, "dictation", controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      // Dictation stays verbatim: prefer the spoken transcript over any cleaned variant.
+      const text = (result.transcript || result.cleanedTranscript || "").trim();
       if (!text) {
-        setVoiceError("Didn’t catch any clear words in that clip.");
+        setCapturedBlob(blob);
+        setVoiceError("Didn’t catch any clear words in that clip. Tap Transcribe to try again.");
         return;
       }
-      setCapturedBlob(null);
       const currentDraft = draftRef.current;
       const el = props.textareaRef.current;
       const rawCursor = cursorPosRef.current ?? el?.selectionStart ?? currentDraft.length;
@@ -226,7 +290,13 @@ export function ChatComposer(props: ChatComposerProps) {
       const sepBefore = before.length > 0 && !/[\s\n]$/.test(before) ? " " : "";
       const sepAfter = after.length > 0 && !/^[\s\n]/.test(after) ? " " : "";
       const next = before + sepBefore + text + sepAfter + after;
+      if (next.length > MAX_CHARS) {
+        setCapturedBlob(blob);
+        setVoiceError("That transcript would push your message past 12,000 characters. Shorten your draft, then tap Transcribe to try again.");
+        return;
+      }
       const nextCursor = (before + sepBefore + text).length;
+      setCapturedBlob(null);
       cursorPosRef.current = null;
       updateDraft(next);
       requestAnimationFrame(() => {
@@ -236,16 +306,21 @@ export function ChatComposer(props: ChatComposerProps) {
         }
       });
     } catch (err: any) {
+      if (controller.signal.aborted) return;
       setCapturedBlob(blob);
-      setVoiceError(err?.message && err.message !== "Transcription failed" ? err.message : "Couldn’t transcribe that recording. Tap retry.");
+      setVoiceError(err?.message && err.message !== "Transcription failed" ? err.message : "Couldn’t transcribe that recording. Tap Transcribe to try again.");
     } finally {
-      setTranscribing(false);
+      if (transcribeAbortRef.current === controller) {
+        transcribeAbortRef.current = null;
+        if (mountedRef.current) setTranscribing(false);
+      }
     }
   };
 
   const startRecording = async () => {
     if (startingRecordingRef.current || recording || transcribing) return;
     startingRecordingRef.current = true;
+    setRequestingMic(true);
     cursorPosRef.current = props.textareaRef.current?.selectionStart ?? draftRef.current.length;
     setVoiceError(null);
     setCapturedBlob(null);
@@ -257,7 +332,7 @@ export function ChatComposer(props: ChatComposerProps) {
     haptics.light();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!mountedRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
+      if (!mountedRef.current || cancelledRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = stream;
       const preferredMime = getSupportedMimeType();
       let rec: MediaRecorder;
@@ -276,11 +351,21 @@ export function ChatComposer(props: ChatComposerProps) {
       };
 
       rec.onerror = () => {
-        if (chunksRef.current.length > 0) {
-          const fallbackBlob = new Blob(chunksRef.current, { type: mimeTypeRef.current || rec.mimeType || "audio/webm" });
+        cancelledRef.current = true;
+        manualStopRef.current = false;
+        const fallbackBlob = chunksRef.current.length > 0
+          ? new Blob(chunksRef.current, { type: mimeTypeRef.current || rec.mimeType || "audio/webm" })
+          : null;
+        chunksRef.current = [];
+        if (fallbackBlob && fallbackBlob.size >= 64) {
           setCapturedBlob(fallbackBlob);
+          setVoiceError("Recording failed — tap Transcribe to keep what was captured, or Discard to try again.");
+        } else {
+          setCapturedBlob(null);
+          setVoiceError("Recording failed. Check your microphone and try again.");
         }
         setRecording(false);
+        setRecordingTime(0);
         cleanupAudioHardware();
       };
 
@@ -338,13 +423,20 @@ export function ChatComposer(props: ChatComposerProps) {
       } catch { /* visual level optional */ }
     } catch {
       cleanupAudioHardware();
-      setVoiceError("Microphone access is off. You can still type.");
-    } finally { startingRecordingRef.current = false; }
+      if (!cancelledRef.current) setVoiceError("Microphone access is off. You can still type.");
+    } finally {
+      startingRecordingRef.current = false;
+      if (mountedRef.current) setRequestingMic(false);
+    }
   };
 
   const cancelRecording = () => {
     cancelledRef.current = true;
     manualStopRef.current = false;
+    transcribeAbortRef.current?.abort();
+    transcribeAbortRef.current = null;
+    setTranscribing(false);
+    setRequestingMic(false);
     setCapturedBlob(null);
     setVoiceError(null);
     try {
@@ -404,7 +496,7 @@ export function ChatComposer(props: ChatComposerProps) {
     fileRef.current?.click();
   };
 
-  const showVoiceBar = recording || transcribing || Boolean(capturedBlob);
+  const showVoiceBar = recording || transcribing || requestingMic || Boolean(capturedBlob);
 
   return (
     <div>
@@ -451,11 +543,17 @@ export function ChatComposer(props: ChatComposerProps) {
                 <button
                   type="button"
                   onClick={() => removeAttachmentAt(i)}
-                  aria-label={`Remove image ${i + 1}`}
-                  className="cursor-pointer transition-transform hover:scale-105 active:scale-95"
-                  style={{ position: "absolute", top: -6, right: -6, width: 22, height: 22, borderRadius: "50%", backgroundColor: "#1A1208", border: "2px solid #F5EFE6", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 1px 4px rgba(0,0,0,0.2)" }}
+                  aria-label={`Remove image ${i + 1} of ${attachments.length}`}
+                  className="cursor-pointer group"
+                  style={{ position: "absolute", top: -6, right: -6, width: 44, height: 44, background: "transparent", border: "none", padding: 0, display: "flex", alignItems: "flex-start", justifyContent: "flex-end" }}
                 >
-                  <X size={11} strokeWidth={2.5} />
+                  <span
+                    aria-hidden="true"
+                    className="transition-transform group-hover:scale-105 group-active:scale-95"
+                    style={{ width: 22, height: 22, borderRadius: "50%", backgroundColor: "#1A1208", border: "2px solid #F5EFE6", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 1px 4px rgba(0,0,0,0.2)" }}
+                  >
+                    <X size={11} strokeWidth={2.5} />
+                  </span>
                 </button>
               </div>
             ))}
@@ -503,7 +601,7 @@ export function ChatComposer(props: ChatComposerProps) {
               style={{ overflow: "hidden" }}
             >
               <div
-                className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl"
+                className="flex items-center gap-2 pl-2.5 pr-0 rounded-xl"
                 style={{
                   backgroundColor: "#F5EFE6",
                   borderLeft: "2.5px solid #C8522A",
@@ -518,8 +616,8 @@ export function ChatComposer(props: ChatComposerProps) {
                     type="button"
                     onClick={props.onClearRefine}
                     aria-label="Clear refinement reference"
-                    className="cursor-pointer shrink-0 rounded-full p-1 hover:bg-black/5"
-                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", display: "flex" }}
+                    className="cursor-pointer shrink-0 rounded-full hover:bg-black/5 flex items-center justify-center"
+                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", width: 44, height: 44, padding: 0 }}
                   >
                     <X size={13} />
                   </button>
@@ -537,7 +635,7 @@ export function ChatComposer(props: ChatComposerProps) {
               style={{ overflow: "hidden" }}
             >
               <div
-                className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl"
+                className="flex items-center gap-2 pl-2.5 pr-0 rounded-xl"
                 style={{
                   backgroundColor: "#F5EFE6",
                   borderLeft: "2.5px solid #C8522A",
@@ -562,8 +660,8 @@ export function ChatComposer(props: ChatComposerProps) {
                     type="button"
                     onClick={props.onClearQuote}
                     aria-label="Clear quoted reply"
-                    className="cursor-pointer shrink-0 rounded-full p-1 hover:bg-black/5"
-                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", display: "flex" }}
+                    className="cursor-pointer shrink-0 rounded-full hover:bg-black/5 flex items-center justify-center"
+                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", width: 44, height: 44, padding: 0 }}
                   >
                     <X size={13} />
                   </button>
@@ -629,14 +727,22 @@ export function ChatComposer(props: ChatComposerProps) {
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.14 }}
               className="flex items-center gap-2.5 pt-1.5 px-1"
-              role="status"
-              aria-live="polite"
             >
+            <span className="sr-only" role="status" aria-live="polite">
+              {transcribing ? "Transcribing audio" : requestingMic ? "Starting microphone" : recording ? "Recording audio" : "Audio clip ready"}
+            </span>
             {transcribing ? (
               <div className="flex items-center gap-2 flex-1">
                 <span className="w-4 h-4 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
                 <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.65)" }}>
                   Transcribing audio…
+                </span>
+              </div>
+            ) : requestingMic ? (
+              <div className="flex items-center gap-2 flex-1">
+                <span className="w-4 h-4 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.65)" }}>
+                  Starting microphone…
                 </span>
               </div>
             ) : recording ? (
@@ -674,11 +780,11 @@ export function ChatComposer(props: ChatComposerProps) {
                 Audio clip ready
               </span>
             )}
-            <button type="button" onClick={cancelRecording} disabled={transcribing} className="cursor-pointer transition-colors hover:bg-[#F5EFE6]" style={{ height: 38, padding: "0 13px", borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", opacity: transcribing ? 0.5 : 1 }}>
-              Discard
+            <button type="button" onClick={cancelRecording} className="cursor-pointer transition-colors hover:bg-[#F5EFE6]" style={{ height: 44, padding: "0 13px", borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
+              {transcribing || requestingMic ? "Cancel" : "Discard"}
             </button>
-            {!transcribing && (
-              <button type="button" onClick={transcribeRecording} className="cursor-pointer flex items-center gap-1.5 transition-transform active:scale-95" style={{ height: 38, padding: "0 15px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>
+            {!transcribing && !requestingMic && (
+              <button type="button" onClick={transcribeRecording} className="cursor-pointer flex items-center gap-1.5 transition-transform active:scale-95" style={{ height: 44, padding: "0 15px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>
                 {recording && <Square size={11} fill="#fff" />}
                 Transcribe
               </button>
@@ -712,7 +818,7 @@ export function ChatComposer(props: ChatComposerProps) {
               aria-label="Attach up to 10 images"
               title="Attach images (up to 10)"
               className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
-              style={{ width: 40, height: 40, border: "none", background: "none", color: attachments.length > 0 ? "#C8522A" : "rgba(26,18,8,0.62)" }}
+              style={{ width: 44, height: 44, border: "none", background: "none", color: attachments.length > 0 ? "#C8522A" : "rgba(26,18,8,0.62)" }}
             >
               <ImagePlus size={19} />
             </button>
@@ -722,7 +828,7 @@ export function ChatComposer(props: ChatComposerProps) {
               aria-label="Record voice"
               title="Voice note"
               className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
-              style={{ width: 40, height: 40, border: "none", background: "none", color: "rgba(26,18,8,0.62)" }}
+              style={{ width: 44, height: 44, border: "none", background: "none", color: "rgba(26,18,8,0.62)" }}
             >
               <Mic size={19} />
             </button>
@@ -737,7 +843,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 aria-label="Stop generating"
                 title="Stop generating"
                 className="cursor-pointer flex items-center justify-center transition-all active:scale-95 hover:opacity-90"
-                style={{ width: 40, height: 40, borderRadius: 20, border: "none", backgroundColor: "#1A1208", color: "#fff" }}
+                style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: "#1A1208", color: "#fff" }}
               >
                 <Square size={14} fill="#fff" />
               </button>
@@ -749,7 +855,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 aria-label="Send message"
                 title="Send"
                 className={canSend ? "cursor-pointer flex items-center justify-center transition-all active:scale-95 hover:opacity-95" : "cursor-default flex items-center justify-center transition-all"}
-                style={{ width: 40, height: 40, borderRadius: 20, border: "none", backgroundColor: canSend ? "#A8401C" : "#E8E0D4", color: "#fff", opacity: canSend ? 1 : 0.6 }}
+                style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: canSend ? "#A8401C" : "#E8E0D4", color: "#fff", opacity: canSend ? 1 : 0.6 }}
               >
                 <Send size={17} />
               </button>
@@ -775,6 +881,8 @@ export function ChatComposer(props: ChatComposerProps) {
         {lightbox !== null && attachments[lightbox] && (
           <motion.div
             key="composer-lightbox"
+            ref={lightboxRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label={`Image ${lightbox + 1} of ${attachments.length}`}
@@ -783,12 +891,7 @@ export function ChatComposer(props: ChatComposerProps) {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             style={{ position: "fixed", inset: 0, backgroundColor: "rgba(26,18,8,0.7)", zIndex: 90, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
-            onClick={() => { setLightbox(null); lightboxReturnRef.current?.focus(); }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") { setLightbox(null); lightboxReturnRef.current?.focus(); }
-              if (e.key === "ArrowRight" && lightbox < attachments.length - 1) setLightbox(lightbox + 1);
-              if (e.key === "ArrowLeft" && lightbox > 0) setLightbox(lightbox - 1);
-            }}
+            onClick={() => setLightbox(null)}
           >
             <motion.div
               initial={{ opacity: 0, scale: 0.95 }}
@@ -800,9 +903,9 @@ export function ChatComposer(props: ChatComposerProps) {
             >
               <img src={attachments[lightbox].preview} alt={`Attached image ${lightbox + 1}`} style={{ maxWidth: "100%", maxHeight: "65vh", objectFit: "contain", borderRadius: 12 }} />
               <div className="flex items-center justify-between mt-2">
-                <button type="button" disabled={lightbox === 0} onClick={() => setLightbox(lightbox - 1)} aria-label="Previous image" className="cursor-pointer" style={{ width: 42, height: 42, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === 0 ? "#F5EFE6" : "#fff", opacity: lightbox === 0 ? 0.4 : 1 }}>‹</button>
+                <button type="button" disabled={lightbox === 0} onClick={() => setLightbox(lightbox - 1)} aria-label="Previous image" className="cursor-pointer" style={{ width: 44, height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === 0 ? "#F5EFE6" : "#fff", opacity: lightbox === 0 ? 0.4 : 1 }}>‹</button>
                 <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.6)" }}>Image {lightbox + 1} of {attachments.length}</span>
-                <button type="button" disabled={lightbox === attachments.length - 1} onClick={() => setLightbox(lightbox + 1)} aria-label="Next image" className="cursor-pointer" style={{ width: 42, height: 42, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === attachments.length - 1 ? "#F5EFE6" : "#fff", opacity: lightbox === attachments.length - 1 ? 0.4 : 1 }}>›</button>
+                <button type="button" disabled={lightbox === attachments.length - 1} onClick={() => setLightbox(lightbox + 1)} aria-label="Next image" className="cursor-pointer" style={{ width: 44, height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: lightbox === attachments.length - 1 ? "#F5EFE6" : "#fff", opacity: lightbox === attachments.length - 1 ? 0.4 : 1 }}>›</button>
               </div>
               <div className="flex gap-2 mt-2">
                 <button
@@ -814,7 +917,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 >
                   <Trash2 size={15} /> Remove
                 </button>
-                <button type="button" onClick={() => { setLightbox(null); lightboxReturnRef.current?.focus(); }} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Close</button>
+                <button type="button" onClick={() => setLightbox(null)} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>Close</button>
               </div>
             </motion.div>
           </motion.div>

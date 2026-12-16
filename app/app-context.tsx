@@ -24,6 +24,7 @@ import {
 } from "../services/dbService";
 import {
   checkWellbeing,
+  clearLocalData,
   clearWellbeingTrigger,
   dismissWellbeingCheckIn,
   triggerWellbeingCheckIn,
@@ -41,6 +42,9 @@ const DEFAULT_APP_SETTINGS: AppSettingsWire = {
   threadCount: 0,
 };
 
+const SETTINGS_LOAD_ERROR_COPY = "Couldn't load settings — showing defaults";
+const SETTINGS_REFRESH_ERROR_COPY = "Couldn't refresh settings. Try again.";
+
 interface AppContextValue {
   authUser: AuthUser | null;
   authLoading: boolean;
@@ -48,12 +52,15 @@ interface AppContextValue {
   userProfile: UserStyleProfile | null;
   appSettings: AppSettingsWire;
   settingsError: string | null;
-  refreshAppSettings: () => Promise<void>;
+  settingsLoaded: boolean;
+  settingsLoadError: string | null;
+  refreshAppSettings: () => Promise<boolean>;
   saveAppSettings: (
     patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   saveUserProfile: (profile: UserStyleProfile) => Promise<void>;
   applyLearnedProfile: (profile: UserStyleProfile) => void;
+  resetLearnedVoiceSamples: () => void;
   signOut: () => Promise<void>;
   wellbeingCheckIn: WellbeingState | null;
   runWellbeingCheck: () => void;
@@ -102,6 +109,110 @@ const mapDbProfileToUserProfile = (profile: Record<string, unknown>): UserStyleP
   updatedAt: profile.updated_at ? new Date(profile.updated_at as string).getTime() : undefined,
 });
 
+const readCachedProfile = (uid: string): UserStyleProfile | null => {
+  try {
+    const raw = localStorage.getItem(`userStyleProfile_${uid}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as UserStyleProfile;
+  } catch {
+    return null;
+  }
+};
+
+const cacheProfile = (uid: string, profile: UserStyleProfile): void => {
+  try {
+    localStorage.setItem(`userStyleProfile_${uid}`, JSON.stringify(profile));
+  } catch {
+    // Quota exceeded or storage unavailable — DB copy is the source of truth.
+  }
+};
+
+/**
+ * Remove user-scoped local data when signing out or switching accounts so a
+ * shared device does not leak the previous account's profile, drafts, or data.
+ */
+const clearUserLocalData = (uid: string): void => {
+  if (!uid) return;
+  try { clearUserSessionState(uid); } catch { /* ignore */ }
+  try { clearLocalData(uid); } catch { /* ignore */ }
+  try {
+    localStorage.removeItem(`userStyleProfile_${uid}`);
+    localStorage.removeItem(`therapist_${uid}_messages`);
+    localStorage.removeItem(`therapist_${uid}_notes`);
+    localStorage.removeItem(`therapist_${uid}_interaction_id`);
+    // Legacy unscoped feedback/session/wellbeing keys could be migrated into
+    // the next account by feedbackService, so clear them too.
+    localStorage.removeItem("therizzbot_feedback");
+    localStorage.removeItem("therizzbot_sessions");
+    localStorage.removeItem("therizzbot_wellbeing");
+  } catch { /* ignore */ }
+  try {
+    const pendingKey = "rizzbot_pending_sessions";
+    const raw = localStorage.getItem(pendingKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const remaining = parsed.filter((entry) => entry?.firebaseUid !== uid);
+        if (remaining.length === 0) localStorage.removeItem(pendingKey);
+        else if (remaining.length !== parsed.length) localStorage.setItem(pendingKey, JSON.stringify(remaining));
+      }
+    }
+  } catch { /* ignore */ }
+  try { sessionStorage.removeItem("quick_screenshots"); } catch { /* ignore */ }
+};
+
+const keepNonEmpty = (incoming: string[] | undefined, existing: string[] | undefined): string[] =>
+  Array.isArray(incoming) && incoming.length > 0 ? incoming : existing ?? [];
+
+/**
+ * Passive voice learning only owns style/cadence/learnedSample fields. The
+ * server response explicitly returns empty manual fields (rawSamples,
+ * signaturePatterns), so preserve client-side manual data unless the incoming
+ * profile has a non-empty replacement.
+ */
+const mergeLearnedProfile = (prev: UserStyleProfile | null, incoming: UserStyleProfile): UserStyleProfile => {
+  if (!prev) {
+    const learnedSamples = Array.isArray(incoming.learnedSamples) ? incoming.learnedSamples : [];
+    return {
+      ...incoming,
+      signaturePatterns: Array.isArray(incoming.signaturePatterns) ? incoming.signaturePatterns : [],
+      rawSamples: Array.isArray(incoming.rawSamples) ? incoming.rawSamples : [],
+      learnedSamples,
+      sampleCount: typeof incoming.sampleCount === "number" ? incoming.sampleCount : learnedSamples.length,
+      updatedAt: incoming.updatedAt ?? Date.now(),
+    };
+  }
+  const learnedSamples = Array.isArray(incoming.learnedSamples)
+    ? incoming.learnedSamples
+    : prev.learnedSamples ?? [];
+  const sampleCount = typeof incoming.sampleCount === "number"
+    ? incoming.sampleCount
+    : Array.isArray(incoming.learnedSamples)
+      ? learnedSamples.length
+      : prev.sampleCount ?? learnedSamples.length;
+  return {
+    ...prev,
+    emojiUsage: incoming.emojiUsage ?? prev.emojiUsage,
+    capitalization: incoming.capitalization ?? prev.capitalization,
+    punctuation: incoming.punctuation ?? prev.punctuation,
+    averageLength: incoming.averageLength ?? prev.averageLength,
+    slangLevel: incoming.slangLevel ?? prev.slangLevel,
+    preferredTone: incoming.preferredTone ?? prev.preferredTone,
+    energy: incoming.energy ?? prev.energy,
+    responseSpeed: incoming.responseSpeed ?? prev.responseSpeed,
+    flirtLevel: incoming.flirtLevel ?? prev.flirtLevel,
+    humorStyle: incoming.humorStyle ?? prev.humorStyle,
+    aiSummary: incoming.aiSummary || prev.aiSummary,
+    favoriteEmojis: keepNonEmpty(incoming.favoriteEmojis, prev.favoriteEmojis),
+    signaturePatterns: keepNonEmpty(incoming.signaturePatterns, prev.signaturePatterns),
+    rawSamples: keepNonEmpty(incoming.rawSamples, prev.rawSamples),
+    learnedSamples,
+    cadenceNotes: incoming.cadenceNotes || prev.cadenceNotes,
+    sampleCount,
+    updatedAt: incoming.updatedAt ?? Date.now(),
+  };
+};
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -110,6 +221,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const settingsSaveQueue = useRef<Promise<void>>(Promise.resolve());
   const settingsSaveRevision = useRef(0);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [appSettings, setAppSettings] = useState<AppSettingsWire>(() => {
     try {
       const h = localStorage.getItem("rizzbot_haptics");
@@ -120,33 +233,112 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   });
   const [wellbeingCheckIn, setWellbeingCheckIn] = useState<WellbeingState | null>(null);
 
-  const syncHapticsCache = (enabled: boolean) => {
+  const appSettingsRef = useRef(appSettings);
+  const confirmedSettingsRef = useRef(appSettings);
+  const userProfileRef = useRef<UserStyleProfile | null>(null);
+  const activeUidRef = useRef<string | null>(null);
+  const settingsLoadedRef = useRef(false);
+  const settingsEpochRef = useRef(0);
+  const settingsErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const syncHapticsCache = useCallback((enabled: boolean) => {
     try { localStorage.setItem("rizzbot_haptics", enabled ? "on" : "off"); } catch { /* ignore */ }
-  };
+  }, []);
+
+  const clearSettingsErrorTimer = useCallback(() => {
+    if (settingsErrorTimerRef.current !== null) {
+      clearTimeout(settingsErrorTimerRef.current);
+      settingsErrorTimerRef.current = null;
+    }
+  }, []);
+
+  const clearSettingsError = useCallback(() => {
+    clearSettingsErrorTimer();
+    setSettingsError(null);
+  }, [clearSettingsErrorTimer]);
+
+  const showSettingsError = useCallback((message: string) => {
+    clearSettingsErrorTimer();
+    setSettingsError(message);
+    settingsErrorTimerRef.current = setTimeout(() => {
+      setSettingsError(null);
+      settingsErrorTimerRef.current = null;
+    }, 5000);
+  }, [clearSettingsErrorTimer]);
+
+  const applyServerSettings = useCallback((next: AppSettingsWire) => {
+    appSettingsRef.current = next;
+    confirmedSettingsRef.current = next;
+    setAppSettings(next);
+    syncHapticsCache(next.hapticsEnabled);
+  }, [syncHapticsCache]);
+
+  const fetchAndApplySettings = useCallback(async (uid: string, epoch: number): Promise<boolean> => {
+    try {
+      const next = await getAppSettings();
+      if (settingsEpochRef.current !== epoch || getCurrentUser()?.uid !== uid) return false;
+      applyServerSettings(next);
+      settingsLoadedRef.current = true;
+      setSettingsLoaded(true);
+      setSettingsLoadError(null);
+      clearSettingsError();
+      return true;
+    } catch {
+      if (settingsEpochRef.current !== epoch || getCurrentUser()?.uid !== uid) return false;
+      if (!settingsLoadedRef.current) {
+        setSettingsLoadError(SETTINGS_LOAD_ERROR_COPY);
+      } else {
+        showSettingsError(SETTINGS_REFRESH_ERROR_COPY);
+      }
+      return false;
+    }
+  }, [applyServerSettings, clearSettingsError, showSettingsError]);
 
   useEffect(() => {
     const unsubscribe = onAuthChange((user) => {
+      const prevUid = activeUidRef.current;
+      const nextUid = user?.uid ?? null;
+      const accountChanged = Boolean(prevUid && nextUid && prevUid !== nextUid);
+      const signedOut = !nextUid;
+      if (prevUid && (!nextUid || prevUid !== nextUid)) {
+        clearUserLocalData(prevUid);
+      }
+      if ((signedOut || accountChanged) && prevUid !== nextUid) {
+        syncHapticsCache(DEFAULT_APP_SETTINGS.hapticsEnabled);
+      }
+      activeUidRef.current = nextUid;
       revokeCachedMediaUrls();
+      settingsEpochRef.current++;
       settingsSaveRevision.current++;
-      setSettingsError(null);
+      clearSettingsError();
+      settingsLoadedRef.current = false;
+      setSettingsLoaded(false);
+      setSettingsLoadError(null);
       setUserId(null);
+      userProfileRef.current = null;
       setUserProfile(null);
+      appSettingsRef.current = DEFAULT_APP_SETTINGS;
+      confirmedSettingsRef.current = DEFAULT_APP_SETTINGS;
       setAppSettings(DEFAULT_APP_SETTINGS);
+      setWellbeingCheckIn(null);
       setAuthUser(user);
       setAuthLoading(false);
-      if (!user) {
-        setUserId(null);
-        setUserProfile(null);
-        setAppSettings(DEFAULT_APP_SETTINGS);
-        setWellbeingCheckIn(null);
-      }
     });
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      unsubscribe();
+      clearSettingsErrorTimer();
+    };
+  }, [clearSettingsError, clearSettingsErrorTimer, syncHapticsCache]);
 
   useEffect(() => {
     if (!authUser) return;
     let alive = true;
+    const uid = authUser.uid;
+    const epoch = settingsEpochRef.current;
+
+    // Load settings independently of the user/profile sync so an offline DB
+    // failure still surfaces the settings load error/retry path.
+    void fetchAndApplySettings(uid, epoch);
 
     const sync = async () => {
       try {
@@ -162,39 +354,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         // Retry any sessions that failed to save offline
         void flushPendingSessions().catch(() => {});
 
-        void getAppSettings()
-          .then((s) => {
-            if (!alive) return;
-            setAppSettings(s);
-            syncHapticsCache(s.hapticsEnabled);
-          })
-          .catch(() => {});
-
         const profile = await getStyleProfile(user.id);
         if (!alive) return;
         if (profile) {
-          setUserProfile(mapDbProfileToUserProfile(profile as unknown as Record<string, unknown>));
+          const mapped = mapDbProfileToUserProfile(profile as unknown as Record<string, unknown>);
+          userProfileRef.current = mapped;
+          setUserProfile(mapped);
+          cacheProfile(uid, mapped);
         } else {
-          const local = localStorage.getItem(`userStyleProfile_${authUser.uid}`);
-          if (local) {
-            try {
-              setUserProfile(JSON.parse(local) as UserStyleProfile);
-            } catch {
-              setUserProfile(null);
-            }
-          }
+          const local = readCachedProfile(uid);
+          userProfileRef.current = local;
+          setUserProfile(local);
         }
         logScreenView("chat");
       } catch {
+        if (!alive) return;
         // DB sync failed (offline/error) — fall back to the cached local profile
-        const local = localStorage.getItem(`userStyleProfile_${authUser.uid}`);
-        if (local) {
-          try {
-            setUserProfile(JSON.parse(local) as UserStyleProfile);
-          } catch {
-            setUserProfile(null);
-          }
-        }
+        const local = readCachedProfile(uid);
+        userProfileRef.current = local;
+        setUserProfile(local);
       }
     };
 
@@ -202,7 +380,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       alive = false;
     };
-  }, [authUser]);
+  }, [authUser, fetchAndApplySettings]);
 
   useEffect(() => {
     const flush = () => { void flushPendingSessions().catch(() => {}); };
@@ -227,7 +405,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const saveUserProfile = useCallback(
     async (profile: UserStyleProfile) => {
       if (!userId) throw new Error("Your account is still loading. Try again in a moment.");
-      if (getCurrentUser()?.uid !== authUser?.uid) throw new Error("account_changed");
+      const uid = authUser?.uid;
+      if (!uid || getCurrentUser()?.uid !== uid) throw new Error("account_changed");
       await saveStyleProfile({
         user_id: userId,
         emoji_usage: profile.emojiUsage,
@@ -248,11 +427,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         cadence_notes: profile.cadenceNotes ?? '',
         sample_count: profile.sampleCount ?? 0,
       });
-      try {
-        localStorage.setItem(`userStyleProfile_${authUser?.uid || "anon"}`, JSON.stringify(profile));
-      } catch {
-        // Quota exceeded — DB copy is the source of truth
-      }
+      userProfileRef.current = profile;
+      cacheProfile(uid, profile);
       setUserProfile(profile);
     },
     [userId, authUser?.uid]
@@ -260,31 +436,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const applyLearnedProfile = useCallback(
     (profile: UserStyleProfile) => {
-      if (getCurrentUser()?.uid !== authUser?.uid) return;
-      setUserProfile((prev) => {
-        const merged: UserStyleProfile = {
-          ...(prev || profile),
-          ...profile,
-        };
-        try {
-          localStorage.setItem(`userStyleProfile_${authUser?.uid || "anon"}`, JSON.stringify(merged));
-        } catch {
-          // Ignore quota errors
-        }
-        return merged;
-      });
+      const uid = authUser?.uid;
+      if (!uid || getCurrentUser()?.uid !== uid) return;
+      const prev = userProfileRef.current ?? readCachedProfile(uid);
+      const merged = mergeLearnedProfile(prev, profile);
+      userProfileRef.current = merged;
+      cacheProfile(uid, merged);
+      setUserProfile(merged);
     },
     [authUser?.uid]
   );
 
+  const resetLearnedVoiceSamples = useCallback(() => {
+    const uid = authUser?.uid;
+    if (!uid || getCurrentUser()?.uid !== uid) return;
+    const prev = userProfileRef.current ?? readCachedProfile(uid);
+    if (!prev) return;
+    const next: UserStyleProfile = {
+      ...prev,
+      learnedSamples: [],
+      cadenceNotes: undefined,
+      sampleCount: 0,
+      updatedAt: Date.now(),
+    };
+    userProfileRef.current = next;
+    cacheProfile(uid, next);
+    setUserProfile(next);
+  }, [authUser?.uid]);
+
   const signOut = useCallback(async () => {
     const uid = authUser?.uid;
     await signOutUser();
+    if (uid) {
+      clearUserLocalData(uid);
+      clearUserSessionState(uid);
+    }
+    activeUidRef.current = null;
+    settingsEpochRef.current++;
+    settingsSaveRevision.current++;
+    syncHapticsCache(DEFAULT_APP_SETTINGS.hapticsEnabled);
+    clearSettingsError();
+    settingsLoadedRef.current = false;
+    setSettingsLoaded(false);
+    setSettingsLoadError(null);
     setUserId(null);
+    userProfileRef.current = null;
     setUserProfile(null);
+    appSettingsRef.current = DEFAULT_APP_SETTINGS;
+    confirmedSettingsRef.current = DEFAULT_APP_SETTINGS;
+    setAppSettings(DEFAULT_APP_SETTINGS);
     setWellbeingCheckIn(null);
-    if (uid) clearUserSessionState(uid);
-  }, [authUser]);
+  }, [authUser, clearSettingsError, syncHapticsCache]);
 
   const dismissWellbeing = useCallback(() => {
     if (!authUser) return;
@@ -293,48 +495,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [authUser]);
 
   const refreshAppSettings = useCallback(async () => {
-    if (!authUser) return;
-    try {
-      const next = await getAppSettings();
-      setAppSettings(next);
-      syncHapticsCache(next.hapticsEnabled);
-    } catch { /* ignore */ }
-  }, [authUser]);
+    if (!authUser) return false;
+    return fetchAndApplySettings(authUser.uid, settingsEpochRef.current);
+  }, [authUser, fetchAndApplySettings]);
 
   const saveAppSettings = useCallback(
-    async (patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>) => {
-      setAppSettings((prev) => {
-        const merged = { ...prev, ...patch };
-        if (typeof patch.hapticsEnabled === "boolean") syncHapticsCache(patch.hapticsEnabled);
-        return merged;
-      });
-      if (!authUser) return;
+    async (
+      patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
+    ): Promise<boolean> => {
+      if (!authUser) return false;
       const uid = authUser.uid;
+      const optimistic = { ...appSettingsRef.current, ...patch };
+      appSettingsRef.current = optimistic;
+      setAppSettings(optimistic);
+      if (typeof patch.hapticsEnabled === "boolean") syncHapticsCache(patch.hapticsEnabled);
       const revision = ++settingsSaveRevision.current;
-      const previous = appSettings;
-      setSettingsError(null);
-      const save = async () => {
-        if (getCurrentUser()?.uid !== uid) return;
+      clearSettingsError();
+      const save = async (): Promise<boolean> => {
+        if (getCurrentUser()?.uid !== uid) return false;
         try {
           const saved = await updateAppSettings(patch);
           if (settingsSaveRevision.current === revision && getCurrentUser()?.uid === uid) {
-            setAppSettings(saved);
-            syncHapticsCache(saved.hapticsEnabled);
+            applyServerSettings(saved);
+            settingsLoadedRef.current = true;
+            setSettingsLoaded(true);
+            setSettingsLoadError(null);
+            clearSettingsError();
           }
+          return true;
         } catch {
-          if (settingsSaveRevision.current !== revision || getCurrentUser()?.uid !== uid) return;
-          setSettingsError("Couldn’t save that setting. Try again.");
-          const restored = await getAppSettings().catch(() => previous);
+          if (settingsSaveRevision.current !== revision || getCurrentUser()?.uid !== uid) return false;
+          showSettingsError("Couldn’t save that setting. Try again.");
+          let restored: AppSettingsWire | null = null;
+          try { restored = await getAppSettings(); } catch { restored = null; }
           if (settingsSaveRevision.current === revision && getCurrentUser()?.uid === uid) {
-            setAppSettings(restored);
-            syncHapticsCache(restored.hapticsEnabled);
+            if (restored) {
+              applyServerSettings(restored);
+              settingsLoadedRef.current = true;
+              setSettingsLoaded(true);
+              setSettingsLoadError(null);
+            } else {
+              applyServerSettings(confirmedSettingsRef.current);
+            }
           }
+          return false;
         }
       };
-      settingsSaveQueue.current = settingsSaveQueue.current.then(save, save);
-      await settingsSaveQueue.current;
+      const queued = settingsSaveQueue.current.then(save, save);
+      settingsSaveQueue.current = queued.then(() => undefined, () => undefined);
+      return queued;
     },
-    [authUser, appSettings]
+    [authUser, applyServerSettings, clearSettingsError, showSettingsError, syncHapticsCache]
   );
 
   const dismissWellbeingForDay = useCallback(() => {
@@ -351,10 +562,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       userProfile,
       appSettings,
       settingsError,
+      settingsLoaded,
+      settingsLoadError,
       refreshAppSettings,
       saveAppSettings,
       saveUserProfile,
       applyLearnedProfile,
+      resetLearnedVoiceSamples,
       signOut,
       wellbeingCheckIn,
       runWellbeingCheck,
@@ -368,10 +582,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       userProfile,
       appSettings,
       settingsError,
+      settingsLoaded,
+      settingsLoadError,
       refreshAppSettings,
       saveAppSettings,
       saveUserProfile,
       applyLearnedProfile,
+      resetLearnedVoiceSamples,
       signOut,
       wellbeingCheckIn,
       runWellbeingCheck,

@@ -8,17 +8,22 @@ import {
   RECORD_FEEDBACK_TOOL,
   THINK_DEEPER_TOOL,
   UPDATE_LEDGER_TOOL,
+  applyLedgerPatch,
   buildConversationalMessages,
   buildDraftUserData,
   buildRevisionUserData,
   estimateTokens,
+  finalizeRevisionVariations,
   formatContinuationStart,
+  hasLedgerPatchChanges,
+  resolveRevisionSource,
   sanitizeRelationshipStage,
   summarizeCardForContext,
   validateLedgerPatchArgs,
   validateRevisionCard,
   validateThinkDeeperArgs,
   type LedgerEntryWire,
+  type LedgerPatch,
   type ReplyQuoteWire,
   type ThinkTier,
 } from "../../lib/chatEngine";
@@ -84,12 +89,88 @@ function errJson(code: string, message: string, status: number, cors: Record<str
   return new Response(JSON.stringify({ error: code, message }), { status, headers: cors });
 }
 
-const BACKGROUND_DRAFT_CUE = `[INTERNAL: Reply options are generating independently from this conversation. Add one useful observation or a focused question only if it would help the user now. Otherwise return an empty response. Do not repeat your previous message, invent draft contents, announce completion, describe progress, or fill the wait with chatter. The user can keep chatting and the options will arrive separately.]`;
-
 const VALID_REV_DEPTHS = new Set(["minimal", "medium", "high", "xhigh"]);
 
-/** Explicit user memory requests that must never silently fail. */
-export const EXPLICIT_MEMORY_RE = /remember|don't forget|dont forget|do not forget|call me |my name is|note (it |this )?down|save (it|this|that)|keep in mind|for future reference|don't forget|memorise|memorize/i;
+interface QuoteCardMatch {
+  tone?: string;
+  optionIndex?: number;
+  bubbleIndex?: number;
+}
+
+/** Match a quoted reply's text to the exact deck/revision option bubble it came from. */
+function matchQuoteToCard(card: any, quotedText: string): QuoteCardMatch | null {
+  const target = String(quotedText || "").trim();
+  if (!card || typeof card !== "object" || !target) return null;
+  const matchesText = (candidate: unknown) => {
+    const c = typeof candidate === "string" ? candidate.trim() : "";
+    if (!c) return false;
+    if (c === target) return true;
+    // Clients cap quoted text at 400 chars, so allow a long-bubble prefix match.
+    return target.length >= 20 && (c.startsWith(target) || target.startsWith(c));
+  };
+  const bubblesForOption = (opt: any): string[] => {
+    if (Array.isArray(opt?.bubbles) && opt.bubbles.length) {
+      return opt.bubbles.map((b: any) => (typeof b?.text === "string" ? b.text : "")).filter((t: string) => t.trim());
+    }
+    if (Array.isArray(opt?.replies) && opt.replies.length) {
+      return opt.replies.map((r: any) => (typeof r?.reply === "string" ? r.reply : "")).filter((t: string) => t.trim());
+    }
+    if (typeof opt?.text === "string" && opt.text.trim()) {
+      return opt.text.split("\n").filter((line: string) => line.trim());
+    }
+    return [];
+  };
+  const sug = (card as any).suggestions;
+  if (sug && typeof sug === "object") {
+    for (const tone of Object.keys(sug)) {
+      const list = (sug as any)[tone];
+      if (!Array.isArray(list)) continue;
+      for (let optionIndex = 0; optionIndex < list.length; optionIndex++) {
+        const bubbles = bubblesForOption(list[optionIndex]);
+        for (let bubbleIndex = 0; bubbleIndex < bubbles.length; bubbleIndex++) {
+          if (matchesText(bubbles[bubbleIndex])) return { tone, optionIndex, bubbleIndex };
+        }
+        if (bubbles.length && matchesText(bubbles.join("\n"))) return { tone, optionIndex };
+      }
+    }
+  }
+  if (Array.isArray((card as any).variations)) {
+    const variations = (card as any).variations;
+    for (let optionIndex = 0; optionIndex < variations.length; optionIndex++) {
+      const bubbles = (Array.isArray(variations[optionIndex]?.bubbles) ? variations[optionIndex].bubbles : [])
+        .map((b: any) => (typeof b?.text === "string" ? b.text : ""))
+        .filter((t: string) => t.trim());
+      const tone = typeof (card as any).sourceTone === "string" ? (card as any).sourceTone : undefined;
+      for (let bubbleIndex = 0; bubbleIndex < bubbles.length; bubbleIndex++) {
+        if (matchesText(bubbles[bubbleIndex])) return { tone, optionIndex, bubbleIndex };
+      }
+      if (bubbles.length && matchesText(bubbles.join("\n"))) return { tone, optionIndex };
+    }
+  }
+  return null;
+}
+
+/** Detect a short tool-narration preamble (e.g. "locking that in") that is not a real final answer. */
+function isShortToolPreamble(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length >= 120) return false;
+  if (trimmed.includes("?")) return false;
+  const lower = trimmed.toLowerCase().replace(/[’]/g, "'").replace(/\s+/g, " ");
+  const bare = lower.replace(/[\s.!,—–-]+$/g, "");
+  if (/^(?:got it|ok|okay|sure|sure thing|alright|all set|understood|on it|done|noted|no problem|will do|happy to help|one sec|one second|one moment|just a sec|just a second|just a moment|hold on|give me a (?:sec|second|moment)|working on it)$/.test(bare)) {
+    // A bare "noted" is a complete short acknowledgement (and a valid final reply); only continue
+    // when the model is narrating a tool action it is about to finish.
+    return bare !== "noted";
+  }
+  const ack = "(?:(?:got it|ok|okay|sure|alright|understood|noted|done)[.!,—–\\-\\s]+)?";
+  const lead = "(?:(?:i(?:'ll| will)|i(?:'m| am)|let me|just|already)\\s+)?";
+  const action = "(?:(?:sav(?:e|ing)|remember(?:ing)?|not(?:e|ing)|log(?:ging)?|updat(?:e|ing)|forget(?:ting)?|remov(?:e|ing)|stor(?:e|ing)|lock(?:ing)?)(?:\\s+(?:that|this|it|your|the|my|in))?\\b|locking\\s+(?:that|this|it)\\s+in|keep(?:ing)?\\s+(?:that|this|it)\\s+in mind)";
+  if (new RegExp(`^${ack}${lead}${action}`, "i").test(lower)) return true;
+  return /\b(?:(?:sav(?:e|ing)|remember(?:ing)?|not(?:e|ing)|log(?:ging)?|updat(?:e|ing)|forget(?:ting)?|remov(?:e|ing)|stor(?:e|ing)|lock(?:ing)?)(?: that| this| it| your| the| my)\b|locking that in|keep(?:ing)? (?:that|this|it) in mind)\b/.test(lower);
+}
+
+/** Explicit user memory requests (add, update, forget) that must never silently fail. */
+export const EXPLICIT_MEMORY_RE = /remember|don't forget|dont forget|do not forget|call me |my name is|note (it |this )?down|save (it|this|that)|keep in mind|for future reference|memorise|memorize|forget (that|about|my|me|this|what|the)|delete (that|this|the) (memory|fact)|remove (that|this|the) (memory|fact)|update (my|the|that) memory/i;
 
 /**
  * Deterministic fallback: extract durable user facts as structured JSON when
@@ -101,13 +182,17 @@ async function callMemoryExtract(args: {
   sessionTag: string;
   signal: AbortSignal;
   excerpts: string[];
-}): Promise<Array<{ text: string; label?: string }>> {
+  existing: LedgerEntryWire[];
+}): Promise<{ upserts?: unknown[]; deletes?: unknown[] }> {
   const headers = {
     Authorization: `Bearer ${args.apiKey}`,
     "Content-Type": "application/json",
     "User-Agent": "Rizzbot/1.0",
     "x-opencode-session": args.sessionTag,
   };
+  const existingList = args.existing.length
+    ? args.existing.map((e) => `- [${e.id}] ${e.text}`).join("\n").slice(0, 4000)
+    : "(none)";
   const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
     method: "POST",
     headers,
@@ -115,8 +200,14 @@ async function callMemoryExtract(args: {
     body: JSON.stringify({
       model: SPARK_ID,
       instructions:
-        "Extract durable user facts from this chat excerpt for long-term memory. Return ONLY JSON matching {\"upserts\": [{\"text\": \"...\", \"label\": \"...\"?}]}. Include ONLY durable facts the user stated about themselves or their life (their name, important people, preferences, durable context) — paraphrased briefly, max 3, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If no durable fact was stated, return {\"upserts\": []}.",
-      input: [{ role: "user", content: [{ type: "input_text", text: `CHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(-4000)}` }] }],
+        "Extract ONLY the memory change the user explicitly requested in this chat excerpt. Return ONLY JSON matching {\"upserts\": [{\"id\": \"existing id when updating\", \"text\": \"...\", \"label\": \"...\"?}], \"deletes\": [{\"id\": \"existing id\"}]}. Use deletes when the user asks to forget/remove an existing memory, upserts with an existing id when they correct/update one, and upserts without id to add a new durable fact they asked to remember. Include ONLY facts the user stated about themselves or their life (name, important people, preferences, durable context), max 3 upserts and 3 deletes, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If they did not ask for a memory change, return {\"upserts\": [], \"deletes\": []}.",
+      input: [{
+        role: "user",
+        content: [{
+          type: "input_text",
+          text: `EXISTING MEMORIES (data):\n${existingList}\n\nCHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(-4000)}`,
+        }],
+      }],
       reasoning: { effort: "minimal" },
       text: { format: { type: "json_object" } },
     }),
@@ -129,9 +220,8 @@ async function callMemoryExtract(args: {
   }
   if (!raw.trim()) throw new Error("empty memory extract");
   const parsed = cleanJsonObject(raw);
-  const upserts = (parsed as any)?.upserts;
-  if (!Array.isArray(upserts)) throw new Error("no upserts");
-  return upserts;
+  if (!parsed || typeof parsed !== "object") throw new Error("invalid memory extract");
+  return parsed as { upserts?: unknown[]; deletes?: unknown[] };
 }
 
 async function loadLedger(db: any, uid: string): Promise<{ entries: LedgerEntryWire[]; revision: number }> {
@@ -479,39 +569,6 @@ async function callDraftJson(args: {
   throw lastError || new Error("draft failed");
 }
 
-function resolveSourceCardText(card: any, ref: ThreadRef): { optionText: string; bubbleText?: string } | null {
-  try {
-    if (!card) return null;
-    // Full deck
-    const sug = (card as any).suggestions;
-    if (sug && ref.tone) {
-      const key = ref.tone;
-      const list = (sug as any)[key];
-      if (Array.isArray(list)) {
-        const idx = typeof ref.optionIndex === "number" ? ref.optionIndex : 0;
-        const opt = list[idx] || list[0];
-        if (!opt) return null;
-        const bubbles = Array.isArray((opt as any).bubbles) ? (opt as any).bubbles : [];
-        const optionText = bubbles.map((b: any) => b?.text).filter(Boolean).join("\n") || (typeof (opt as any).text === "string" ? (opt as any).text : "");
-        let bubbleText: string | undefined;
-        if (typeof ref.bubbleIndex === "number" && bubbles[ref.bubbleIndex]?.text) bubbleText = bubbles[ref.bubbleIndex].text;
-        return { optionText, bubbleText };
-      }
-    }
-    // Revision card
-    if (Array.isArray((card as any).variations)) {
-      const idx = typeof ref.optionIndex === "number" ? ref.optionIndex : 0;
-      const v = (card as any).variations[idx] || (card as any).variations[0];
-      const bubbles = Array.isArray((v as any)?.bubbles) ? (v as any).bubbles : [];
-      const optionText = bubbles.map((b: any) => b?.text).filter(Boolean).join("\n");
-      let bubbleText: string | undefined;
-      if (typeof ref.bubbleIndex === "number" && bubbles[ref.bubbleIndex]?.text) bubbleText = bubbles[ref.bubbleIndex].text;
-      if (optionText) return { optionText, bubbleText };
-    }
-    return null;
-  } catch { return null; }
-}
-
 export async function onRequest(context: any) {
   const { env, request, data } = context;
   const corsBase = corsHeadersFor(request);
@@ -569,12 +626,22 @@ export async function onRequest(context: any) {
           bubbleIndex: typeof rawQuote.bubbleIndex === "number" ? rawQuote.bubbleIndex : undefined,
         }
       : undefined;
-  const ref: ThreadRef | undefined = body?.ref && typeof body.ref === "object" ? {
+  let ref: ThreadRef | undefined = body?.ref && typeof body.ref === "object" ? {
     sourceTurnId: typeof body.ref.sourceTurnId === "string" ? body.ref.sourceTurnId : undefined,
     tone: typeof body.ref.tone === "string" ? body.ref.tone : undefined,
     optionIndex: typeof body.ref.optionIndex === "number" ? body.ref.optionIndex : undefined,
     bubbleIndex: typeof body.ref.bubbleIndex === "number" ? body.ref.bubbleIndex : undefined,
   } : undefined;
+
+  // Explicit refine actions can source their target from the quoted reply metadata when body.ref is missing.
+  if (action === "refine" && !ref?.sourceTurnId && replyQuote?.turnId) {
+    ref = {
+      sourceTurnId: replyQuote.turnId,
+      tone: typeof replyQuote.tone === "string" ? replyQuote.tone : undefined,
+      optionIndex: typeof replyQuote.optionIndex === "number" ? replyQuote.optionIndex : undefined,
+      bubbleIndex: typeof replyQuote.bubbleIndex === "number" ? replyQuote.bubbleIndex : undefined,
+    };
+  }
 
   if (!threadId || !turnId) return errJson("invalid_input", "Couldn’t send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
   if (!text.trim() && attachmentKeys.length === 0) return errJson("invalid_input", "Couldn’t send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
@@ -646,6 +713,7 @@ export async function onRequest(context: any) {
   const historyForCtx: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuoteWire; imageKeys?: string[] }> = [];
   let latestHistoryCard: any = null;
   let latestHistoryCardTurnId: string | null = null;
+  const historyCards: Array<{ turnId: string; card: any }> = [];
   let budget = 8000;
   for (const r of histRows) {
     const uText = String(r.user_text || "").slice(0, 1500);
@@ -654,6 +722,7 @@ export async function onRequest(context: any) {
     if (r.card_json) {
       try {
         const parsedCard = JSON.parse(r.card_json);
+        historyCards.push({ turnId: r.id, card: parsedCard });
         if (!latestHistoryCard) {
           latestHistoryCard = parsedCard;
           latestHistoryCardTurnId = r.id;
@@ -678,6 +747,65 @@ export async function onRequest(context: any) {
     }
 
   }
+
+  // Resolve quoted reply metadata/text to the exact saved turn card and bubble target (ownership/thread validated).
+  let quotedTarget: { ref: ThreadRef; card: any } | null = null;
+  if (replyQuote) {
+    const hasQuoteMeta = typeof replyQuote.tone === "string" || typeof replyQuote.optionIndex === "number" || typeof replyQuote.bubbleIndex === "number";
+    const quoteText = replyQuote.text.trim();
+    let quotedTurnId = replyQuote.turnId;
+    let quotedCard: any = null;
+    if (quotedTurnId) {
+      if (ref?.sourceTurnId === quotedTurnId) quotedCard = refCard;
+      else {
+        const historyMatch = historyCards.find((h) => h.turnId === quotedTurnId);
+        if (historyMatch) quotedCard = historyMatch.card;
+        else {
+          const src = (await db.prepare(`SELECT card_json FROM chat_turns WHERE id=? AND thread_id=? AND uid=? AND status='complete'`).bind(quotedTurnId, threadId, uid).first().catch(() => null)) as any;
+          if (src?.card_json) { try { quotedCard = JSON.parse(src.card_json); } catch { quotedCard = null; } }
+        }
+      }
+    }
+    if (hasQuoteMeta) {
+      if (!quotedTurnId) {
+        const textMatch = quoteText
+          ? historyCards.map((h) => ({ h, match: matchQuoteToCard(h.card, quoteText) })).find((x) => x.match)
+          : undefined;
+        if (textMatch) { quotedTurnId = textMatch.h.turnId; quotedCard = textMatch.h.card; }
+        else if (latestHistoryCardTurnId) { quotedTurnId = latestHistoryCardTurnId; quotedCard = latestHistoryCard; }
+      }
+      if (quotedTurnId) {
+        quotedTarget = {
+          ref: {
+            sourceTurnId: quotedTurnId,
+            tone: typeof replyQuote.tone === "string" ? replyQuote.tone : undefined,
+            optionIndex: typeof replyQuote.optionIndex === "number" ? replyQuote.optionIndex : undefined,
+            bubbleIndex: typeof replyQuote.bubbleIndex === "number" ? replyQuote.bubbleIndex : undefined,
+          },
+          card: quotedCard,
+        };
+      }
+    } else if (quotedTurnId) {
+      const match = quoteText && quotedCard ? matchQuoteToCard(quotedCard, quoteText) : null;
+      if (match) quotedTarget = { ref: { sourceTurnId: quotedTurnId, ...match }, card: quotedCard };
+    } else if (quoteText) {
+      for (const h of historyCards) {
+        const match = matchQuoteToCard(h.card, quoteText);
+        if (match) { quotedTarget = { ref: { sourceTurnId: h.turnId, ...match }, card: h.card }; break; }
+      }
+    }
+  }
+  // Explicit refine actions promoted from a bare quoted turn id recover their exact target from quoted card/text.
+  const actionRevisionRef: ThreadRef | undefined =
+    action === "refine" &&
+    ref?.sourceTurnId &&
+    typeof ref.tone !== "string" &&
+    typeof ref.optionIndex !== "number" &&
+    typeof ref.bubbleIndex !== "number" &&
+    quotedTarget &&
+    quotedTarget.ref.sourceTurnId === ref.sourceTurnId
+      ? { ...ref, tone: quotedTarget.ref.tone, optionIndex: quotedTarget.ref.optionIndex, bubbleIndex: quotedTarget.ref.bubbleIndex }
+      : ref;
 
   const olderImageRows = ((await db.prepare(`SELECT user_text, attachments FROM chat_turns WHERE thread_id=? AND uid=? AND status='complete' AND attachments != '[]' ORDER BY created_at DESC, id DESC LIMIT 10`).bind(threadId, uid).all()).results || []) as any[];
   const historicalImageKeys = olderImageRows.flatMap((row) => parseAttachments(row.attachments));
@@ -800,17 +928,29 @@ export async function onRequest(context: any) {
     let committed = false;
     let assistantText = savedDraft ? String(existingTurn?.assistant_text || "") : "";
     let finalCard: any = null;
-    let ledgerPatch: Array<{ id?: string; text: string; label?: string }> | null = null;
+    let ledgerPatch: LedgerPatch | null = null;
     let callsMade = 0;
+    const persistFailedTurn = async () => {
+      try {
+        await db.prepare(`UPDATE chat_turns SET
+          status=CASE
+            WHEN status IN ('pending','drafting') THEN CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END
+            ELSE status
+          END,
+          assistant_text=?
+          WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status IN ('pending','drafting','failed','expired','draft_failed')`)
+          .bind(assistantText.slice(0, 8000), turnId, threadId, uid, attemptBase).run();
+      } catch { /* ignore */ }
+    };
     try {
       await send({ type: "accepted", turnId, attempt: attemptBase });
-      if (unavailable > 0 && allocatedKeys.length > 0) {
+      if (allocatedKeys.length > 0) {
         await send({ type: "status", code: "reading" });
       }
 
       const finishFailed = async (code: string, message: string) => {
         if (timedOut) { code = "timeout"; message = "That reply took too long. Retry to try again."; }
-        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END, assistant_text=? WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(assistantText.slice(0, 8000), turnId, attemptBase).run(); } catch { /* ignore */ }
+        await persistFailedTurn();
         await send({ type: "error", code, message });
       };
 
@@ -826,7 +966,7 @@ export async function onRequest(context: any) {
         await send({ type: "status", code: action === "draft" ? "drafting" : "refining" });
         await generateDraft({
           env, apiKey, sessionBase, models, kind: action === "draft" ? "full" : "revision",
-          currentText: text, attachmentKeys, ref, refCard, imageParts, styleHints, threadNote, signal: turnAbort.signal,
+          currentText: text, attachmentKeys, ref: actionRevisionRef, refCard, imageParts, styleHints, threadNote, signal: turnAbort.signal,
           excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
         });
         return;
@@ -856,9 +996,8 @@ export async function onRequest(context: any) {
         { model: DEEPSEEK_ID, effort: "high" },
         { model: HY4_ID, effort: "high" },
       ];
-      const activeTools: any[] = [THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL];
+      const activeTools: any[] = [THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL, UPDATE_LEDGER_TOOL];
       if (!runningDraft) activeTools.unshift(DRAFT_REPLIES_TOOL);
-      if (userSettings.autoSaveMemory) activeTools.push(UPDATE_LEDGER_TOOL);
 
       const t0 = Date.now();
       callsMade = 1;
@@ -879,7 +1018,7 @@ export async function onRequest(context: any) {
 
       const draftCall = conv.toolCalls.find((c) => c.name === "draft_replies");
       const thinkCall = conv.toolCalls.find((c) => c.name === "think_deeper");
-      const ledgerCall = userSettings.autoSaveMemory ? conv.toolCalls.find((c) => c.name === "update_ledger") : undefined;
+      const ledgerCall = conv.toolCalls.find((c) => c.name === "update_ledger");
       const feedbackCalls = conv.toolCalls.filter((c) => c.name === "record_feedback");
 
       if (feedbackCalls.length) {
@@ -887,13 +1026,28 @@ export async function onRequest(context: any) {
       }
 
       if (ledgerCall) {
+        const args = ledgerCall.args;
         try {
-          ledgerPatch = validateLedgerPatchArgs(ledgerCall.args, ledgerEntries);
+          ledgerPatch = validateLedgerPatchArgs(args, ledgerEntries);
         } catch (err: any) {
-          if (String(err?.message || "").includes("unknown ledger id") && Array.isArray((ledgerCall.args as any)?.upserts)) {
+          if (String(err?.message || "").includes("unknown ledger id")) {
             try {
+              const existingIds = new Set(ledgerEntries.map((e) => e.id));
+              const rawUpserts = Array.isArray(args?.upserts) ? args.upserts : (args && typeof args === "object" && typeof args.text === "string" ? [args] : []);
               const sanitized = {
-                upserts: (ledgerCall.args as any).upserts.map((u: any) => (u && typeof u === "object" ? { ...u, id: undefined } : u)),
+                upserts: rawUpserts.map((u: any) => {
+                  if (u && typeof u === "object" && typeof u.id === "string" && u.id.trim() && !existingIds.has(u.id.trim())) {
+                    const { id: _unknownId, ...rest } = u;
+                    return rest;
+                  }
+                  return u;
+                }),
+                deletes: Array.isArray(args?.deletes)
+                  ? args.deletes.filter((d: any) => {
+                      const rawId = typeof d === "string" ? d : d && typeof d === "object" ? d.id : "";
+                      return typeof rawId === "string" && existingIds.has(rawId.trim().slice(0, 64));
+                    })
+                  : [],
               };
               ledgerPatch = validateLedgerPatchArgs(sanitized, ledgerEntries);
             } catch { ledgerPatch = null; }
@@ -903,11 +1057,11 @@ export async function onRequest(context: any) {
         }
       }
 
-      // Safety net: explicit memory requests ("remember this", "my name is X",
-      // "save it", "call me X") must never silently fail. If the conversational
-      // model talked about saving without producing a valid patch, extract
-      // deterministically with one cheap structured call.
-      if (!ledgerPatch && userSettings.autoSaveMemory && EXPLICIT_MEMORY_RE.test(text)) {
+      // Safety net: explicit memory requests (remember / update / forget) must never
+      // silently fail, even when automatic memory saving is turned off. If the
+      // conversational model did not produce a valid patch, extract deterministically
+      // with one cheap structured call.
+      if (!hasLedgerPatchChanges(ledgerPatch) && EXPLICIT_MEMORY_RE.test(text)) {
         try {
           const extracted = await callMemoryExtract({
             apiKey,
@@ -917,9 +1071,10 @@ export async function onRequest(context: any) {
               ...historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
               text,
             ].filter(Boolean),
+            existing: ledgerEntries,
           });
-          const validated = validateLedgerPatchArgs({ upserts: extracted }, ledgerEntries);
-          if (validated.length > 0) {
+          const validated = validateLedgerPatchArgs(extracted, ledgerEntries);
+          if (hasLedgerPatchChanges(validated)) {
             ledgerPatch = validated;
             telemetry(context, db, { endpoint: "opencode/thread-memory-fallback", model: SPARK_ID, latencyMs: 0, ok: true, uid });
           }
@@ -933,8 +1088,20 @@ export async function onRequest(context: any) {
         const privateGoal = typeof (draftCall.args as any)?.private_goal === "string" && (draftCall.args as any).private_goal.trim()
           ? (draftCall.args as any).private_goal.trim().slice(0, 500)
           : undefined;
-        const effectiveRef = ref || (scope === "revision" && latestHistoryCardTurnId ? { sourceTurnId: latestHistoryCardTurnId } : undefined);
-        const effectiveRefCard = refCard || (scope === "revision" ? latestHistoryCard : null);
+        let effectiveRef: ThreadRef | undefined = ref;
+        let effectiveRefCard: any = refCard;
+        if (scope === "revision") {
+          if (ref?.sourceTurnId) {
+            effectiveRef = ref;
+            effectiveRefCard = refCard;
+          } else if (quotedTarget) {
+            effectiveRef = quotedTarget.ref;
+            effectiveRefCard = quotedTarget.card;
+          } else if (latestHistoryCardTurnId) {
+            effectiveRef = { sourceTurnId: latestHistoryCardTurnId };
+            effectiveRefCard = latestHistoryCard;
+          }
+        }
 
         if (scope === "revision" && !effectiveRefCard) {
           // Graceful fallback: no prior card exists, escalate conversationally at xhigh
@@ -1021,13 +1188,15 @@ export async function onRequest(context: any) {
       }
 
       // Tool call without a complete answer (e.g. update_ledger or record_feedback only, or a short "locking that in" preamble): run one continuation with tools disabled
+      const hasToolCall = Boolean(ledgerCall) || feedbackCalls.length > 0;
       const needsToolContinuation =
         !finalCard &&
         callsMade < 2 &&
-        !assistantText.trim();
+        (!assistantText.trim() || (hasToolCall && isShortToolPreamble(assistantText)));
       if (needsToolContinuation) {
         callsMade = 2;
         const t1 = Date.now();
+        let contAdded = false;
         try {
           let firstContDelta = true;
           const contMessages = assistantText.trim()
@@ -1050,16 +1219,22 @@ export async function onRequest(context: any) {
                 if (!started) return;
                 firstContDelta = false;
                 assistantText += emit;
+                if (emit.trim()) contAdded = true;
                 await send({ type: "delta", text: emit });
                 return;
               }
               assistantText += t;
+              if (t.trim()) contAdded = true;
               await send({ type: "delta", text: t });
             },
           });
           telemetry(context, db, { endpoint: "opencode/thread", model: cont.model, latencyMs: Date.now() - t1, ok: true, uid });
         } catch {
-          if (!assistantText.trim()) { await finishFailed("upstream", "Couldn’t finish that reply."); return; }
+          if (!assistantText.trim() || !contAdded) { await finishFailed("upstream", "Couldn’t finish that reply."); return; }
+        }
+        if (!contAdded) {
+          await finishFailed("upstream", "Couldn’t finish that reply.");
+          return;
         }
       }
 
@@ -1080,30 +1255,8 @@ export async function onRequest(context: any) {
           .bind(assistantText.slice(0, 8000), JSON.stringify(stored), turnId, threadId, uid, attemptBase).run();
         if (!write.meta?.changes) throw new Error("Draft was cancelled before starting");
         backgroundDraft = true;
-        await send({ type: "draft_started", turn: { id: turnId, threadId, assistantText, status: "drafting", attempt: attemptBase } });
-        const generation = runDraft(args);
-        const commentaryAbort = new AbortController();
-        const commentaryMessages = withTurnImages(buildConversationalMessages({ ledger: ledgerEntries, threadNote, vibe: userSettings.vibe,
-          history: historyForCtx, currentText: text, currentQuote: replyQuote }), historyForCtx, hydratedPartsByKey, currentTurnParts);
-        if (assistantText.trim()) commentaryMessages.push({ role: "assistant", content: assistantText });
-        commentaryMessages.push({ role: "user", content: BACKGROUND_DRAFT_CUE });
-        let firstDelta = true;
-        const commentary = callConversationalStream({ apiKey, sessionTag: `${sessionBase}-while-drafting`,
-          candidates: [{ model: models.chat.id, effort: models.chat.effort }], system: CHAT_SI_V1,
-          messages: commentaryMessages, signal: AbortSignal.any([turnAbort.signal, commentaryAbort.signal]),
-          onText: async (text) => {
-            const chunk = firstDelta ? formatContinuationStart(assistantText, text).emit : text;
-            if (!chunk) return;
-            firstDelta = false;
-            assistantText += chunk;
-            await send({ type: "delta", text: chunk });
-          },
-        }).catch(() => {}).then(async () => {
-          await db.prepare(`UPDATE chat_turns SET assistant_text=? WHERE id=? AND attempt=? AND status='drafting'`).bind(assistantText.slice(0, 8000), turnId, attemptBase).run().catch(() => {});
-        });
-        let result: Awaited<ReturnType<typeof runDraft>>;
-        try { result = await generation; }
-        finally { commentaryAbort.abort(); await commentary; }
+        await send({ type: "draft_started", turn: { id: turnId, threadId, assistantText, attachmentsUnavailable: unavailable, status: "drafting", attempt: attemptBase } });
+        const result = await runDraft(args);
         if (!result.ok) { await finishFailed(result.code || "upstream", result.message || "Couldn’t finish those options. Try again."); return; }
         finalCard = result.card;
         await commitTurn();
@@ -1123,33 +1276,29 @@ export async function onRequest(context: any) {
             .bind(now, threadId, uid, turnId, attemptBase),
         ]);
         if (!results[0]?.meta?.changes) {
+          await persistFailedTurn();
           await send({ type: "error", code: "conflict", message: "Couldn’t send your message. Try again." });
           return;
         }
         committed = true;
-        let memoryNotice = EXPLICIT_MEMORY_RE.test(text) && userSettings.autoSaveMemory && !ledgerPatch?.length
-          ? "Your reply is ready, but memory could not be saved. You can add it in Settings → Memory." : undefined;
-        if (ledgerPatch?.length && (await loadUserSettings(db, uid)).autoSaveMemory) {
-          const merged = [...ledgerEntries];
-          for (const patch of ledgerPatch) {
-            if (patch.id) {
-              const index = merged.findIndex((entry) => entry.id === patch.id);
-              if (index >= 0) merged[index] = { ...merged[index], text: patch.text, label: patch.label ?? merged[index].label };
-            } else if (merged.length < 40 && !merged.some((entry) => entry.text.trim().toLowerCase() === patch.text.trim().toLowerCase())) {
-              merged.push({ id: crypto.randomUUID(), text: patch.text, label: patch.label, source: "agent" });
-            }
-          }
-          if (merged.length === ledgerEntries.length && ledgerEntries.length >= 40 && ledgerPatch.some((patch) => !patch.id && !ledgerEntries.some((entry) => entry.text.trim().toLowerCase() === patch.text.trim().toLowerCase()))) {
+        const explicitMemoryRequest = EXPLICIT_MEMORY_RE.test(text);
+        let memoryNotice: string | undefined;
+        if (hasLedgerPatchChanges(ledgerPatch)) {
+          const applied = applyLedgerPatch(ledgerEntries, ledgerPatch);
+          if (applied.full) {
             memoryNotice = "Memory is full. Remove an entry in Settings → Memory to save more.";
+          } else if (applied.changed) {
+            try {
+              const memoryWrite = await db
+                .prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)
+                  ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=excluded.revision, updated_at=excluded.updated_at WHERE chat_ledgers.revision=?`)
+                .bind(uid, JSON.stringify(applied.entries), ledgerRevision + 1, now, ledgerRevision)
+                .run();
+              if (!memoryWrite.meta?.changes) memoryNotice = "Memory changed while you were chatting. Review it in Settings → Memory before saving this fact.";
+            } catch { memoryNotice = "Your reply is ready, but memory could not be saved. You can add it in Settings → Memory."; }
           }
-          try {
-            const memoryWrite = await db
-              .prepare(`INSERT INTO chat_ledgers (uid, entries_json, revision, updated_at) VALUES (?, ?, ?, ?)
-                ON CONFLICT(uid) DO UPDATE SET entries_json=excluded.entries_json, revision=excluded.revision, updated_at=excluded.updated_at WHERE chat_ledgers.revision=?`)
-              .bind(uid, JSON.stringify(merged), ledgerRevision + 1, now, ledgerRevision)
-              .run();
-            if (!memoryWrite.meta?.changes) memoryNotice = "Memory changed while you were chatting. Review it in Settings → Memory before saving this fact.";
-          } catch { memoryNotice = "Your reply is ready, but memory could not be saved. You can add it in Settings → Memory."; }
+        } else if (explicitMemoryRequest) {
+          memoryNotice = "Your reply is ready, but memory could not be updated. You can manage it in Settings → Memory.";
         }
         // Emit `done` immediately after persistence so the UI settles with zero wait for auto-titling.
         await send({
@@ -1157,13 +1306,14 @@ export async function onRequest(context: any) {
           turn: {
             memoryNotice,
             id: turnId, threadId, userText: text, attachments: attachmentKeys,
+            attachmentsUnavailable: unavailable,
             ref: ref && ref.sourceTurnId ? ref : undefined,
             replyQuote: replyQuote || undefined,
             assistantText: persistedText, card: finalCard || undefined, status: "complete", attempt: attemptBase,
           },
         });
         // Quiet post-turn background memory pass (like Claude): files durable user-stated facts without interrupting replies.
-        if (userSettings.autoSaveMemory && !ledgerPatch?.length && text.trim().length >= 2) {
+        if (userSettings.autoSaveMemory && !hasLedgerPatchChanges(ledgerPatch) && text.trim().length >= 2) {
           const bgJob = maybeExtractBackgroundMemory({
             apiKey,
             db,
@@ -1187,15 +1337,15 @@ export async function onRequest(context: any) {
       if (committed) return;
       const msg = String(e?.message || "upstream");
       if (turnAbort.signal.aborted) {
-        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+        await persistFailedTurn();
         await send({ type: "error", code: timedOut ? "timeout" : "aborted", message: timedOut ? "That reply took too long. Retry to try again." : "Stopped." });
       } else if (/HTTP (402|429)\b/.test(msg) || msg.toLowerCase().includes("allowance") || msg.toLowerCase().includes("quota")) {
         telemetry(context, db, { endpoint: "opencode/thread", model: models.chat.id, latencyMs: 0, ok: false, error: msg.slice(0, 300), uid });
-        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+        await persistFailedTurn();
         await send({ type: "error", code: "allowance", message: "Chat is at its usage limit. Try again later." });
       } else {
         telemetry(context, db, { endpoint: "opencode/thread", model: models.chat.id, latencyMs: 0, ok: false, error: msg.slice(0, 300), uid });
-        try { await db.prepare(`UPDATE chat_turns SET status=CASE WHEN draft_request IS NOT NULL THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, attemptBase).run(); } catch { /* ignore */ }
+        await persistFailedTurn();
         await send({ type: "error", code: "upstream", message: "Couldn’t finish that reply." });
       }
     } finally {
@@ -1219,7 +1369,7 @@ export async function onRequest(context: any) {
     try {
       if (args.kind === "revision") {
         if (!args.ref?.sourceTurnId || !args.refCard) return { ok: false, code: "invalid_input", message: "That reply is no longer available." };
-        const src = resolveSourceCardText(args.refCard, args.ref);
+        const src = resolveRevisionSource(args.refCard, args.ref);
         if (!src || !src.optionText) return { ok: false, code: "invalid_input", message: "That reply is no longer available." };
         const { getSystemFor, buildRevisionUserData } = await import("../../lib/chatEngine");
         const userData = buildRevisionUserData({
@@ -1247,28 +1397,8 @@ export async function onRequest(context: any) {
           sourceTone: args.ref.tone,
           sourceOptionIndex: args.ref.optionIndex ?? 0,
           sourceBubbleIndex: typeof args.ref.bubbleIndex === "number" ? args.ref.bubbleIndex : undefined,
-          variations: (raw as any).variations.map((v: any) => ({
-            bubbles: (v.bubbles as any[]).map((b: any) => ({
-              text: String(b.text).trim(),
-              replyTo: typeof b.replyTo === "string" && b.replyTo.trim() ? b.replyTo.trim() : null,
-            })),
-          })),
+          variations: finalizeRevisionVariations((raw as any).variations, src, args.ref.bubbleIndex),
         };
-        // Line-only scope: reconstruct untouched lines exact from the source option
-        if (typeof args.ref.bubbleIndex === "number" && src.bubbleText) {
-          const srcBubbles = src.optionText.split("\n").filter(Boolean);
-          const idx = args.ref.bubbleIndex;
-          if (srcBubbles.length > 1 && idx >= 0 && idx < srcBubbles.length) {
-            card.variations = card.variations.map((v: any) => {
-              if (v.bubbles.length !== 1) return v;
-              const patched = srcBubbles.map((line, i) => ({
-                text: i === idx ? v.bubbles[0].text : line,
-                replyTo: i === idx ? v.bubbles[0].replyTo : null,
-              }));
-              return { bubbles: patched };
-            });
-          }
-        }
         return { ok: true, card, modelUsed };
       }
       const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
@@ -1399,10 +1529,12 @@ export async function onRequest(context: any) {
       if (words.length > 6) cleaned = words.slice(0, 5).join(" ");
       cleaned = cleaned.slice(0, 56).trim();
       if (!cleaned || cleaned.toLowerCase() === "new chat" || cleaned === opts.thread?.title) return undefined;
-      await opts.db
+      const write: any = await opts.db
         .prepare(`UPDATE chat_threads SET title=?, updated_at=? WHERE id=? AND uid=? AND COALESCE(title_manual,0)=0`)
         .bind(cleaned, utcNowIso(), opts.threadId, opts.uid)
         .run();
+      const changed = Number(write?.meta?.changes ?? write?.changes ?? 0);
+      if (!changed) return undefined;
       return cleaned;
     } catch {
       return undefined;
@@ -1504,6 +1636,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         } : undefined;
         await wr.write(enc.encode(JSON.stringify({ type: "done", turn: {
           id: row.id, threadId: row.thread_id, userText: row.user_text, attachments: parseAttachments(row.attachments),
+          attachmentsUnavailable: 0,
           ...(savedRef ? { ref: savedRef } : {}),
           ...(savedQuote ? { replyQuote: savedQuote } : {}),
           assistantText: row.assistant_text || "", card, status: "complete", attempt: row.attempt,
@@ -1551,9 +1684,10 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       : [];
     const { parts } = inlineImagesToParts(b?.images);
     // Referenced card (untrusted context only)
+    const incRefCard = b?.ref && typeof b.ref === "object" && b.ref.card && typeof b.ref.card === "object" ? b.ref.card : undefined;
     let refCardText = "";
-    if (b?.ref && typeof b.ref === "object" && b.ref.card && typeof b.ref.card === "object") {
-      refCardText = summarizeCardForContext(b.ref.card).slice(0, 1800);
+    if (incRefCard) {
+      refCardText = summarizeCardForContext(incRefCard).slice(0, 1800);
     }
     const [{ entries }, styleHints, incSettings] = await Promise.all([
       loadLedger(db, incUid),
@@ -1579,15 +1713,66 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       return out;
     })();
 
-    const runIncRevision = async (revRef: any, sig: AbortSignal, goal?: string) => {
-      const card = revRef?.card;
-      const refObj: ThreadRef = {
-        sourceTurnId: typeof revRef?.sourceTurnId === "string" ? revRef.sourceTurnId : undefined,
-        tone: typeof revRef?.tone === "string" ? revRef.tone : undefined,
-        optionIndex: typeof revRef?.optionIndex === "number" ? revRef.optionIndex : 0,
-        bubbleIndex: typeof revRef?.bubbleIndex === "number" ? revRef.bubbleIndex : undefined,
+    const resolveIncRevisionRef = (card: any, rawRef: any): ThreadRef => {
+      const explicit = rawRef && typeof rawRef === "object" ? {
+        sourceTurnId: typeof rawRef.sourceTurnId === "string" && rawRef.sourceTurnId ? rawRef.sourceTurnId : undefined,
+        tone: typeof rawRef.tone === "string" && rawRef.tone ? rawRef.tone : undefined,
+        optionIndex: typeof rawRef.optionIndex === "number" ? rawRef.optionIndex : undefined,
+        bubbleIndex: typeof rawRef.bubbleIndex === "number" ? rawRef.bubbleIndex : undefined,
+      } : {};
+      let quoteTarget: ThreadRef | undefined;
+      if (incReplyQuote) {
+        const hasMeta = typeof incReplyQuote.tone === "string" || typeof incReplyQuote.optionIndex === "number" || typeof incReplyQuote.bubbleIndex === "number";
+        if (hasMeta) {
+          quoteTarget = {
+            sourceTurnId: incReplyQuote.turnId,
+            tone: typeof incReplyQuote.tone === "string" ? incReplyQuote.tone : undefined,
+            optionIndex: typeof incReplyQuote.optionIndex === "number" ? incReplyQuote.optionIndex : undefined,
+            bubbleIndex: typeof incReplyQuote.bubbleIndex === "number" ? incReplyQuote.bubbleIndex : undefined,
+          };
+        } else if (card) {
+          const match = matchQuoteToCard(card, incReplyQuote.text);
+          quoteTarget = match
+            ? { sourceTurnId: incReplyQuote.turnId, ...match }
+            : (incReplyQuote.turnId ? { sourceTurnId: incReplyQuote.turnId } : undefined);
+        } else if (incReplyQuote.turnId) {
+          quoteTarget = { sourceTurnId: incReplyQuote.turnId };
+        }
+      }
+      const explicitHasTarget = Boolean(explicit.sourceTurnId || explicit.tone || typeof explicit.optionIndex === "number" || typeof explicit.bubbleIndex === "number");
+      const quoteApplies = Boolean(quoteTarget && (!explicit.sourceTurnId || !quoteTarget.sourceTurnId || explicit.sourceTurnId === quoteTarget.sourceTurnId));
+      if (explicitHasTarget) {
+        return {
+          sourceTurnId: explicit.sourceTurnId ?? (quoteApplies ? quoteTarget?.sourceTurnId : undefined),
+          tone: explicit.tone ?? (quoteApplies ? quoteTarget?.tone : undefined),
+          optionIndex: typeof explicit.optionIndex === "number" ? explicit.optionIndex : (quoteApplies ? quoteTarget?.optionIndex : undefined),
+          bubbleIndex: typeof explicit.bubbleIndex === "number" ? explicit.bubbleIndex : (quoteApplies ? quoteTarget?.bubbleIndex : undefined),
+        };
+      }
+      if (quoteApplies && quoteTarget) {
+        return {
+          sourceTurnId: quoteTarget.sourceTurnId ?? explicit.sourceTurnId,
+          tone: quoteTarget.tone,
+          optionIndex: quoteTarget.optionIndex,
+          bubbleIndex: quoteTarget.bubbleIndex,
+        };
+      }
+      return {
+        sourceTurnId: explicit.sourceTurnId,
+        tone: explicit.tone,
+        optionIndex: explicit.optionIndex,
+        bubbleIndex: explicit.bubbleIndex,
       };
-      const src = resolveSourceCardText(card, refObj);
+    };
+
+    const runIncRevision = async (card: any, refObj: ThreadRef, sig: AbortSignal, goal?: string) => {
+      const targetRef: ThreadRef = {
+        sourceTurnId: refObj.sourceTurnId,
+        tone: refObj.tone,
+        optionIndex: typeof refObj.optionIndex === "number" ? refObj.optionIndex : 0,
+        bubbleIndex: refObj.bubbleIndex,
+      };
+      const src = resolveRevisionSource(card, { tone: targetRef.tone, optionIndex: targetRef.optionIndex, bubbleIndex: targetRef.bubbleIndex });
       const sourceOptionText = src?.optionText || summarizeCardForContext(card).slice(0, 1200);
       if (!sourceOptionText) throw new Error("missing_source");
       const { getSystemFor, buildRevisionUserData } = await import("../../lib/chatEngine");
@@ -1595,7 +1780,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         currentRequest: text.trim() || goal || "Revise this reply",
         draftGoal: goal,
         sourceOptionText,
-        sourceTone: refObj.tone,
+        sourceTone: targetRef.tone,
         sourceBubbleText: src?.bubbleText,
         styleHints,
       });
@@ -1612,28 +1797,12 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       validateRevisionCard(raw);
       const revCard: any = {
         kind: "revision",
-        sourceTurnId: refObj.sourceTurnId,
-        sourceTone: refObj.tone,
-        sourceOptionIndex: refObj.optionIndex ?? 0,
-        sourceBubbleIndex: refObj.bubbleIndex,
-        variations: (raw as any).variations.map((v: any) => ({
-          bubbles: (v.bubbles as any[]).map((bb: any) => ({
-            text: String(bb.text).trim(),
-            replyTo: typeof bb.replyTo === "string" && bb.replyTo.trim() ? bb.replyTo.trim() : null,
-          })),
-        })),
+        sourceTurnId: targetRef.sourceTurnId,
+        sourceTone: targetRef.tone,
+        sourceOptionIndex: targetRef.optionIndex ?? 0,
+        sourceBubbleIndex: targetRef.bubbleIndex,
+        variations: finalizeRevisionVariations((raw as any).variations, src, targetRef.bubbleIndex),
       };
-      if (typeof refObj.bubbleIndex === "number" && src?.bubbleText) {
-        const srcBubbles = src.optionText.split("\n").filter(Boolean);
-        const bi = refObj.bubbleIndex;
-        if (srcBubbles.length > 1 && bi >= 0 && bi < srcBubbles.length) {
-          revCard.variations = revCard.variations.map((v: any) =>
-            v.bubbles.length !== 1
-              ? v
-              : { bubbles: srcBubbles.map((line, i) => ({ text: i === bi ? v.bubbles[0].text : line, replyTo: i === bi ? v.bubbles[0].replyTo : null })) }
-          );
-        }
-      }
       return revCard;
     };
 
@@ -1647,28 +1816,13 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       const turnAbort = new AbortController();
       const onReqAbort = () => turnAbort.abort();
       request.signal?.addEventListener?.("abort", onReqAbort);
-      const killer = setTimeout(() => turnAbort.abort(), GENERATION_DEADLINE_MS);
+      let incTimedOut = false;
+      const killer = setTimeout(() => { incTimedOut = true; turnAbort.abort(); }, GENERATION_DEADLINE_MS);
       const ping = setInterval(() => { void send({ type: "ping", ts: Date.now() }); }, 10_000);
       let full = "";
       const runIncDraft = async <T,>(generate: () => Promise<T>): Promise<T> => {
         await send({ type: "draft_started", turn: { id: incTurnId, assistantText: full, status: "drafting" } });
-        const generation = generate();
-        const commentaryAbort = new AbortController();
-        let firstDelta = true;
-        const commentary = callConversationalStream({ apiKey: key, sessionTag: `${incSessionTag}-while-drafting`,
-          candidates: [{ model: models.chat.id, effort: models.chat.effort }], system: CHAT_SI_V1,
-          messages: [...openAiMessages, ...(full ? [{ role: "assistant", content: full }] : []), { role: "user", content: BACKGROUND_DRAFT_CUE }],
-          signal: AbortSignal.any([turnAbort.signal, commentaryAbort.signal]),
-          onText: async (text) => {
-            const chunk = firstDelta ? formatContinuationStart(full, text).emit : text;
-            if (!chunk) return;
-            firstDelta = false;
-            full += chunk;
-            await send({ type: "delta", text: chunk });
-          },
-        }).catch(() => {});
-        try { return await generation; }
-        finally { commentaryAbort.abort(); await commentary; }
+        return generate();
       };
       try {
         await send({ type: "accepted", turnId: incTurnId, incognito: true });
@@ -1678,7 +1832,8 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           if (actionInc === "refine") {
             let revCard: any;
             try {
-              revCard = await runIncDraft(() => runIncRevision(b?.ref, turnAbort.signal));
+              const refObj = resolveIncRevisionRef(incRefCard, b?.ref);
+              revCard = await runIncDraft(() => runIncRevision(incRefCard, refObj, turnAbort.signal));
             } catch (err: any) {
               if (err?.message === "missing_source") {
                 await send({ type: "error", code: "invalid_input", message: "That reply is no longer available." });
@@ -1715,8 +1870,9 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             ? (draftCall.args as any).private_goal.trim().slice(0, 500)
             : undefined;
           await send({ type: "status", code: scope === "revision" ? "refining" : "drafting" });
-          if (scope === "revision" && b?.ref?.card) {
-            const revCard = await runIncDraft(() => runIncRevision(b.ref, turnAbort.signal, goal));
+          if (scope === "revision" && incRefCard) {
+            const refObj = resolveIncRevisionRef(incRefCard, b?.ref);
+            const revCard = await runIncDraft(() => runIncRevision(incRefCard, refObj, turnAbort.signal, goal));
             await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
             return;
           }
@@ -1771,7 +1927,9 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       } catch (e: any) {
         const msg = String(e?.message || "");
         if (turnAbort.signal.aborted) {
-          await send({ type: "error", code: "aborted", message: "Stopped." });
+          await send(incTimedOut
+            ? { type: "error", code: "timeout", message: "That reply took too long. Retry to try again." }
+            : { type: "error", code: "aborted", message: "Stopped." });
         } else if (/HTTP (402|429)\b/.test(msg) || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("allowance")) {
           await send({ type: "error", code: "allowance", message: "Chat is at its usage limit. Try again later." });
         } else {

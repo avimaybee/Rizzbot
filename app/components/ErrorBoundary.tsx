@@ -3,43 +3,94 @@ import React from "react";
 interface ErrorBoundaryProps {
   children: React.ReactNode;
   label?: string;
+  signedIn?: boolean;
 }
 
 interface ErrorBoundaryState {
   error: Error | null;
 }
 
+const CHUNK_LOAD_ERROR_PATTERN =
+  /ChunkLoadError|Loading chunk [\w-]+ failed|Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed/i;
+
+function isChunkLoadError(error: Error): boolean {
+  return CHUNK_LOAD_ERROR_PATTERN.test(`${error.name} ${error.message}`);
+}
+
+function clearQuickSessionState() {
+  try {
+    // Drop potentially corrupt in-memory draft state so the crash doesn't loop
+    const doomed: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith("quick_")) doomed.push(k);
+    }
+    doomed.forEach((k) => sessionStorage.removeItem(k));
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+const primaryButtonStyle: React.CSSProperties = {
+  height: 48,
+  borderRadius: 999,
+  border: "none",
+  backgroundColor: "#C8522A",
+  color: "#FFFFFF",
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 14,
+  fontWeight: 600,
+  cursor: "pointer",
+  padding: "0 28px",
+};
+
+const secondaryButtonStyle: React.CSSProperties = {
+  height: 48,
+  borderRadius: 999,
+  border: "1px solid #E8E0D4",
+  backgroundColor: "transparent",
+  color: "rgba(26, 18, 8, 0.7)",
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 14,
+  fontWeight: 600,
+  cursor: "pointer",
+  padding: "0 28px",
+};
+
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = { error: null };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { error };
+  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error(`[ErrorBoundary${this.props.label ? `:${this.props.label}` : ""}]`, error, info.componentStack);
   }
 
-  private handleReset = () => {
-    try {
-      // Drop potentially corrupt in-memory draft state so the crash doesn't loop
-      const doomed: string[] = [];
-      for (let i = 0; i < sessionStorage.length; i++) {
-        const k = sessionStorage.key(i);
-        if (k && k.startsWith("quick_")) doomed.push(k);
-      }
-      doomed.forEach((k) => sessionStorage.removeItem(k));
-    } catch {
-      // ignore
-    }
-    this.setState({ error: null });
-    window.location.hash = "#/chat";
-    if (window.location.pathname !== "/chat") window.location.pathname = "/chat";
-    else window.location.reload();
+  private handleReload = () => {
+    clearQuickSessionState();
+    window.location.reload();
+  };
+
+  private handleBackToChat = () => {
+    clearQuickSessionState();
+    window.location.replace("/chat");
   };
 
   render() {
     if (!this.state.error) return this.props.children;
+
+    const { error } = this.state;
+    const { signedIn = false } = this.props;
+    const chunkFailed = isChunkLoadError(error);
+    const title = chunkFailed ? "That screen didn't load." : "That screen crashed.";
+    const message = chunkFailed
+      ? "A part of the app failed to load. Check your connection and reload to try again."
+      : signedIn
+        ? "Your saved history is safe. Reload to try again, or head back to chat."
+        : "Something went wrong on this screen. Reload to try again.";
+
     return (
       <div
         className="min-h-screen flex items-center justify-center px-5"
@@ -54,7 +105,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               color: "#1A1208",
             }}
           >
-            That screen crashed.
+            {title}
           </p>
           <p
             style={{
@@ -65,26 +116,26 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               lineHeight: 1.6,
             }}
           >
-            Your saved history is safe. Head back to chat and start fresh.
+            {message}
           </p>
-          <button
-            onClick={this.handleReset}
+          <div
             style={{
               marginTop: 18,
-              height: 48,
-              borderRadius: 999,
-              border: "none",
-              backgroundColor: "#C8522A",
-              color: "#FFFFFF",
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 14,
-              fontWeight: 600,
-              cursor: "pointer",
-              padding: "0 28px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 10,
             }}
           >
-            Back to Chat
-          </button>
+            <button type="button" onClick={this.handleReload} style={primaryButtonStyle}>
+              Reload
+            </button>
+            {signedIn && (
+              <button type="button" onClick={this.handleBackToChat} style={secondaryButtonStyle}>
+                Back to Chat
+              </button>
+            )}
+          </div>
         </div>
       </div>
     );

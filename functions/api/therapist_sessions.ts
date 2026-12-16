@@ -39,9 +39,11 @@ export async function onRequest(context: any) {
         const userRow = userRowRes.results?.[0];
         let dbUserId = userRow?.id;
 
-        if (!dbUserId && request.method !== 'POST') {
-            return new Response(JSON.stringify({ error: 'User mapping not found in database', hint: 'User might not have connected yet.' }), {
-                status: 404,
+        // A signed-in user with no row yet simply has no legacy Therapist sessions.
+        // GET queries below are scoped by verified UID and return an empty list.
+        if (!dbUserId && request.method === 'DELETE') {
+            return new Response(JSON.stringify({ error: 'Session not found or forbidden' }), {
+                status: 403,
                 headers: corsHeaders,
             });
         }

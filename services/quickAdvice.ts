@@ -126,9 +126,7 @@ export const FALLBACK_QUICK_ADVICE: QuickAdviceResponse = buildQuickFallback();
  */
 export function isQuickAdviceDegraded(r: QuickAdviceResponse): boolean {
   if (r.degraded === true) return true;
-  if (r.proTip === FALLBACK_PRO_TIP) return true;
-  const first = (r.suggestions as any).smooth?.[0]?.replies?.[0]?.reply;
-  return first === "hey";
+  return r.proTip === FALLBACK_PRO_TIP;
 }
 
 /**
@@ -255,7 +253,9 @@ export function normalizeQuickAdviceResponse(
       ? (safe as any).tacticalSummary.trim()
       : fallback.summary ?? normalizedV1.summary ?? 'Keep it light, match their energy, and leave an easy lane to reply.';
 
-  return {
+  let exposedFallbackFill = false;
+
+  const normalized = {
     ...normalizedV1,
     ...safe,
     extractedUnrepliedMessages,
@@ -277,11 +277,13 @@ export function normalizeQuickAdviceResponse(
     greenFlags: Array.isArray((safe as any).greenFlags) ? (safe as any).greenFlags : normalizedV1.vibeCheck.greenFlags,
     redFlags: Array.isArray((safe as any).redFlags) ? (safe as any).redFlags : normalizedV1.vibeCheck.redFlags,
     suggestions: (() => {
+      const fallbackReal = fallback.suggestions.real ?? fallback.suggestions.smooth;
+      const fallbackPlayful = fallback.suggestions.playful ?? fallback.suggestions.witty;
       const s = {
         ...normalizedV1.suggestions,
-        real: normalizeStyleList((rawSuggestions as any).real, fallback.suggestions.real ?? fallback.suggestions.smooth),
+        real: normalizeStyleList((rawSuggestions as any).real, fallbackReal),
         smooth: normalizeStyleList((rawSuggestions as any).smooth, fallback.suggestions.smooth),
-        playful: normalizeStyleList((rawSuggestions as any).playful, fallback.suggestions.playful ?? fallback.suggestions.witty),
+        playful: normalizeStyleList((rawSuggestions as any).playful, fallbackPlayful),
         bold: normalizeStyleList((rawSuggestions as any).bold, fallback.suggestions.bold),
         witty: normalizeStyleList((rawSuggestions as any).witty, fallback.suggestions.witty),
         authentic: normalizeStyleList((rawSuggestions as any).authentic, fallback.suggestions.authentic),
@@ -291,19 +293,33 @@ export function normalizeQuickAdviceResponse(
       // Bridge V2 <-> V1 tone names so the pre-012 UI (witty/authentic) and
       // V2 UI (real/playful) both render without empty tabs.
       const isFallbackList = (list: SuggestionOption[], fb: SuggestionOption[]) => list === fb;
-      if (s.playful.length > 0 && !isFallbackList(s.playful, fallback.suggestions.playful ?? fallback.suggestions.witty) && (s.witty === fallback.suggestions.witty || s.witty.length === 0)) {
+      if (s.playful.length > 0 && !isFallbackList(s.playful, fallbackPlayful) && (s.witty === fallback.suggestions.witty || s.witty.length === 0)) {
         s.witty = s.playful;
-      } else if (s.witty.length > 0 && !isFallbackList(s.witty, fallback.suggestions.witty) && (s.playful === (fallback.suggestions.playful ?? fallback.suggestions.witty) || s.playful.length === 0)) {
+      } else if (s.witty.length > 0 && !isFallbackList(s.witty, fallback.suggestions.witty) && (s.playful === fallbackPlayful || s.playful.length === 0)) {
         s.playful = s.witty;
       }
-      if (s.real.length > 0 && !isFallbackList(s.real, fallback.suggestions.real ?? fallback.suggestions.smooth) && (s.authentic === fallback.suggestions.authentic || s.authentic.length === 0)) {
+      if (s.real.length > 0 && !isFallbackList(s.real, fallbackReal) && (s.authentic === fallback.suggestions.authentic || s.authentic.length === 0)) {
         s.authentic = s.real;
-      } else if (s.authentic.length > 0 && !isFallbackList(s.authentic, fallback.suggestions.authentic) && (s.real === (fallback.suggestions.real ?? fallback.suggestions.smooth) || s.real.length === 0)) {
+      } else if (s.authentic.length > 0 && !isFallbackList(s.authentic, fallback.suggestions.authentic) && (s.real === fallbackReal || s.real.length === 0)) {
         s.real = s.authentic;
       }
+      // Any tone still backed solely by the degraded fallback list means the
+      // model failed to fill a required tab — surface that explicitly.
+      const fallbackLists = new Set<SuggestionOption[]>([
+        fallback.suggestions.smooth,
+        fallback.suggestions.bold,
+        fallback.suggestions.witty,
+        fallback.suggestions.authentic,
+        fallback.suggestions.yourStyle,
+        fallbackReal,
+        fallbackPlayful,
+      ].filter(Boolean));
+      exposedFallbackFill = [s.real, s.smooth, s.playful, s.bold, s.yourStyle].some((list) => fallbackLists.has(list));
       return s;
     })(),
   } as QuickAdviceResponse;
+  normalized.degraded = normalizedV1.degraded === true || safe.degraded === true || exposedFallbackFill;
+  return normalized;
 }
 
 

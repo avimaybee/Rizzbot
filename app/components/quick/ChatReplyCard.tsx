@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
 import { Check, Copy, Reply } from "lucide-react";
 import { ReplyHeroCard } from "./ReplyHeroCard";
@@ -7,7 +7,6 @@ import { PickedTray, type PickedItem } from "./PickedTray";
 import { FriendSummaryCard } from "./FriendSummaryCard";
 import { useScrollFade } from "../../utils/useScrollFade";
 import { haptics } from "../../utils/haptics";
-import { TONE_ORDER } from "../../utils/quickLogic";
 import type { QuickAdviceResponse, SuggestionOption } from "../../../types";
 import type { ReplyQuote } from "../../../services/chatApi";
 import { buildCopyPayload } from "../../../services/quickAdvice";
@@ -20,7 +19,7 @@ const toneOptions = [
   { key: "Smooth", help: null },
   { key: "Playful", help: null },
   { key: "Bold", help: null },
-  { key: "Your Style", help: "Uses your saved voice profile when available." },
+  { key: "Your Style", help: "Uses your saved voice samples when available." },
 ] as const;
 
 const toneKeyMap: Record<string, keyof QuickAdviceResponse["suggestions"]> = {
@@ -32,6 +31,15 @@ const toneKeyMap: Record<string, keyof QuickAdviceResponse["suggestions"]> = {
 };
 
 const labelToKey: Record<string, string> = { Real: "real", Smooth: "smooth", Playful: "playful", Bold: "bold", "Your Style": "yourStyle" };
+
+type FeedbackToneKey = "real" | "smooth" | "playful" | "bold" | "yourStyle";
+const VALID_TONE_KEYS: readonly FeedbackToneKey[] = ["real", "smooth", "playful", "bold", "yourStyle"];
+
+function safeToneKey(tone: string | undefined, fallback: FeedbackToneKey = "real"): FeedbackToneKey {
+  if (!tone) return fallback;
+  const mapped = labelToKey[tone] || tone.toLowerCase();
+  return (VALID_TONE_KEYS as readonly string[]).includes(mapped) ? (mapped as FeedbackToneKey) : fallback;
+}
 
 interface ChatReplyCardProps {
   turnId: string;
@@ -61,7 +69,7 @@ function toRevision(card: any): { variations: Array<{ bubbles: Array<{ text: str
   return { variations: v, sourceTone: (card as any).sourceTone, sourceOptionIndex: (card as any).sourceOptionIndex };
 }
 
-export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatReplyCardProps) {
+export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLine }: ChatReplyCardProps) {
   const { authUser, userId } = useAppContext();
   const prefersReducedMotion = useReducedMotion();
   const deck = toDeck(card);
@@ -75,12 +83,32 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
   const [showTip, setShowTip] = useState<string | null>(null);
   const [feedbackVotes, setFeedbackVotes] = useState<Record<string, "helpful" | "off">>({});
   const copyTimer = useRef<number | null>(null);
+  const pickedTimer = useRef<number | null>(null);
   const toneFade = useScrollFade();
 
   const pickedItems: PickedItem[] = useMemo(
     () => Object.entries(picked).map(([key, v]) => ({ key, tone: v.tone, text: v.text })),
     [picked]
   );
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      if (pickedTimer.current) window.clearTimeout(pickedTimer.current);
+    };
+  }, []);
+
+  const clearPickedTimer = () => {
+    if (pickedTimer.current) {
+      window.clearTimeout(pickedTimer.current);
+      pickedTimer.current = null;
+    }
+  };
+
+  const resetPickedCopied = () => {
+    clearPickedTimer();
+    setPickedCopied(false);
+  };
 
   const copyText = async (text: string, key: string, okLabel = "Copied"): Promise<boolean> => {
     if (!text) return false;
@@ -99,49 +127,135 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
     return true;
   };
 
+  const recordFeedback = (toneName: string, variation: number, rating: "helpful" | "off", bubbleIdx: number, suggestionType: FeedbackToneKey) => {
+    const key = `fb-${toneName}-${variation}-${bubbleIdx}`;
+    if (feedbackVotes[key] === rating) return;
+    haptics.light();
+    setFeedbackVotes((prev) => ({ ...prev, [key]: rating }));
+    if (authUser?.uid) {
+      saveFeedback(authUser.uid, {
+        source: "chat",
+        suggestionType,
+        rating,
+        recommendedAction: deck?.summary || "",
+      });
+    }
+    if (userId) {
+      void submitFeedback({
+        user_id: userId,
+        source: "chat",
+        suggestion_type: suggestionType,
+        rating: rating === "helpful" ? 1 : -1,
+        metadata: {
+          turnId,
+          tone: toneName,
+          variation,
+          bubble: bubbleIdx,
+        },
+      }).catch(() => {});
+    }
+  };
+
   if (revision) {
     const variations = revision.variations;
-    const idx = cursor[`rev-${turnId}`] || 0;
-    const current = variations.length ? variations[idx % variations.length] : null;
+    const variationIdx = variations.length ? (cursor[`rev-${turnId}`] || 0) % variations.length : 0;
+    const current = variations.length ? variations[variationIdx] : null;
+    const revisedBubbles = current ? current.bubbles.map((b) => ({ text: b.text, replyTo: b.replyTo ?? null })) : [];
+    const revisedText = revisedBubbles.map((b) => b.text).join("\n");
+    const revisedOption: SuggestionOption | null = current
+      ? { replies: [], conversationHook: "", bubbles: revisedBubbles, text: revisedText }
+      : null;
+    const revisionToneKey = safeToneKey(revision.sourceTone, "real");
+
+    const quoteRevision = (bubbleText: string, bubbleIdx?: number) => {
+      if (!onQuoteBubble) return;
+      haptics.light();
+      const suffix = variations.length > 1 ? ` #${variationIdx + 1}` : "";
+      onQuoteBubble({
+        author: `Kai (Revised${suffix})`,
+        text: bubbleText.slice(0, 400),
+        turnId,
+        tone: revisionToneKey,
+        optionIndex: variationIdx,
+        ...(typeof bubbleIdx === "number" ? { bubbleIndex: bubbleIdx } : {}),
+      });
+    };
+
+    const refineRevision = (bubbleIdx?: number) => {
+      if (!onRefine) return;
+      haptics.light();
+      const lineSuffix = typeof bubbleIdx === "number" ? `, line ${bubbleIdx + 1}` : "";
+      onRefine({
+        sourceTurnId: turnId,
+        tone: revisionToneKey,
+        optionIndex: variationIdx,
+        ...(typeof bubbleIdx === "number" ? { bubbleIndex: bubbleIdx } : {}),
+        label: `Refining Revised · Option ${variationIdx + 1}${lineSuffix}`,
+      });
+    };
+
     return (
       <section aria-label="Revised reply" className="mt-3 rounded-[20px] bg-[#FDFAF5] border border-[#E8E0D4] p-4">
         <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", textTransform: "uppercase", color: "rgba(26,18,8,0.55)", marginBottom: 8 }}>
           Revised reply
         </p>
-        {current ? (
-          <div className="space-y-2">
-            {current.bubbles.map((b, i) => (
-              <div key={i} className="flex items-center justify-end gap-1">
-                <button
-                  type="button"
-                  onClick={() => void copyText(b.text, `rev-${turnId}-${idx}-${i}`)}
-                  className="cursor-pointer"
-                  style={{ maxWidth: "88%", border: "none", background: "none", padding: 0, textAlign: "left" }}
-                  aria-label={current.bubbles.length > 1 ? `Copy revised line ${i + 1}` : "Copy revised reply"}
-                >
-                  <span style={{ display: "block", backgroundColor: "#F5E8E0", borderRadius: 12, borderTopRightRadius: 4, padding: "10px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 15, color: "#1A1208", lineHeight: 1.45 }}>
-                    {b.text}
-                  </span>
-                </button>
-              </div>
-            ))}
-            {variations.length > 1 && (
-              <div className="flex items-center justify-between pt-2" style={{ borderTop: "1px solid #E8E0D4" }}>
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)" }}>
-                  Variation {(idx % variations.length) + 1} of {variations.length}
-                </span>
-                <div className="flex gap-2">
-                  <button type="button" aria-label="Previous variation" onClick={() => setCursor((p) => ({ ...p, [`rev-${turnId}`]: (idx - 1 + variations.length) % variations.length }))} className="cursor-pointer" style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4", color: "#C8522A" }}>‹</button>
-                  <button type="button" aria-label="Next variation" onClick={() => setCursor((p) => ({ ...p, [`rev-${turnId}`]: (idx + 1) % variations.length }))} className="cursor-pointer" style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4", color: "#C8522A" }}>›</button>
-                </div>
+        {revisedOption ? (
+          <>
+            <ReplyHeroCard
+              selectedOption={revisedOption}
+              optionCount={variations.length}
+              activeTone="Revised"
+              cursor={variationIdx}
+              copiedKey={copiedKey}
+              prefersReducedMotion={prefersReducedMotion}
+              hideCopyAllBar
+              showCopyIcon
+              noTopMargin
+              onCopy={(text, key) => void copyText(text, key)}
+              onFeedback={(rating, idx) => recordFeedback("Revised", variationIdx, rating, idx, revisionToneKey)}
+              feedbackVotes={feedbackVotes}
+              onQuoteBubble={onQuoteBubble ? (bubbleText, idx) => quoteRevision(bubbleText, idx) : undefined}
+              onRefine={onRefine ? (_bubbleText, idx) => refineRevision(idx) : undefined}
+              onSelectVariation={(i) => { haptics.light(); setCursor((p) => ({ ...p, [`rev-${turnId}`]: i })); }}
+              onDragEnd={({ offset, velocity }) => {
+                if (variations.length <= 1) return;
+                const flick = Math.abs(offset.x) > 56 || (Math.abs(offset.x) > 24 && Math.abs(velocity.x) > 500);
+                if (!flick) return;
+                const dir = offset.x < 0 ? 1 : -1;
+                setCursor((p) => ({ ...p, [`rev-${turnId}`]: (variationIdx + dir + variations.length) % variations.length }));
+              }}
+            />
+            {(onQuoteBubble || onRefine) && (
+              <div className="mt-3 pt-2.5 flex items-center gap-2 border-t border-[#E8E0D4]">
+                {onQuoteBubble && (
+                  <button
+                    type="button"
+                    onClick={() => quoteRevision(revisedText)}
+                    className="cursor-pointer inline-flex items-center gap-1.5 transition-colors hover:bg-[#F5E8E0]"
+                    style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", padding: "0 13px" }}
+                  >
+                    <Reply size={13} strokeWidth={2.2} color="#C8522A" />
+                    Reply to this
+                  </button>
+                )}
+                {onRefine && (
+                  <button
+                    type="button"
+                    onClick={() => refineRevision()}
+                    className="cursor-pointer inline-flex items-center transition-colors hover:bg-[#F5E8E0]"
+                    style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#9E3B1A", padding: "0 8px" }}
+                  >
+                    Refine
+                  </button>
+                )}
               </div>
             )}
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: copiedKey?.startsWith(`rev-${turnId}`) ? "#58745A" : "rgba(26,18,8,0.4)" }}>
-              {copiedKey?.startsWith(`rev-${turnId}`) ? "Copied" : copyError || ""}
-            </p>
-          </div>
+          </>
         ) : (
           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)" }}>No revised lines saved.</p>
+        )}
+        {copyError && !copiedKey && (
+          <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{copyError}</p>
         )}
       </section>
     );
@@ -166,56 +280,28 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
       if (prev[key]) { const n = { ...prev }; delete n[key]; return n; }
       return { ...prev, [key]: { tone: resolvedTone, variation: cur, text } };
     });
-    setPickedCopied(false);
+    resetPickedCopied();
   };
 
   const handleCopyPicked = async () => {
     if (!pickedItems.length) return;
     const ok = await copyText(pickedItems.map((p) => p.text).join("\n\n"), `picked-${turnId}`);
-    if (ok) setPickedCopied(true);
+    if (ok) {
+      setPickedCopied(true);
+      clearPickedTimer();
+      pickedTimer.current = window.setTimeout(() => {
+        setPickedCopied(false);
+        pickedTimer.current = null;
+      }, 1500);
+    }
   };
 
   const optionIdx = options.length ? cur % options.length : 0;
 
-  const feedbackTypeForTone = (tone: Tone): "real" | "smooth" | "playful" | "bold" | "yourStyle" => {
-    if (tone === "Your Style") return "yourStyle";
-    return tone.toLowerCase() as "real" | "smooth" | "playful" | "bold";
-  };
-
-  const handleFeedback = (rating: "helpful" | "off", bubbleIdx: number) => {
-    const key = `fb-${resolvedTone}-${cur}-${bubbleIdx}`;
-    if (feedbackVotes[key]) return;
-    haptics.light();
-    setFeedbackVotes((prev) => ({ ...prev, [key]: rating }));
-    const suggestionType = feedbackTypeForTone(resolvedTone);
-    if (authUser?.uid) {
-      saveFeedback(authUser.uid, {
-        source: "chat",
-        suggestionType,
-        rating,
-        recommendedAction: deck.summary || "",
-      });
-    }
-    if (userId) {
-      void submitFeedback({
-        user_id: userId,
-        source: "chat",
-        suggestion_type: suggestionType,
-        rating: rating === "helpful" ? 1 : -1,
-        metadata: {
-          turnId,
-          tone: resolvedTone,
-          variation: cur,
-          bubble: bubbleIdx,
-        },
-      }).catch(() => {});
-    }
-  };
-
   const quoteActiveOption = (bubbleText?: string, bubbleIdx?: number) => {
     if (!onQuoteBubble || !selected) return;
     haptics.light();
-    const toneKey = labelToKey[resolvedTone] || resolvedTone.toLowerCase();
+    const toneKey = safeToneKey(resolvedTone);
     const label = `${resolvedTone} #${optionIdx + 1}`;
     const fullText = bubbleText || buildCopyPayload(selected);
     onQuoteBubble({
@@ -225,6 +311,20 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
       tone: toneKey,
       optionIndex: optionIdx,
       ...(typeof bubbleIdx === "number" ? { bubbleIndex: bubbleIdx } : {}),
+    });
+  };
+
+  const refineActiveOption = (bubbleIdx?: number) => {
+    if (!onRefine || !selected) return;
+    haptics.light();
+    const toneKey = safeToneKey(resolvedTone);
+    const lineSuffix = typeof bubbleIdx === "number" ? `, line ${bubbleIdx + 1}` : "";
+    onRefine({
+      sourceTurnId: turnId,
+      tone: toneKey,
+      optionIndex: optionIdx,
+      ...(typeof bubbleIdx === "number" ? { bubbleIndex: bubbleIdx } : {}),
+      label: `Refining ${resolvedTone} · Option ${optionIdx + 1}${lineSuffix}`,
     });
   };
 
@@ -246,6 +346,7 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
           onSelectTone={(k) => { setActiveTone(k); haptics.light(); }}
           showStyleTooltip={showTip}
           onToggleStyleTooltip={(k) => setShowTip((p) => (p ? null : k))}
+          onCloseStyleTooltip={() => setShowTip(null)}
           scrollFade={toneFade}
         />
         <ReplyHeroCard
@@ -256,12 +357,14 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
           copiedKey={copiedKey}
           prefersReducedMotion={prefersReducedMotion}
           hideCopyAllBar
+          emptyMessage={!selected ? "No reply options came back for this message. Try asking again or adding more context." : undefined}
           onCopy={(text, key) => void copyText(text, key)}
           onTogglePick={(idx, text) => handleTogglePick(idx, text)}
           pickedKeys={picked}
-          onFeedback={handleFeedback}
+          onFeedback={(rating, idx) => recordFeedback(resolvedTone, cur, rating, idx, safeToneKey(resolvedTone))}
           feedbackVotes={feedbackVotes}
           onQuoteBubble={onQuoteBubble ? (bubbleText, idx) => quoteActiveOption(bubbleText, idx) : undefined}
+          onRefine={onRefine ? (_bubbleText, idx) => refineActiveOption(idx) : undefined}
           onSelectVariation={(i) => { haptics.light(); setCursor((p) => ({ ...p, [resolvedTone]: i })); }}
           onDragEnd={({ offset, velocity }) => {
             if (options.length <= 1) return;
@@ -276,11 +379,23 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
             <button
               type="button"
               onClick={() => quoteActiveOption()}
-              className="cursor-pointer inline-flex items-center gap-1.5 transition-colors hover:bg-[#F5E8E0]"
+              disabled={!selected}
+              className="cursor-pointer inline-flex items-center gap-1.5 transition-colors hover:bg-[#F5E8E0] disabled:opacity-40 disabled:cursor-not-allowed"
               style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", padding: "0 13px" }}
             >
               <Reply size={13} strokeWidth={2.2} color="#C8522A" />
               Reply to this
+            </button>
+          )}
+          {onRefine && (
+            <button
+              type="button"
+              onClick={() => refineActiveOption()}
+              disabled={!selected}
+              className="cursor-pointer inline-flex items-center transition-colors hover:bg-[#F5E8E0] disabled:opacity-40 disabled:cursor-not-allowed"
+              style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#9E3B1A", padding: "0 8px" }}
+            >
+              Refine
             </button>
           )}
           <button
@@ -290,7 +405,8 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
               const text = buildCopyPayload(selected);
               void copyText(text, `copyall-${resolvedTone}-${cur}`);
             }}
-            className="cursor-pointer inline-flex items-center gap-1.5 transition-colors ml-auto hover:opacity-90"
+            disabled={!selected}
+            className="cursor-pointer inline-flex items-center gap-1.5 transition-colors ml-auto hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
             style={{
               height: 38,
               borderRadius: 10,
@@ -312,13 +428,12 @@ export function ChatReplyCard({ turnId, card, onQuoteBubble, onCopyLine }: ChatR
         items={pickedItems}
         copied={pickedCopied}
         onCopyAll={() => void handleCopyPicked()}
-        onRemove={(key) => { setPicked((p) => { const n = { ...p }; delete n[key]; return n; }); setPickedCopied(false); }}
-        onClear={() => { setPicked({}); setPickedCopied(false); }}
+        onRemove={(key) => { setPicked((p) => { const n = { ...p }; delete n[key]; return n; }); resetPickedCopied(); }}
+        onClear={() => { setPicked({}); resetPickedCopied(); }}
       />
       {deck.summary ? (
         <FriendSummaryCard summary={deck.summary} shouldWait={Boolean(deck.shouldWait)} extractedUnrepliedMessages={deck.extracted || []} />
       ) : null}
-      <p className="sr-only" aria-live="off">{TONE_ORDER.join(",")}</p>
       {copyError && !copiedKey && (
         <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{copyError}</p>
       )}

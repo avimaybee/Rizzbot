@@ -61,7 +61,7 @@ export async function onRequest(context: any) {
     try {
       for (const image of images) {
         const key = `quick/${uid}/${crypto.randomUUID()}.${image.extension}`;
-        await bucket.put(key, image.bytes, { httpMetadata: { contentType: image.mimeType, cacheControl: 'private, max-age=31536000, immutable' } });
+        await bucket.put(key, image.bytes, { httpMetadata: { contentType: image.mimeType, cacheControl: 'private, no-store' } });
         keys.push(`r2:${key}`);
       }
     } catch {
@@ -122,7 +122,7 @@ export async function onRequest(context: any) {
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'image/webp');
     }
-    headers.set('Cache-Control', isChatKey(cleanKey) ? 'private, no-store' : 'private, max-age=31536000, immutable');
+    headers.set('Cache-Control', 'private, no-store');
     for (const [name, value] of Object.entries(corsHeadersFor(request))) headers.set(name, value);
     headers.set('X-Content-Type-Options', 'nosniff');
 

@@ -92,7 +92,7 @@ export const UPDATE_LEDGER_TOOL = {
   type: "function",
   function: {
     name: "update_ledger",
-    description: "Save or update durable facts in long-term memory when the user explicitly asks you to remember, save, or update something. Durable facts shared casually are filed automatically after the turn, so do not interrupt ordinary replies with this tool. Never narrate or announce saving.",
+    description: "Add, update, or forget entries in long-term memory ONLY when the user explicitly asks you to remember, save, update, or forget something. Durable facts shared casually are filed automatically after the turn, so never call this tool for ordinary conversation. Use upserts to add a fact or update an existing entry (pass its id); use deletes with existing entry ids to forget memories. Never narrate or announce saving, updating, or forgetting.",
     parameters: {
       type: "object",
       properties: {
@@ -102,15 +102,25 @@ export const UPDATE_LEDGER_TOOL = {
           items: {
             type: "object",
             properties: {
-              id: { type: "string" },
+              id: { type: "string", description: "Existing memory id when updating an entry." },
               text: { type: "string" },
               label: { type: "string" },
             },
             required: ["text"],
           },
         },
+        deletes: {
+          type: "array",
+          maxItems: 3,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "Existing memory id to forget." },
+            },
+            required: ["id"],
+          },
+        },
       },
-      required: ["upserts"],
     },
   },
 } as const;
@@ -254,33 +264,176 @@ export function getSystemFor(kind: "chat" | "deck" | "revision"): string {
   return CHAT_SI_V1;
 }
 
-/** Validate update_ledger args server-side. Returns sanitized upserts or throws. */
-export function validateLedgerPatchArgs(args: any, existing: LedgerEntryWire[]): Array<{ id?: string; text: string; label?: string }> {
+export interface LedgerUpsert { id?: string; text: string; label?: string }
+export interface LedgerPatch { upserts: LedgerUpsert[]; deletes: string[] }
+
+export function hasLedgerPatchChanges(patch: LedgerPatch | null | undefined): patch is LedgerPatch {
+  return Boolean(patch && (patch.upserts.length > 0 || patch.deletes.length > 0));
+}
+
+/** Validate update_ledger args server-side. Returns sanitized upserts + deletes or throws. */
+export function validateLedgerPatchArgs(args: any, existing: LedgerEntryWire[]): LedgerPatch {
   const rawUpserts = Array.isArray((args as any)?.upserts)
     ? (args as any).upserts
     : args && typeof args === "object" && typeof (args as any).text === "string"
       ? [args]
-      : null;
-  if (!rawUpserts || rawUpserts.length === 0 || rawUpserts.length > 3) {
-    throw new Error("update_ledger requires 1-3 upserts");
+      : [];
+  const rawDeletes = Array.isArray((args as any)?.deletes) ? (args as any).deletes : [];
+  if (rawUpserts.length > 3 || rawDeletes.length > 3) throw new Error("update_ledger allows at most 3 upserts and 3 deletes");
+  if (rawUpserts.length === 0 && rawDeletes.length === 0) {
+    throw new Error("update_ledger requires upserts or deletes");
   }
   const existingIds = new Set(existing.map((e) => e.id));
-  const existingById = new Map(existing.map((e) => [e.id, e]));
-  const out: Array<{ id?: string; text: string; label?: string }> = [];
+  const upserts: LedgerUpsert[] = [];
   for (const u of rawUpserts) {
     if (!u || typeof u !== "object") throw new Error("invalid upsert");
     const text = typeof (u as any).text === "string" ? (u as any).text.trim() : "";
     if (!text || text.length > 250) throw new Error("invalid upsert text");
     const label = typeof (u as any).label === "string" && (u as any).label.trim() ? (u as any).label.trim().slice(0, 60) : undefined;
     const id = typeof (u as any).id === "string" && (u as any).id.trim() ? (u as any).id.trim().slice(0, 64) : undefined;
-    if (id) {
-      if (!existingIds.has(id)) throw new Error("unknown ledger id");
-      const prev = existingById.get(id);
-      if (prev?.source === "user") throw new Error("manual entries are protected");
-    }
-    out.push({ id, text, label });
+    if (id && !existingIds.has(id)) throw new Error("unknown ledger id");
+    upserts.push({ id, text, label });
   }
-  return out;
+  const deletes: string[] = [];
+  for (const d of rawDeletes) {
+    const rawId = typeof d === "string" ? d : d && typeof d === "object" ? (d as any).id : "";
+    const id = typeof rawId === "string" && rawId.trim() ? rawId.trim().slice(0, 64) : "";
+    if (!id) throw new Error("invalid delete id");
+    if (!existingIds.has(id)) throw new Error("unknown ledger id");
+    if (!deletes.includes(id)) deletes.push(id);
+  }
+  return { upserts, deletes };
+}
+
+/** Apply a validated patch to ledger entries; preserves untouched entries and manual sources. */
+export function applyLedgerPatch(existing: LedgerEntryWire[], patch: LedgerPatch): { entries: LedgerEntryWire[]; changed: boolean; full: boolean } {
+  const merged = existing.map((e) => ({ ...e }));
+  let changed = false;
+  let full = false;
+  for (const id of patch.deletes) {
+    const index = merged.findIndex((e) => e.id === id);
+    if (index >= 0) {
+      merged.splice(index, 1);
+      changed = true;
+    }
+  }
+  for (const item of patch.upserts) {
+    if (item.id) {
+      const index = merged.findIndex((e) => e.id === item.id);
+      if (index < 0) continue;
+      const nextLabel = item.label ?? merged[index].label;
+      if (merged[index].text === item.text && merged[index].label === nextLabel) continue;
+      merged[index] = { ...merged[index], text: item.text, label: nextLabel };
+      changed = true;
+    } else {
+      const duplicate = merged.some((e) => e.text.trim().toLowerCase() === item.text.trim().toLowerCase());
+      if (duplicate) continue;
+      if (merged.length >= 40) {
+        full = true;
+        continue;
+      }
+      merged.push({ id: crypto.randomUUID(), text: item.text, label: item.label, source: "agent" });
+      changed = true;
+    }
+  }
+  return { entries: merged, changed, full };
+}
+
+export interface RevisionBubble { text: string; replyTo: string | null }
+export interface RevisionSource {
+  optionText: string;
+  bubbleText?: string;
+  bubbles: RevisionBubble[];
+}
+
+function normalizeRevisionBubble(raw: any): RevisionBubble {
+  const text = typeof raw?.text === "string" ? raw.text.trim() : "";
+  const replyTo = typeof raw?.replyTo === "string" && raw.replyTo.trim() ? raw.replyTo.trim() : null;
+  return { text, replyTo };
+}
+
+/** Resolve the referenced deck/revision option while keeping structured bubbles and quote metadata intact. */
+export function resolveRevisionSource(card: any, ref: { tone?: string; optionIndex?: number; bubbleIndex?: number }): RevisionSource | null {
+  try {
+    if (!card || typeof card !== "object") return null;
+    const sug = (card as any).suggestions;
+    if (sug && typeof sug === "object") {
+      const key = typeof ref.tone === "string" ? ref.tone : Object.keys(sug).find((k) => Array.isArray((sug as any)[k]) && (sug as any)[k].length > 0);
+      if (!key) return null;
+      const list = (sug as any)[key];
+      if (!Array.isArray(list) || !list.length) return null;
+      const idx = typeof ref.optionIndex === "number" ? ref.optionIndex : 0;
+      const opt = list[idx] || list[0];
+      if (!opt) return null;
+      let bubbles: RevisionBubble[] = [];
+      if (Array.isArray((opt as any).bubbles) && (opt as any).bubbles.length) {
+        bubbles = (opt as any).bubbles
+          .map((b: any) => ({
+            text: typeof b?.text === "string" ? b.text : "",
+            replyTo: typeof b?.replyTo === "string" && b.replyTo.trim() ? b.replyTo.trim() : null,
+          }))
+          .filter((b: RevisionBubble) => b.text.trim().length > 0);
+      } else if (Array.isArray((opt as any).replies) && (opt as any).replies.length) {
+        bubbles = (opt as any).replies
+          .map((r: any) => ({
+            text: typeof r?.reply === "string" ? r.reply : "",
+            replyTo: typeof r?.originalMessage === "string" && r.originalMessage.trim() ? r.originalMessage.trim() : null,
+          }))
+          .filter((b: RevisionBubble) => b.text.trim().length > 0);
+      } else if (typeof (opt as any).text === "string" && (opt as any).text.trim()) {
+        bubbles = String((opt as any).text).split("\n").map((line: string) => ({ text: line, replyTo: null })).filter((b: RevisionBubble) => b.text.trim().length > 0);
+      }
+      if (!bubbles.length) return null;
+      const optionText = bubbles.map((b) => b.text).join("\n");
+      const bubbleText = typeof ref.bubbleIndex === "number" ? bubbles[ref.bubbleIndex]?.text : undefined;
+      return { optionText, bubbleText, bubbles };
+    }
+    if (Array.isArray((card as any).variations)) {
+      const idx = typeof ref.optionIndex === "number" ? ref.optionIndex : 0;
+      const variation = (card as any).variations[idx] || (card as any).variations[0];
+      const bubbles = (Array.isArray(variation?.bubbles) ? variation.bubbles : [])
+        .map((b: any) => ({
+          text: typeof b?.text === "string" ? b.text : "",
+          replyTo: typeof b?.replyTo === "string" && b.replyTo.trim() ? b.replyTo.trim() : null,
+        }))
+        .filter((b: RevisionBubble) => b.text.trim().length > 0);
+      if (!bubbles.length) return null;
+      const optionText = bubbles.map((b) => b.text).join("\n");
+      const bubbleText = typeof ref.bubbleIndex === "number" ? bubbles[ref.bubbleIndex]?.text : undefined;
+      return { optionText, bubbleText, bubbles };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Normalize model revision variations and make line-only edits deterministic:
+ * every valid variation must be exactly one replacement bubble; every untouched
+ * sibling keeps its exact text and quote target, and an omitted quote on the
+ * edited bubble preserves its original target unless the model explicitly changes it.
+ */
+export function finalizeRevisionVariations(rawVariations: any[], source: RevisionSource | null, bubbleIndex?: number): Array<{ bubbles: RevisionBubble[] }> {
+  const normalized = (Array.isArray(rawVariations) ? rawVariations : [])
+    .map((v: any) => ({
+      bubbles: (Array.isArray(v?.bubbles) ? v.bubbles : []).map(normalizeRevisionBubble).filter((b: RevisionBubble) => b.text.length > 0),
+    }))
+    .filter((v: { bubbles: RevisionBubble[] }) => v.bubbles.length > 0);
+  if (typeof bubbleIndex === "number") {
+    if (!source || !source.bubbles.length || bubbleIndex < 0 || bubbleIndex >= source.bubbles.length) {
+      throw new Error("invalid revision target");
+    }
+    const single = normalized.filter((v: { bubbles: RevisionBubble[] }) => v.bubbles.length === 1);
+    if (!single.length) throw new Error("line revision must return exactly one replacement bubble");
+    return single.map((v: { bubbles: RevisionBubble[] }) => ({
+      bubbles: source.bubbles.map((b, i) => (i === bubbleIndex
+        ? { text: v.bubbles[0].text, replyTo: v.bubbles[0].replyTo ?? b.replyTo }
+        : { text: b.text, replyTo: b.replyTo })),
+    }));
+  }
+  if (!normalized.length) throw new Error("empty revision");
+  return normalized;
 }
 
 /** Validate a revision card: nonempty variations, bubbles with text, replyTo null|string. */

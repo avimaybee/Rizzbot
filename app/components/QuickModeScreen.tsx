@@ -5,8 +5,11 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   Camera,
   ChevronLeft,
+  ChevronRight,
   Clock,
+  Mic,
   Pencil,
+  Square,
   Tag,
   X,
 } from "lucide-react";
@@ -16,8 +19,14 @@ import { Skeleton } from "./ui/Skeleton";
 import { useToast } from "./ui/Toast";
 import { haptics } from "../utils/haptics";
 import { useAppContext } from "../app-context";
-import { getQuickAdvice } from "../../services/quickAdviceService";
-import { createSession, flushPendingSessions, queuePendingSession, recordActivity, submitFeedback } from "../../services/dbService";
+import {
+  buildQuickPromptFromRequest,
+  getQuickAdvice,
+  QUICK_PROMPT_LIMIT,
+} from "../../services/quickAdviceService";
+import { useVoiceRecorder } from "../hooks/useVoiceRecorder";
+import { transcribeAudio } from "../../services/voiceService";
+import { createSession, flushPendingSessions, queuePendingSession, submitFeedback } from "../../services/dbService";
 import { logSession, saveFeedback } from "../../services/feedbackService";
 import { QuickAdviceRequest, QuickAdviceResponse } from "../../types";
 import { isQuickAdviceDegraded } from "../../services/quickAdvice";
@@ -81,6 +90,35 @@ const toOptimizedPreview = async (file: File): Promise<string> => {
   return optimized.preview;
 };
 
+const MAX_TEXTAREA_HEIGHT = 220;
+const PLACEHOLDER_SUMMARY = "Keep it light, match their energy, and leave an easy lane to reply.";
+
+function resizeQuickTextarea(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT);
+  el.style.height = `${next}px`;
+  el.style.overflowY = el.scrollHeight > MAX_TEXTAREA_HEIGHT ? "auto" : "hidden";
+}
+
+function insertTranscriptAt(current: string, transcript: string, rawCursor: number | null) {
+  const cursor = Math.min(Math.max(0, rawCursor ?? current.length), current.length);
+  const before = current.slice(0, cursor);
+  const after = current.slice(cursor);
+  const sepBefore = before.length > 0 && !/[\s\n]$/.test(before) ? " " : "";
+  const sepAfter = after.length > 0 && !/^[\s\n]/.test(after) ? " " : "";
+  return {
+    next: before + sepBefore + transcript + sepAfter + after,
+    cursor: (before + sepBefore + transcript).length,
+  };
+}
+
+type QuickSaveState =
+  | { status: "saving" }
+  | { status: "saved"; note?: string }
+  | { status: "queued"; note?: string }
+  | { status: "failed"; note: string };
+
 export function QuickModeScreen() {
   const navigate = useNavigate();
   const { toast } = useToast();
@@ -89,6 +127,7 @@ export function QuickModeScreen() {
   const [showResults, setShowResults] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [theirMessage, setTheirMessage] = useSessionState("quick_theirMessage", "", authUser?.uid);
+  const [goal, setGoal] = useSessionState("quick_goal", "", authUser?.uid);
   const [yourDraft, setYourDraft] = useSessionState("quick_yourDraft", "", authUser?.uid);
   const [context, setContext] = useSessionState<ContextOption>("quick_context", "new", authUser?.uid);
   const [activeTone, setActiveTone] = useSessionState<Tone>("quick_tone", "Real", authUser?.uid);
@@ -97,6 +136,9 @@ export function QuickModeScreen() {
   const prefersReducedMotion = useReducedMotion();
   const [screenshots, setScreenshots] = useState<string[]>([]);
   const [result, setResult] = useState<QuickAdviceResponse | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [saveState, setSaveState] = useState<QuickSaveState | null>(null);
+  const [processingImages, setProcessingImages] = useState(false);
   const [feedbackVotes, setFeedbackVotes] = useState<Record<string, "helpful" | "off">>({});
   const [picked, setPicked] = useState<Record<string, { tone: string; variation: number; text: string }>>({});
   const [pickedCopied, setPickedCopied] = useState(false);
@@ -109,8 +151,12 @@ export function QuickModeScreen() {
   });
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const pickedCopyTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const goalRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastFocusedFieldRef = useRef<"theirMessage" | "goal" | "yourDraft">("theirMessage");
   const mountedRef = useRef(true);
+  const imageJobsRef = useRef(0);
   const analysisAbortRef = useRef<AbortController | null>(null);
   const resultsTopRef = useRef<HTMLDivElement | null>(null);
   const [loadingElapsed, setLoadingElapsed] = useState(0);
@@ -118,6 +164,29 @@ export function QuickModeScreen() {
   const [loadingLines, setLoadingLines] = useState<string[]>(() => shuffledLoadingLines());
   const [modelStatus, setModelStatus] = useState<{ model: string; effort: string; attempt: number } | null>(null);
   const [confirmAction, setConfirmAction] = useState<null | "edit" | "redo">(null);
+  const [keyboardInset, setKeyboardInset] = useState(0);
+  const [dictationTarget, setDictationTarget] = useState<"theirMessage" | "goal" | "yourDraft" | null>(null);
+  const [dictationTranscribing, setDictationTranscribing] = useState(false);
+  const [dictationError, setDictationError] = useState<string | null>(null);
+  const dictationAbortRef = useRef<AbortController | null>(null);
+  const dictationCursorRef = useRef<number | null>(null);
+  const dictationTargetRef = useRef<"theirMessage" | "goal" | "yourDraft" | null>(null);
+  const dictationStartingRef = useRef(false);
+  const lastAttemptRef = useRef(0);
+  const theirMessageTextRef = useRef(theirMessage);
+  theirMessageTextRef.current = theirMessage;
+  const goalTextRef = useRef(goal);
+  goalTextRef.current = goal;
+  const yourDraftTextRef = useRef(yourDraft);
+  yourDraftTextRef.current = yourDraft;
+  const {
+    isRecording: dictationRecording,
+    recordingTime: dictationSeconds,
+    error: recorderError,
+    startRecording: startDictationRecording,
+    stopRecording: stopDictationRecording,
+    clearRecording: clearDictationRecording,
+  } = useVoiceRecorder();
 
   // Restore the last analysis after a refresh so results aren't lost.
   // Screenshots themselves aren't restored (too big for sessionStorage) —
@@ -144,11 +213,10 @@ export function QuickModeScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authUser?.uid]);
 
-  // Scroll to the top of results when a new analysis lands
+  // Scroll to the top of results when a new analysis lands (keep header controls visible)
   useEffect(() => {
     if (showResults) {
       window.scrollTo({ top: 0, behavior: "auto" });
-      resultsTopRef.current?.scrollIntoView({ behavior: "auto", block: "start" });
     }
   }, [showResults, result]);
 
@@ -157,8 +225,34 @@ export function QuickModeScreen() {
     return () => {
       mountedRef.current = false;
       analysisAbortRef.current?.abort();
+      dictationAbortRef.current?.abort();
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      if (pickedCopyTimerRef.current) window.clearTimeout(pickedCopyTimerRef.current);
     };
   }, []);
+
+  // Keep the sticky Analyze CTA above the iOS keyboard when visualViewport shrinks.
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const update = () => {
+      const inset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      setKeyboardInset(inset > 80 ? Math.round(inset) : 0);
+    };
+    update();
+    vv.addEventListener("resize", update);
+    vv.addEventListener("scroll", update);
+    window.addEventListener("resize", update);
+    return () => {
+      vv.removeEventListener("resize", update);
+      vv.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (recorderError) haptics.error();
+  }, [recorderError]);
 
   useEffect(() => {
     runWellbeingCheck(); if (!(activeTone in toneMap)) setActiveTone("Real"); try { sessionStorage.removeItem("quick_screenshots"); if (authUser?.uid) sessionStorage.removeItem(`quick_screenshots_${authUser.uid}`); } catch {}
@@ -179,30 +273,124 @@ export function QuickModeScreen() {
 
   const toneHasOptions = (key: Tone) => (result?.suggestions[toneMap[key]]?.length ?? 0) > 0;
 
-  const handleUpload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const promptChars = useMemo(
+    () =>
+      buildQuickPromptFromRequest({
+        theirMessage: theirMessage.trim() || (screenshots.length > 0 ? "Analyze the conversation screenshot" : ""),
+        goal: screenshots.length > 0 ? goal.trim() : undefined,
+        yourDraft: yourDraft.trim() || undefined,
+        context,
+        screenshots: screenshots.length > 0 ? screenshots : undefined,
+        userStyle: userProfile || undefined,
+        userId: authUser?.uid,
+      }).length,
+    [theirMessage, goal, yourDraft, context, screenshots, userProfile, authUser?.uid]
+  );
+  const promptTooLong = promptChars > QUICK_PROMPT_LIMIT;
+  const showPromptCount = promptChars >= QUICK_PROMPT_LIMIT - 2000;
+  const canAnalyze =
+    (theirMessage.trim().length > 0 || screenshots.length > 0) &&
+    !promptTooLong &&
+    !dictationRecording &&
+    !dictationTranscribing;
 
+  const readSummary = useMemo(() => {
+    if (!result) return "";
+    const candidates = [result.summary, result.tacticalSummary, isDegraded ? "" : result.proTip];
+    for (const candidate of candidates) {
+      const value = typeof candidate === "string" ? candidate.trim() : "";
+      if (value && value !== PLACEHOLDER_SUMMARY) return value;
+    }
+    return "";
+  }, [result, isDegraded]);
+
+  const waitMessage = result?.suggestions?.wait?.trim() || "";
+  const showWaitBanner = Boolean(result && (waitMessage || result.shouldWait) && !waitDismissed);
+
+  const clearPickedCopyTimer = () => {
+    if (pickedCopyTimerRef.current !== null) {
+      window.clearTimeout(pickedCopyTimerRef.current);
+      pickedCopyTimerRef.current = null;
+    }
+  };
+
+  const updatePickedCopied = (copied: boolean) => {
+    clearPickedCopyTimer();
+    setPickedCopied(copied);
+    if (copied) {
+      pickedCopyTimerRef.current = window.setTimeout(() => {
+        pickedCopyTimerRef.current = null;
+        if (mountedRef.current) setPickedCopied(false);
+      }, 1500);
+    }
+  };
+
+  const attachImages = async (files: File[], verb: "attached" | "pasted") => {
+    if (files.length === 0) return;
     const remainingSlots = MAX_QUICK_SCREENSHOTS - screenshots.length;
     if (remainingSlots <= 0) {
-      toast("Maximum 10 screenshots allowed", "error");
+      toast("Maximum 10 screenshots — remove one to add another", "error");
       return;
     }
-
-    const picked = Array.from(files).slice(0, remainingSlots);
+    const kept = files.slice(0, remainingSlots);
+    const overflow = files.length - kept.length;
+    imageJobsRef.current += 1;
+    setProcessingImages(true);
     try {
-      const encoded = await Promise.all(picked.map((f) => toOptimizedPreview(f)));
-      setScreenshots((prev) => clampScreenshotList(prev, encoded, MAX_QUICK_SCREENSHOTS));
-      toast(`${encoded.length} screenshot(s) attached`, "success");
-    } catch {
-      toast("Could not read one or more screenshots", "error");
+      const results = await Promise.allSettled(kept.map((f) => toOptimizedPreview(f)));
+      const encoded: string[] = [];
+      let failed = 0;
+      for (const result of results) {
+        if (result.status === "fulfilled") encoded.push(result.value);
+        else failed += 1;
+      }
+      if (encoded.length > 0) {
+        setScreenshots((prev) => clampScreenshotList(prev, encoded, MAX_QUICK_SCREENSHOTS));
+      }
+      if (encoded.length === 0) {
+        toast("Couldn’t read that image — try PNG or JPG.", "error");
+      } else if (failed > 0 || overflow > 0) {
+        const bits = [`${encoded.length} ${verb}`];
+        if (failed > 0) bits.push(`${failed} couldn’t be read — try PNG or JPG`);
+        if (overflow > 0) bits.push(`${overflow} extra skipped (max 10)`);
+        toast(bits.join(" · "), "error");
+      } else {
+        toast(`${encoded.length} screenshot${encoded.length === 1 ? "" : "s"} ${verb}`, "success");
+      }
+    } finally {
+      imageJobsRef.current = Math.max(0, imageJobsRef.current - 1);
+      if (mountedRef.current && imageJobsRef.current === 0) setProcessingImages(false);
+    }
+  };
+
+  const handleUpload = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    try {
+      await attachImages(Array.from(files), "attached");
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
 
-  const handlePaste = async (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
+  const insertPastedText = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const append = (prev: string) => (prev.trim() ? `${prev.replace(/\s+$/, "")} ${clean}` : clean);
+    const target =
+      lastFocusedFieldRef.current === "yourDraft" && (showDraftInput || yourDraft.trim())
+        ? "yourDraft"
+        : lastFocusedFieldRef.current === "goal" && screenshots.length > 0
+        ? "goal"
+        : "theirMessage";
+    if (target === "yourDraft") setYourDraft(append);
+    else if (target === "goal") setGoal(append);
+    else setTheirMessage(append);
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent | ClipboardEvent) => {
+    const clipboardData = e.clipboardData;
+    const items = clipboardData?.items;
+    if (!clipboardData || !items) return;
     const imageFiles: File[] = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -212,22 +400,33 @@ export function QuickModeScreen() {
       }
     }
     if (imageFiles.length === 0) return;
-    e.preventDefault();
-    const remainingSlots = MAX_QUICK_SCREENSHOTS - screenshots.length;
-    if (remainingSlots <= 0) {
-      toast("Maximum 10 screenshots allowed", "error");
-      return;
+    const plainText = clipboardData.getData("text/plain") || "";
+    const target = e.target;
+    const editableTarget =
+      target instanceof HTMLElement &&
+      (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.isContentEditable);
+    if (plainText.trim()) {
+      if (editableTarget) {
+        // Let the browser insert the accompanying text into the focused field.
+      } else {
+        e.preventDefault();
+        insertPastedText(plainText);
+      }
+    } else {
+      e.preventDefault();
     }
-    try {
-      const encoded = await Promise.all(
-        imageFiles.slice(0, remainingSlots).map((f) => toOptimizedPreview(f))
-      );
-      setScreenshots((prev) => clampScreenshotList(prev, encoded, MAX_QUICK_SCREENSHOTS));
-      toast(`${encoded.length} screenshot(s) pasted`, "success");
-    } catch {
-      toast("Could not read pasted image", "error");
-    }
+    await attachImages(imageFiles, "pasted");
   };
+
+  useEffect(() => {
+    if (showResults || isLoading) return;
+    const onPaste = (e: ClipboardEvent) => {
+      void handlePaste(e);
+    };
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showResults, isLoading, screenshots.length, theirMessage, goal, yourDraft, showDraftInput]);
 
   const handleAnalyze = async () => {
     if (isLoading || analysisAbortRef.current) return;
@@ -235,19 +434,32 @@ export function QuickModeScreen() {
       toast("Add a message or screenshot first", "error");
       return;
     }
+    if (promptTooLong) {
+      toast("That’s a bit too long — shorten the message or draft.", "error");
+      return;
+    }
 
     const controller = new AbortController();
     analysisAbortRef.current = controller;
     setIsLoading(true);
     setShowResults(false);
+    setResult(null);
+    setAnalysisError(null);
+    setSaveState(authUser?.uid ? { status: "saving" } : null);
+    try {
+      if (authUser?.uid) sessionStorage.removeItem(`quick_last_result_${authUser.uid}`);
+    } catch {
+      // Cache cleanup is best-effort.
+    }
     setFeedbackVotes({});
     setPicked({});
-    setPickedCopied(false);
+    updatePickedCopied(false);
     setWaitDismissed(false);
     setCursor({ Real: 0, Smooth: 0, Playful: 0, Bold: 0, "Your Style": 0 });
     setLoadingElapsed(0);
     setLoadingLines(shuffledLines());
     setModelStatus(null);
+    lastAttemptRef.current = 0;
     haptics.medium();
 
     const loadingTimer = setInterval(() => {
@@ -257,7 +469,8 @@ export function QuickModeScreen() {
     try {
       const quickRequest: QuickAdviceRequest = {
         signal: controller.signal,
-        theirMessage: theirMessage.trim() || "Analyze the conversation screenshot",
+        theirMessage: theirMessage.trim() || (screenshots.length > 0 ? "Analyze the conversation screenshot" : ""),
+        goal: screenshots.length > 0 ? goal.trim() || undefined : undefined,
         yourDraft: yourDraft.trim() || undefined,
         context,
         screenshots: screenshots.length ? screenshots : undefined,
@@ -265,7 +478,12 @@ export function QuickModeScreen() {
         userId: authUser?.uid,
       };
       const response = await getQuickAdvice(quickRequest, (s) => {
-        if (mountedRef.current) setModelStatus(s);
+        if (!mountedRef.current) return;
+        if (s.attempt !== lastAttemptRef.current) {
+          lastAttemptRef.current = s.attempt;
+          setLoadingElapsed(0);
+        }
+        setModelStatus(s);
       });
       const isV2 = Boolean(response.summary);
       const derivedGhostRisk = isV2
@@ -301,17 +519,18 @@ export function QuickModeScreen() {
           if (!mountedRef.current) return;
           applyLearnedProfile(updatedProfile);
           if (newCount && newCount > 0) {
-            toast(`voice notes updated · picked up ${newCount} new tell${newCount > 1 ? "s" : ""}`, "success");
+            toast(`writing style updated · learned ${newCount} new tell${newCount > 1 ? "s" : ""}`, "success");
           }
         });
       }
 
       if (authUser?.uid) {
         void (async () => {
-          logSession(authUser.uid, "quick", undefined, derivedGhostRisk);
-          void recordActivity(authUser.uid).catch(() => {});
-          // Upload screenshots to R2 for durable history; fall back to inline data URLs offline
+          try { logSession(authUser.uid, "quick", undefined, derivedGhostRisk); } catch { /* non-blocking */ }
+          // Upload screenshots to R2 for durable history. Never fall back to inline
+          // data URLs: if media saving fails, save the text-only result and say so.
           let storedImageRefs: string[] | undefined = undefined;
+          let mediaSaveFailed = false;
           try {
             if (screenshots.length > 0) {
               const uploadable = screenshots.map((src) => {
@@ -325,11 +544,18 @@ export function QuickModeScreen() {
             }
           } catch {
             storedImageRefs = undefined;
+            mediaSaveFailed = true;
           }
-          const historyScreenshots = storedImageRefs && storedImageRefs.length > 0 ? storedImageRefs : screenshots;
+          const historyScreenshots = storedImageRefs && storedImageRefs.length > 0 ? storedImageRefs : [];
           const sessionResult = {
             v: 2,
-            request: { screenshots: historyScreenshots, theirMessage, yourDraft, context },
+            request: {
+              screenshots: historyScreenshots,
+              theirMessage,
+              goal: screenshots.length > 0 ? goal.trim() || undefined : undefined,
+              yourDraft,
+              context,
+            },
             response, vibeCheck: response.vibeCheck, suggestions: response.suggestions,
           };
           const sessionOptions = {
@@ -338,15 +564,51 @@ export function QuickModeScreen() {
             ghost_risk: derivedGhostRisk,
             message_count: response.extractedUnrepliedMessages?.length || 1,
           };
-          await createSession(authUser.uid, sessionResult, sessionOptions)
-            .catch(() => queuePendingSession(authUser.uid, sessionResult, sessionOptions));
-        })().catch(() => {});
+          let queued = false;
+          try {
+            await createSession(authUser.uid, sessionResult, sessionOptions);
+          } catch {
+            queued = true;
+            queuePendingSession(authUser.uid, sessionResult, sessionOptions);
+          }
+          if (!mountedRef.current) return;
+          if (queued) {
+            setSaveState({
+              status: "queued",
+              note: mediaSaveFailed
+                ? "Couldn’t reach History — saved locally without screenshots and will sync when online."
+                : "Couldn’t reach History — saved locally and will sync when online.",
+            });
+          } else if (mediaSaveFailed) {
+            setSaveState({
+              status: "saved",
+              note: "Reply saved without screenshots — couldn’t save those images to History.",
+            });
+          } else {
+            setSaveState({ status: "saved" });
+          }
+        })().catch(() => {
+          if (mountedRef.current) {
+            setSaveState({ status: "failed", note: "Couldn’t save to History — check your connection and try again." });
+          }
+        });
       }
 
       toast("Analysis complete", "success");
     } catch (error) {
-      if (controller.signal.aborted || !mountedRef.current) return;
-      const message = error instanceof Error ? error.message : "Analysis failed";
+      if (controller.signal.aborted) {
+        if (mountedRef.current) {
+          setSaveState(null);
+          setAnalysisError(null);
+        }
+        return;
+      }
+      if (!mountedRef.current) return;
+      const message = error instanceof Error && error.message
+        ? error.message
+        : "Couldn’t finish the analysis. Please try again.";
+      setSaveState(null);
+      setAnalysisError(message);
       toast(message, "error");
       haptics.error();
     } finally {
@@ -356,12 +618,24 @@ export function QuickModeScreen() {
     }
   };
 
+  const handleCancelAnalysis = () => {
+    const controller = analysisAbortRef.current;
+    if (!controller) return;
+    analysisAbortRef.current = null;
+    controller.abort();
+    haptics.light();
+    toast("Analysis canceled", "info");
+  };
+
   const handleRedo = () => {
     setShowResults(false);
     setResult(null);
     setTheirMessage("");
+    setGoal("");
     setYourDraft("");
     setScreenshots([]);
+    setAnalysisError(null);
+    setSaveState(null);
     try {
       if (authUser?.uid) sessionStorage.removeItem(`quick_last_result_${authUser.uid}`);
     } catch {
@@ -370,14 +644,21 @@ export function QuickModeScreen() {
     setCursor({ Real: 0, Smooth: 0, Playful: 0, Bold: 0, "Your Style": 0 });
     setFeedbackVotes({});
     setPicked({});
-    setPickedCopied(false);
+    updatePickedCopied(false);
     haptics.light();
   };
 
   const handleEdit = () => {
-    // Return to the input view with message/draft/context/screenshots preserved
+    // Go back to edit the input while keeping the current result reachable
+    // ("Back to results") for this visit. Clear the reload cache so a stale
+    // result can't hijack the next visit after editing starts.
     setShowResults(false);
-    setResult(null);
+    setAnalysisError(null);
+    try {
+      if (authUser?.uid) sessionStorage.removeItem(`quick_last_result_${authUser.uid}`);
+    } catch {
+      // ignore
+    }
     setFeedbackVotes({});
     haptics.light();
   };
@@ -394,19 +675,20 @@ export function QuickModeScreen() {
   const personaFade = useScrollFade();
   const screenshotsFade = useScrollFade();
 
-  const handleCopy = async (text: string, key: string) => {
-    if (!text) return;
+  const handleCopy = async (text: string, key: string): Promise<boolean> => {
+    if (!text) return false;
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      toast("Could not copy — copy manually?", "error");
-      return;
+      toast("Couldn’t copy — select the reply text to copy manually.", "error");
+      return false;
     }
     setCopiedKey(key);
     haptics.success();
     toast("Copied to clipboard", "success");
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
+    return true;
   };
 
   const handleTogglePick = (bubbleIdx: number, text: string) => {
@@ -420,7 +702,7 @@ export function QuickModeScreen() {
       }
       return { ...prev, [key]: { tone: activeTone, variation: cursor[activeTone], text } };
     });
-    setPickedCopied(false);
+    updatePickedCopied(false);
   };
 
   const pickedItems = useMemo(
@@ -435,15 +717,16 @@ export function QuickModeScreen() {
 
   const handleCopyPicked = async () => {
     if (pickedItems.length === 0) return;
-    await handleCopy(pickedItems.map((p) => p.text).join("\n\n"), "picked-copy-all");
-    setPickedCopied(true);
+    const ok = await handleCopy(pickedItems.map((p) => p.text).join("\n\n"), "picked-copy-all");
+    updatePickedCopied(ok);
   };
 
   const handleFeedback = (rating: "helpful" | "off", bubbleIdx?: number) => {
     if (!authUser?.uid || !result) return;
-    // One vote per bubble — pick and choose across tones and variations.
+    // One vote per bubble — changing it overrides the previous vote.
     const key = `fb-${activeTone}-${cursor[activeTone]}-${bubbleIdx ?? "all"}`;
-    if (feedbackVotes[key]) return;
+    const previousVote = feedbackVotes[key];
+    if (previousVote === rating) return;
     setFeedbackVotes((prev) => ({ ...prev, [key]: rating }));
     const suggestionType = feedbackTypeMap[activeTone] as any;
     saveFeedback(authUser.uid, {
@@ -455,41 +738,190 @@ export function QuickModeScreen() {
       recommendedAction: result.recommendedAction,
     });
 
-    if (userId) {
-      void submitFeedback({
-        user_id: userId,
-        source: "quick",
-        suggestion_type: suggestionType,
-        rating: rating === "helpful" ? 1 : -1,
-        metadata: {
-          tone: activeTone,
-          variation: cursor[activeTone],
-          bubble: bubbleIdx ?? null,
-          recommendedAction: result.recommendedAction,
-        },
-      }).catch((err) => {
-        console.error("Failed to submit feedback:", err);
-      });
+    const successToast = rating === "helpful" ? "Saved as helpful" : "Got it, we will calibrate";
+    if (!userId) {
+      toast(successToast, "success");
+      return;
     }
-
-    toast(rating === "helpful" ? "Saved as helpful" : "Got it, we will calibrate", "success");
+    void submitFeedback({
+      user_id: userId,
+      source: "quick",
+      suggestion_type: suggestionType,
+      rating: rating === "helpful" ? 1 : -1,
+      metadata: {
+        tone: activeTone,
+        variation: cursor[activeTone],
+        bubble: bubbleIdx ?? null,
+        recommendedAction: result.recommendedAction,
+      },
+    }).then(() => {
+      if (mountedRef.current) toast(successToast, "success");
+    }).catch((err) => {
+      console.error("Failed to submit feedback:", err);
+      if (!mountedRef.current) return;
+      setFeedbackVotes((prev) => {
+        if (prev[key] !== rating) return prev;
+        const next = { ...prev };
+        if (previousVote) next[key] = previousVote;
+        else delete next[key];
+        return next;
+      });
+      toast("Couldn’t save that vote — try again.", "error");
+    });
   };
 
-  // Auto-resize restored textareas so sessionStorage-restored drafts aren't clipped
+  // Auto-resize restored textareas (capped, scroll inside long pastes)
   const theirMessageRef = useRef<HTMLTextAreaElement | null>(null);
   const yourDraftRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
-    const el = theirMessageRef.current;
-    if (el) {
-      el.style.height = "auto";
-      el.style.height = `${Math.min(el.scrollHeight, 300)}px`;
+    resizeQuickTextarea(theirMessageRef.current);
+    resizeQuickTextarea(goalRef.current);
+    resizeQuickTextarea(yourDraftRef.current);
+  }, [showResults, screenshots.length, theirMessage, goal, yourDraft]);
+
+  const runDictationTranscription = async (blob: Blob, target: "theirMessage" | "goal" | "yourDraft") => {
+    const controller = new AbortController();
+    dictationAbortRef.current = controller;
+    setDictationTranscribing(true);
+    setDictationError(null);
+    try {
+      const result = await transcribeAudio(blob, "dictation", controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      const text = (result.transcript || result.cleanedTranscript || "").trim();
+      if (!text) {
+        setDictationError("Didn’t catch any clear words — try again.");
+        return;
+      }
+      const cursor = dictationCursorRef.current;
+      let nextCursor = 0;
+      if (target === "theirMessage") {
+        const inserted = insertTranscriptAt(theirMessageTextRef.current, text, cursor);
+        nextCursor = inserted.cursor;
+        setTheirMessage(inserted.next);
+      } else if (target === "goal") {
+        const inserted = insertTranscriptAt(goalTextRef.current, text, cursor);
+        nextCursor = inserted.cursor;
+        setGoal(inserted.next);
+      } else {
+        const inserted = insertTranscriptAt(yourDraftTextRef.current, text, cursor);
+        nextCursor = inserted.cursor;
+        setYourDraft(inserted.next);
+        setShowDraftInput(true);
+      }
+      lastFocusedFieldRef.current = target;
+      haptics.success();
+      setDictationTarget(null);
+      dictationTargetRef.current = null;
+      dictationCursorRef.current = null;
+      requestAnimationFrame(() => {
+        const el =
+          target === "theirMessage"
+            ? theirMessageRef.current
+            : target === "goal"
+            ? goalRef.current
+            : yourDraftRef.current;
+        if (!el) return;
+        resizeQuickTextarea(el);
+        el.focus();
+        try {
+          el.setSelectionRange(nextCursor, nextCursor);
+        } catch {
+          // ignore
+        }
+      });
+    } catch (err: any) {
+      if (controller.signal.aborted) return;
+      const msg =
+        err?.message && err.message !== "Transcription failed"
+          ? err.message
+          : "Couldn’t transcribe that recording. Try again.";
+      if (mountedRef.current) setDictationError(msg);
+    } finally {
+      if (dictationAbortRef.current === controller) {
+        dictationAbortRef.current = null;
+        if (mountedRef.current) setDictationTranscribing(false);
+      }
     }
-    const el2 = yourDraftRef.current;
-    if (el2) {
-      el2.style.height = "auto";
-      el2.style.height = `${Math.min(el2.scrollHeight, 300)}px`;
+  };
+
+  const handleMicPress = async (field: "theirMessage" | "goal" | "yourDraft") => {
+    if (dictationStartingRef.current || dictationTranscribing) return;
+    if (dictationRecording) {
+      if (dictationTargetRef.current !== field) return;
+      haptics.light();
+      try {
+        const blob = await stopDictationRecording();
+        if (!mountedRef.current) return;
+        if (!blob || blob.size < 64) {
+          setDictationError("Didn’t catch any audio — try again.");
+          return;
+        }
+        await runDictationTranscription(blob, field);
+      } catch {
+        if (mountedRef.current) setDictationError("Couldn’t finish recording. Try again.");
+      }
+      return;
     }
-  }, [showResults, screenshots.length]);
+    dictationStartingRef.current = true;
+    dictationTargetRef.current = field;
+    setDictationTarget(field);
+    setDictationError(null);
+    clearDictationRecording();
+    const el =
+      field === "theirMessage"
+        ? theirMessageRef.current
+        : field === "goal"
+        ? goalRef.current
+        : yourDraftRef.current;
+    dictationCursorRef.current = typeof el?.selectionStart === "number" ? el.selectionStart : null;
+    if (field === "yourDraft") setShowDraftInput(true);
+    haptics.light();
+    try {
+      await startDictationRecording();
+    } catch {
+      if (mountedRef.current) setDictationError("Couldn’t access the microphone. You can still type.");
+    } finally {
+      dictationStartingRef.current = false;
+    }
+  };
+
+  const cancelDictation = () => {
+    const controller = dictationAbortRef.current;
+    if (controller) {
+      dictationAbortRef.current = null;
+      controller.abort();
+    }
+    setDictationTranscribing(false);
+    if (dictationRecording) {
+      void stopDictationRecording().then(() => clearDictationRecording()).catch(() => {});
+    } else {
+      clearDictationRecording();
+    }
+    setDictationError(null);
+    setDictationTarget(null);
+    dictationTargetRef.current = null;
+    dictationCursorRef.current = null;
+    haptics.light();
+  };
+
+  const dismissDictationError = () => {
+    setDictationError(null);
+    clearDictationRecording();
+    setDictationTarget(null);
+    dictationTargetRef.current = null;
+  };
+
+  const dictationBusy = dictationRecording || dictationTranscribing;
+  const dictationErrorText = dictationError || recorderError;
+  const analyzeBarBottom =
+    keyboardInset > 0
+      ? `calc(${keyboardInset}px + 8px)`
+      : "calc(76px + env(safe-area-inset-bottom, 0px))";
+  const isAndroid = typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
+  const isCoarsePointer =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches;
 
   return (
     <motion.div
@@ -547,17 +979,57 @@ export function QuickModeScreen() {
         </div>
 
         {!showResults && !isLoading ? (
-          <div className="px-5 pb-[140px]" onPaste={handlePaste}>
+          <div className="px-5 pb-[140px]">
             <div className="mt-4">
               <h2 style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 30, fontWeight: 700, fontStyle: "italic", color: "#1A1208", lineHeight: 1.2 }}>
                 Drop their message.
               </h2>
+              {result && (
+                <button
+                  type="button"
+                  onClick={() => setShowResults(true)}
+                  className="mt-1.5 cursor-pointer inline-flex items-center gap-1 fade-press"
+                  style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#C8522A", background: "none", border: "none", padding: 0 }}
+                >
+                  <ChevronLeft size={14} strokeWidth={2} /> Back to results
+                </button>
+              )}
             </div>
+
+            {analysisError && (
+              <div
+                role="alert"
+                className="mt-3 flex items-center gap-3 px-4 py-3"
+                style={{ backgroundColor: "#F5E8E0", borderRadius: 14 }}
+              >
+                <p className="flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#A8401C", lineHeight: 1.45 }}>
+                  {analysisError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleAnalyze()}
+                  className="shrink-0 cursor-pointer"
+                  style={{
+                    minHeight: 44,
+                    padding: "0 14px",
+                    borderRadius: 22,
+                    border: "1px solid #D8A08C",
+                    backgroundColor: "#FDFAF5",
+                    color: "#A8401C",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 13,
+                    fontWeight: 600,
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
 
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept={isAndroid ? undefined : "image/*"}
               multiple
               style={{ display: "none" }}
               onChange={(e) => {
@@ -566,8 +1038,17 @@ export function QuickModeScreen() {
             />
 
             <button
-              onClick={() => fileInputRef.current?.click()}
-              className="mt-5 w-full flex flex-col items-center justify-center cursor-pointer hover-scale fade-press"
+              type="button"
+              disabled={screenshots.length >= MAX_QUICK_SCREENSHOTS || processingImages}
+              onClick={() => {
+                if (screenshots.length >= MAX_QUICK_SCREENSHOTS || processingImages) return;
+                fileInputRef.current?.click();
+              }}
+              className={`mt-5 w-full flex flex-col items-center justify-center ${
+                screenshots.length >= MAX_QUICK_SCREENSHOTS || processingImages
+                  ? "cursor-not-allowed opacity-70"
+                  : "cursor-pointer hover-scale fade-press"
+              }`}
               style={{
                 height: 140,
                 border: "2px dashed #B8AFA6",
@@ -578,17 +1059,31 @@ export function QuickModeScreen() {
             >
               <Camera size={26} strokeWidth={1.8} color="#C8522A" />
               <p className="mt-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>
-                {screenshots.length > 0 ? `${screenshots.length} screenshot(s) attached` : "Upload screenshot(s)"}
+                {processingImages
+                  ? "Processing screenshots…"
+                  : screenshots.length >= MAX_QUICK_SCREENSHOTS
+                  ? `${screenshots.length}/${MAX_QUICK_SCREENSHOTS} screenshots attached`
+                  : screenshots.length > 0
+                  ? `${screenshots.length} screenshot(s) attached`
+                  : "Upload screenshot(s)"}
               </p>
               <p className="mt-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>
-                {screenshots.length > 0 ? "Tap to add more" : "1–10 images supported • paste works too"}
+                {processingImages
+                  ? "Reading images…"
+                  : screenshots.length >= MAX_QUICK_SCREENSHOTS
+                  ? "Remove one to add another"
+                  : screenshots.length > 0
+                  ? "Tap to add more"
+                  : isCoarsePointer
+                  ? "1–10 images supported • tap to pick from photos"
+                  : "1–10 images supported • paste works too"}
               </p>
             </button>
 
             {screenshots.length > 0 && (
               <div
                 ref={screenshotsFade.ref}
-                className="flex gap-3 w-full mt-4 overflow-x-auto pb-4 no-scrollbar"
+                className="flex gap-3 w-full -mt-1 pt-5 pl-1 pr-5 overflow-x-auto pb-4 no-scrollbar"
                 style={screenshotsFade.style}
               >
                 {screenshots.map((src, i) => (
@@ -608,21 +1103,35 @@ export function QuickModeScreen() {
                       }}
                     />
                     <button
+                      type="button"
                       onClick={() => setScreenshots((prev) => prev.filter((_, idx) => idx !== i))}
-                      className="absolute flex items-center justify-center cursor-pointer shadow-lg"
+                      aria-label={`Remove screenshot ${i + 1}`}
+                      className="absolute flex items-center justify-center cursor-pointer fade-press"
                       style={{
-                        top: -10,
-                        right: -10,
-                        width: 28,
-                        height: 28,
-                        borderRadius: "50%",
-                        backgroundColor: "#C8522A",
-                        border: "2px solid #FDFAF5",
+                        top: -18,
+                        right: -18,
+                        width: 44,
+                        height: 44,
+                        borderRadius: 22,
+                        background: "none",
+                        border: "none",
                         padding: 0,
                         zIndex: 20
                       }}
                     >
-                      <X size={14} strokeWidth={2.5} color="#FFFFFF" />
+                      <span
+                        aria-hidden="true"
+                        className="flex items-center justify-center shadow-lg"
+                        style={{
+                          width: 28,
+                          height: 28,
+                          borderRadius: "50%",
+                          backgroundColor: "#C8522A",
+                          border: "2px solid #FDFAF5",
+                        }}
+                      >
+                        <X size={14} strokeWidth={2.5} color="#FFFFFF" />
+                      </span>
                     </button>
                   </div>
                 ))}
@@ -638,26 +1147,191 @@ export function QuickModeScreen() {
             </div>
 
             <div className="mt-4 relative">
-              <label className="block mb-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>{screenshots.length > 0 ? "Your goal / direction (optional)" : "Their message / context"}</label>
-              {screenshots.length > 0 && (
-                <p className="mb-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>Extra context for Quick Mode — won&apos;t be echoed in replies</p>
-              )}
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label htmlFor="quick-their-message" className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>Their message / context</label>
+                <button
+                  type="button"
+                  onClick={() => void handleMicPress("theirMessage")}
+                  disabled={dictationBusy && dictationTarget !== "theirMessage"}
+                  aria-label={
+                    dictationRecording && dictationTarget === "theirMessage"
+                      ? "Stop recording and transcribe"
+                      : dictationTranscribing && dictationTarget === "theirMessage"
+                      ? "Transcribing audio"
+                      : "Dictate their message"
+                  }
+                  aria-pressed={dictationRecording && dictationTarget === "theirMessage"}
+                  className="cursor-pointer shrink-0 flex items-center justify-center transition-colors fade-press"
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 22,
+                    border: dictationRecording && dictationTarget === "theirMessage" ? "1px solid #C8522A" : "1px solid #E8E0D4",
+                    backgroundColor: dictationRecording && dictationTarget === "theirMessage" ? "#F5E8E0" : "#FDFAF5",
+                    color: dictationRecording && dictationTarget === "theirMessage" ? "#C8522A" : "rgba(26,18,8,0.55)",
+                    opacity: dictationBusy && dictationTarget !== "theirMessage" ? 0.35 : 1,
+                  }}
+                >
+                  {dictationRecording && dictationTarget === "theirMessage" ? (
+                    <Square size={14} fill="#C8522A" color="#C8522A" />
+                  ) : dictationTranscribing && dictationTarget === "theirMessage" ? (
+                    <span className="w-4 h-4 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                  ) : (
+                    <Mic size={18} strokeWidth={1.8} />
+                  )}
+                </button>
+              </div>
               <textarea
+                id="quick-their-message"
                 ref={theirMessageRef}
                 value={theirMessage}
+                onFocus={() => {
+                  lastFocusedFieldRef.current = "theirMessage";
+                }}
                 onChange={(e) => {
                   setTheirMessage(e.target.value);
-                  e.target.style.height = 'auto';
-                  e.target.style.height = `${e.target.scrollHeight}px`;
+                  resizeQuickTextarea(e.currentTarget);
                 }}
-                placeholder={screenshots.length > 0 ? "e.g., match her energy, tease her about taking 3 days, pivot toward drinks this week..." : "Paste what they sent, or describe the situation..."}
+                placeholder="Paste what they sent, or describe the situation..."
                 className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[14px] border border-[#E8E0D4] p-3 text-[15px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
                 style={{
                   minHeight: 80,
+                  maxHeight: MAX_TEXTAREA_HEIGHT,
                   fontFamily: "'DM Sans', sans-serif",
                 }}
               />
+              {dictationTarget === "theirMessage" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
+                <div
+                  className="mt-2 flex items-center justify-between gap-2"
+                  role={dictationErrorText ? "alert" : "status"}
+                  aria-live="polite"
+                >
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
+                    {dictationErrorText
+                      ? dictationErrorText
+                      : dictationTranscribing
+                      ? "Transcribing…"
+                      : `Recording… ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
+                  </p>
+                  {dictationErrorText ? (
+                    <button
+                      type="button"
+                      onClick={dismissDictationError}
+                      className="cursor-pointer shrink-0"
+                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                    >
+                      Dismiss
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={cancelDictation}
+                      className="cursor-pointer shrink-0"
+                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
+
+            {screenshots.length > 0 && (
+              <div className="mt-3 relative">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label htmlFor="quick-goal" className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
+                    Your goal / direction (optional)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleMicPress("goal")}
+                    disabled={dictationBusy && dictationTarget !== "goal"}
+                    aria-label={
+                      dictationRecording && dictationTarget === "goal"
+                        ? "Stop recording and transcribe"
+                        : dictationTranscribing && dictationTarget === "goal"
+                        ? "Transcribing audio"
+                        : "Dictate your goal"
+                    }
+                    aria-pressed={dictationRecording && dictationTarget === "goal"}
+                    className="cursor-pointer shrink-0 flex items-center justify-center transition-colors fade-press"
+                    style={{
+                      width: 44,
+                      height: 44,
+                      borderRadius: 22,
+                      border: dictationRecording && dictationTarget === "goal" ? "1px solid #C8522A" : "1px solid #E8E0D4",
+                      backgroundColor: dictationRecording && dictationTarget === "goal" ? "#F5E8E0" : "#FDFAF5",
+                      color: dictationRecording && dictationTarget === "goal" ? "#C8522A" : "rgba(26,18,8,0.55)",
+                      opacity: dictationBusy && dictationTarget !== "goal" ? 0.35 : 1,
+                    }}
+                  >
+                    {dictationRecording && dictationTarget === "goal" ? (
+                      <Square size={14} fill="#C8522A" color="#C8522A" />
+                    ) : dictationTranscribing && dictationTarget === "goal" ? (
+                      <span className="w-4 h-4 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                    ) : (
+                      <Mic size={18} strokeWidth={1.8} />
+                    )}
+                  </button>
+                </div>
+                <p className="mb-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>
+                  Extra context for Quick Mode — won&apos;t be echoed in replies
+                </p>
+                <textarea
+                  id="quick-goal"
+                  ref={goalRef}
+                  value={goal}
+                  onFocus={() => {
+                    lastFocusedFieldRef.current = "goal";
+                  }}
+                  onChange={(e) => {
+                    setGoal(e.target.value);
+                    resizeQuickTextarea(e.currentTarget);
+                  }}
+                  placeholder="e.g., match her energy, tease her about taking 3 days, pivot toward drinks this week..."
+                  className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[14px] border border-[#E8E0D4] p-3 text-[15px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
+                  style={{
+                    minHeight: 80,
+                    maxHeight: MAX_TEXTAREA_HEIGHT,
+                    fontFamily: "'DM Sans', sans-serif",
+                  }}
+                />
+                {dictationTarget === "goal" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
+                  <div
+                    className="mt-2 flex items-center justify-between gap-2"
+                    role={dictationErrorText ? "alert" : "status"}
+                    aria-live="polite"
+                  >
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
+                      {dictationErrorText
+                        ? dictationErrorText
+                        : dictationTranscribing
+                        ? "Transcribing…"
+                        : `Recording… ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
+                    </p>
+                    {dictationErrorText ? (
+                      <button
+                        type="button"
+                        onClick={dismissDictationError}
+                        className="cursor-pointer shrink-0"
+                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                      >
+                        Dismiss
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={cancelDictation}
+                        className="cursor-pointer shrink-0"
+                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="mt-3 relative">
               {!showDraftInput && !yourDraft.trim() ? (
@@ -670,24 +1344,95 @@ export function QuickModeScreen() {
                 </button>
               ) : (
                 <>
-              <label className="block mb-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
-                Your tentative draft <span style={{ color: "rgba(26,18,8,0.35)", textTransform: "lowercase", letterSpacing: "normal" }}>(we&apos;ll critique it honestly in The Read)</span>
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label htmlFor="quick-your-draft" className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
+                  Your tentative draft <span style={{ color: "rgba(26,18,8,0.35)", textTransform: "lowercase", letterSpacing: "normal" }}>(we&apos;ll critique it honestly in The Read)</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handleMicPress("yourDraft")}
+                  disabled={dictationBusy && dictationTarget !== "yourDraft"}
+                  aria-label={
+                    dictationRecording && dictationTarget === "yourDraft"
+                      ? "Stop recording and transcribe"
+                      : dictationTranscribing && dictationTarget === "yourDraft"
+                      ? "Transcribing audio"
+                      : "Dictate your draft"
+                  }
+                  aria-pressed={dictationRecording && dictationTarget === "yourDraft"}
+                  className="cursor-pointer shrink-0 flex items-center justify-center transition-colors fade-press"
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 22,
+                    border: dictationRecording && dictationTarget === "yourDraft" ? "1px solid #C8522A" : "1px solid #E8E0D4",
+                    backgroundColor: dictationRecording && dictationTarget === "yourDraft" ? "#F5E8E0" : "#FDFAF5",
+                    color: dictationRecording && dictationTarget === "yourDraft" ? "#C8522A" : "rgba(26,18,8,0.55)",
+                    opacity: dictationBusy && dictationTarget !== "yourDraft" ? 0.35 : 1,
+                  }}
+                >
+                  {dictationRecording && dictationTarget === "yourDraft" ? (
+                    <Square size={14} fill="#C8522A" color="#C8522A" />
+                  ) : dictationTranscribing && dictationTarget === "yourDraft" ? (
+                    <span className="w-4 h-4 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                  ) : (
+                    <Mic size={18} strokeWidth={1.8} />
+                  )}
+                </button>
+              </div>
               <textarea
+                id="quick-your-draft"
                 ref={yourDraftRef}
                 value={yourDraft}
+                onFocus={() => {
+                  lastFocusedFieldRef.current = "yourDraft";
+                }}
                 onChange={(e) => {
                   setYourDraft(e.target.value);
-                  e.target.style.height = 'auto';
-                  e.target.style.height = `${e.target.scrollHeight}px`;
+                  resizeQuickTextarea(e.currentTarget);
                 }}
                 placeholder="What are you thinking of saying?"
                 className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[14px] border border-[#E8E0D4] p-3 text-[15px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
                 style={{
                   minHeight: 80,
+                  maxHeight: MAX_TEXTAREA_HEIGHT,
                   fontFamily: "'DM Sans', sans-serif",
                 }}
               />
+              {dictationTarget === "yourDraft" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
+                <div
+                  className="mt-2 flex items-center justify-between gap-2"
+                  role={dictationErrorText ? "alert" : "status"}
+                  aria-live="polite"
+                >
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
+                    {dictationErrorText
+                      ? dictationErrorText
+                      : dictationTranscribing
+                      ? "Transcribing…"
+                      : `Recording… ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
+                  </p>
+                  {dictationErrorText ? (
+                    <button
+                      type="button"
+                      onClick={dismissDictationError}
+                      className="cursor-pointer shrink-0"
+                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                    >
+                      Dismiss
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={cancelDictation}
+                      className="cursor-pointer shrink-0"
+                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              )}
                 </>
               )}
             </div>
@@ -705,6 +1450,8 @@ export function QuickModeScreen() {
                 {contextOptions.map((opt) => (
                   <button
                     key={opt.value}
+                    type="button"
+                    aria-pressed={context === opt.value}
                     onClick={() => {
                       setContext(opt.value);
                       haptics.light();
@@ -730,23 +1477,50 @@ export function QuickModeScreen() {
               </div>
             </div>
 
-            <div className="sticky bottom-[76px] z-30 px-5 mt-6" style={{ background: "linear-gradient(to top, #F5EFE6 70%, rgba(245,239,230,0))", paddingTop: 12, paddingBottom: 8, marginLeft: -20, marginRight: -20, paddingLeft: 20, paddingRight: 20 }}>
+            <div
+              className="sticky z-30 px-5 mt-6"
+              style={{
+                bottom: analyzeBarBottom,
+                background: "linear-gradient(to top, #F5EFE6 70%, rgba(245,239,230,0))",
+                paddingTop: 12,
+                paddingBottom: 8,
+                marginLeft: -20,
+                marginRight: -20,
+                paddingLeft: 20,
+                paddingRight: 20,
+              }}
+            >
               <div className="max-w-[430px] mx-auto">
+                {showPromptCount && (
+                  <p
+                    role="status"
+                    style={{
+                      fontFamily: "'DM Sans', sans-serif",
+                      fontSize: 12,
+                      color: promptTooLong ? "#A8401C" : "rgba(26,18,8,0.45)",
+                      textAlign: "right",
+                      marginBottom: 6,
+                    }}
+                  >
+                    {promptChars.toLocaleString()} / {QUICK_PROMPT_LIMIT.toLocaleString()}
+                    {promptTooLong ? " — shorten it a little" : " characters"}
+                  </p>
+                )}
                 <button
                   onClick={() => void handleAnalyze()}
-                  disabled={!theirMessage.trim() && screenshots.length === 0}
+                  disabled={!canAnalyze}
                   className="w-full transition-colors fade-press"
                   style={{
                     height: 52,
                     borderRadius: 100,
-                    backgroundColor: (!theirMessage.trim() && screenshots.length === 0) ? "#E8E0D4" : "#C8522A",
-                    color: (!theirMessage.trim() && screenshots.length === 0) ? "rgba(26,18,8,0.35)" : "#FFFFFF",
+                    backgroundColor: !canAnalyze ? "#E8E0D4" : "#C8522A",
+                    color: !canAnalyze ? "rgba(26,18,8,0.35)" : "#FFFFFF",
                     fontFamily: "'DM Sans', sans-serif",
                     fontSize: 15,
                     fontWeight: 600,
                     border: "none",
-                    cursor: (!theirMessage.trim() && screenshots.length === 0) ? "not-allowed" : "pointer",
-                    boxShadow: (!theirMessage.trim() && screenshots.length === 0) ? "none" : "0 4px 16px rgba(200, 82, 42, 0.3)",
+                    cursor: !canAnalyze ? "not-allowed" : "pointer",
+                    boxShadow: !canAnalyze ? "none" : "0 4px 16px rgba(200, 82, 42, 0.3)",
                     opacity: 1,
                     transition: "all 0.2s ease",
                   }}
@@ -758,15 +1532,17 @@ export function QuickModeScreen() {
           </div>
         ) : isLoading ? (
           <div className="px-5 mt-6 pb-[160px]">
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.45)", letterSpacing: "0.12em", textTransform: "uppercase" }}>
-              {loadingLineForElapsed(loadingLines, loadingElapsed)}
-            </p>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.35)", marginTop: 6 }}>
-              {modelStatus && modelStatus.attempt > 1
-                ? `trying another angle · attempt ${modelStatus.attempt} · ${loadingElapsed}s`
-                : `${modelStatus?.effort === "xhigh" ? "deep thinking" : "thinking"} · ${loadingElapsed}s`}
-            </p>
-            <button type="button" onClick={() => analysisAbortRef.current?.abort()} style={{ marginTop: 16, padding: "10px 18px", border: "1px solid #D8CCBC", borderRadius: 20 }}>Cancel analysis</button>
+            <div role="status" aria-live="polite">
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.45)", letterSpacing: "0.12em", textTransform: "uppercase" }}>
+                {loadingLineForElapsed(loadingLines, loadingElapsed)}
+              </p>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.35)", marginTop: 6 }}>
+                {modelStatus && modelStatus.attempt > 1
+                  ? `trying another angle · ${loadingElapsed}s`
+                  : `${modelStatus?.effort === "xhigh" ? "deep thinking" : "thinking"} · ${loadingElapsed}s`}
+              </p>
+            </div>
+            <button type="button" onClick={handleCancelAnalysis} style={{ marginTop: 16, padding: "10px 18px", border: "1px solid #D8CCBC", borderRadius: 20 }}>Cancel analysis</button>
             <div className="flex gap-2 mt-4 overflow-hidden">
               <Skeleton className="h-10 w-24" style={{ borderRadius: 100 }} />
               <Skeleton className="h-10 w-16" style={{ borderRadius: 100 }} />
@@ -789,7 +1565,7 @@ export function QuickModeScreen() {
           </div>
         ) : (
           <div className="px-5 pb-24" ref={resultsTopRef}>
-            {result?.suggestions?.wait && !waitDismissed && (
+            {showWaitBanner && (
               <motion.div
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -803,11 +1579,13 @@ export function QuickModeScreen() {
                     Don't reply yet
                   </p>
                   <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5, marginTop: 3 }}>
-                    {result.suggestions.wait}
+                    {waitMessage || "Give it a beat before sending — read below first."}
                   </p>
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.5)", lineHeight: 1.4, marginTop: 3 }}>
-                    Your replies are ready below — give it a beat, then send.
-                  </p>
+                  {waitMessage && (
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.5)", lineHeight: 1.4, marginTop: 3 }}>
+                      Your replies are ready below — give it a beat, then send.
+                    </p>
+                  )}
                 </div>
                 <button
                   onClick={() => setWaitDismissed(true)}
@@ -821,25 +1599,103 @@ export function QuickModeScreen() {
             )}
 
             {isDegraded && (
-              <div className="mt-3 px-4 py-3" style={{ backgroundColor: "#F5E8E0", borderRadius: 16 }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", lineHeight: 1.5 }}>
+              <div className="mt-3 px-4 py-3 flex items-center justify-between gap-3" style={{ backgroundColor: "#F5E8E0", borderRadius: 16 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", lineHeight: 1.5, margin: 0 }}>
                   The read came back thin — take these with salt, or try again.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.light();
+                    void handleAnalyze();
+                  }}
+                  className="cursor-pointer shrink-0"
+                  style={{
+                    height: 36,
+                    padding: "0 12px",
+                    borderRadius: 999,
+                    border: "1px solid rgba(168,64,28,0.25)",
+                    backgroundColor: "#FDFAF5",
+                    color: "#A8401C",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  Try again
+                </button>
               </div>
             )}
 
-            <ToneRail
-              toneOptions={toneOptions}
-              toneHasOptions={toneHasOptions}
-              activeTone={activeTone}
-              onSelectTone={(key) => {
-                setActiveTone(key);
-                haptics.light();
-              }}
-              showStyleTooltip={showStyleTooltip}
-              onToggleStyleTooltip={(key) => setShowStyleTooltip((prev) => (prev ? null : key))}
-              scrollFade={toneFade}
-            />
+            {saveState && (
+              <div
+                className="mt-3 flex items-center justify-between gap-3 px-4 py-2.5"
+                role={saveState.status === "failed" ? "alert" : "status"}
+                aria-live="polite"
+                style={{
+                  backgroundColor: saveState.status === "failed" ? "#F5E8E0" : "#FDFAF5",
+                  borderRadius: 14,
+                  border: "1px solid #E8E0D4",
+                }}
+              >
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: saveState.status === "failed" ? "#A8401C" : "rgba(26,18,8,0.55)", lineHeight: 1.45, margin: 0 }}>
+                  {saveState.status === "saving"
+                    ? "Saving to History…"
+                    : saveState.status === "saved"
+                    ? saveState.note || "Saved to History"
+                    : saveState.status === "queued"
+                    ? saveState.note || "Couldn’t reach History — saved locally and will sync when online."
+                    : saveState.note}
+                </p>
+                {authUser?.uid && saveState.status === "saved" && (
+                  <button
+                    type="button"
+                    onClick={() => navigate("/history")}
+                    className="shrink-0 cursor-pointer fade-press"
+                    style={{
+                      minHeight: 44,
+                      padding: "0 4px",
+                      fontFamily: "'DM Sans', sans-serif",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: "#C8522A",
+                      background: "none",
+                      border: "none",
+                    }}
+                  >
+                    History
+                  </button>
+                )}
+              </div>
+            )}
+
+            {readSummary && (
+              <div className="mt-3">
+                <FriendSummaryCard
+                  summary={readSummary}
+                  shouldWait={Boolean(result?.shouldWait)}
+                  extractedUnrepliedMessages={result?.extractedUnrepliedMessages ?? []}
+                />
+              </div>
+            )}
+
+            <div
+              className="sticky z-20 -mx-5 px-5 pt-1 pb-1"
+              style={{ top: "env(safe-area-inset-top, 0px)", backgroundColor: "#F5EFE6" }}
+            >
+              <ToneRail
+                toneOptions={toneOptions}
+                toneHasOptions={toneHasOptions}
+                activeTone={activeTone}
+                onSelectTone={(key) => {
+                  setActiveTone(key);
+                  haptics.light();
+                }}
+                showStyleTooltip={showStyleTooltip}
+                onToggleStyleTooltip={(key) => setShowStyleTooltip((prev) => (prev ? null : key))}
+                scrollFade={toneFade}
+              />
+            </div>
 
             <ReplyHeroCard
               selectedOption={selectedOption}
@@ -864,29 +1720,122 @@ export function QuickModeScreen() {
               }}
             />
 
-            <div className="mt-3">
-              <PickedTray
-                items={pickedItems}
-                copied={pickedCopied}
-                onCopyAll={() => void handleCopyPicked()}
-                onRemove={(key) => {
-                  setPicked((prev) => {
-                    const next = { ...prev };
-                    delete next[key];
-                    return next;
-                  });
-                  setPickedCopied(false);
+            {selectedOptions.length > 1 && (
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  aria-label="Previous variation"
+                  onClick={() => {
+                    haptics.light();
+                    setCursor((prev) => ({
+                      ...prev,
+                      [activeTone]: (prev[activeTone] - 1 + selectedOptions.length) % selectedOptions.length,
+                    }));
+                  }}
+                  className="cursor-pointer inline-flex items-center gap-1"
+                  style={{
+                    height: 44,
+                    padding: "0 14px",
+                    borderRadius: 12,
+                    border: "1px solid #E8E0D4",
+                    backgroundColor: "transparent",
+                    color: "rgba(26,18,8,0.6)",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 13,
+                    fontWeight: 500,
+                  }}
+                >
+                  <ChevronLeft size={15} />
+                  Prev
+                </button>
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>
+                  Variation {(cursor[activeTone] % selectedOptions.length) + 1} of {selectedOptions.length}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Next variation"
+                  onClick={() => {
+                    haptics.light();
+                    setCursor((prev) => ({
+                      ...prev,
+                      [activeTone]: (prev[activeTone] + 1) % selectedOptions.length,
+                    }));
+                  }}
+                  className="cursor-pointer inline-flex items-center gap-1"
+                  style={{
+                    height: 44,
+                    padding: "0 14px",
+                    borderRadius: 12,
+                    border: "1px solid #E8E0D4",
+                    backgroundColor: "transparent",
+                    color: "rgba(26,18,8,0.6)",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 13,
+                    fontWeight: 500,
+                  }}
+                >
+                  Next
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            )}
+
+            <PickedTray
+              items={pickedItems}
+              copied={pickedCopied}
+              onCopyAll={() => void handleCopyPicked()}
+              onRemove={(key) => {
+                setPicked((prev) => {
+                  const next = { ...prev };
+                  delete next[key];
+                  return next;
+                });
+                updatePickedCopied(false);
+              }}
+              onClear={() => {
+                setPicked({});
+                updatePickedCopied(false);
+              }}
+            />
+
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmAction("edit")}
+                className="cursor-pointer inline-flex items-center justify-center gap-1.5"
+                style={{
+                  flex: 1,
+                  height: 44,
+                  borderRadius: 12,
+                  border: "1px solid #E8E0D4",
+                  backgroundColor: "#FDFAF5",
+                  color: "rgba(26,18,8,0.65)",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 13,
+                  fontWeight: 600,
                 }}
-                onClear={() => {
-                  setPicked({});
-                  setPickedCopied(false);
+              >
+                <Pencil size={13} strokeWidth={2} />
+                Edit input
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmAction("redo")}
+                className="cursor-pointer"
+                style={{
+                  flex: 1,
+                  height: 44,
+                  borderRadius: 12,
+                  border: "1px solid rgba(200,82,42,0.25)",
+                  backgroundColor: "#FDFAF5",
+                  color: "#C8522A",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 13,
+                  fontWeight: 600,
                 }}
-              />
-              <FriendSummaryCard
-                summary={result?.summary || result?.tacticalSummary || result?.proTip || "Keep it light, match their energy, and leave an easy lane to reply."}
-                shouldWait={Boolean(result?.shouldWait)}
-                extractedUnrepliedMessages={result?.extractedUnrepliedMessages ?? []}
-              />
+              >
+                Start over
+              </button>
             </div>
 
           </div>
@@ -929,8 +1878,8 @@ export function QuickModeScreen() {
                 }}
               >
                 {confirmAction === "redo"
-                  ? "This clears your message, draft and screenshots. Anything saved in History stays put."
-                  : "Your replies stay saved here — you can jump right back."}
+                  ? "This clears your message, goal, draft and screenshots. Anything saved in History stays put."
+                  : "Your replies stay open while you edit — use Back to results to return."}
               </p>
               <div className="mt-5 flex flex-col gap-2">
                 <button

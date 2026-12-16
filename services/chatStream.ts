@@ -81,6 +81,11 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
       const saved = await reconcileTurn(input.threadId, input.turnId).catch(() => null);
       if (saved?.status === "drafting") { cb.onDraftStarted?.(saved, true); return; }
       if (saved?.status === "complete") { cb.onDone?.(saved); return; }
+      if (saved?.status === "pending") { cb.onError?.("active", "Checking your saved reply…"); return; }
+      if (saved?.status === "failed" || saved?.status === "draft_failed" || saved?.status === "expired") {
+        cb.onError?.(saved.status === "draft_failed" ? "upstream" : "interrupted", "Couldn’t finish that reply.");
+        return;
+      }
     }
     cb.onError?.(code, message);
     return;
@@ -93,6 +98,10 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
         if (saved?.status === "complete") { cb.onDone?.(saved); return; }
         if (saved?.status === "drafting") { cb.onDraftStarted?.(saved, true); return; }
         if (saved?.status === "pending") { cb.onError?.("active", "Checking your saved reply…"); return; }
+        if (saved?.status === "failed" || saved?.status === "draft_failed" || saved?.status === "expired") {
+          cb.onError?.(saved.status === "draft_failed" ? "upstream" : "interrupted", "Couldn’t finish that reply.");
+          return;
+        }
       } catch { /* Keep the original recoverable error. */ }
     }
     cb.onError?.(code, message);

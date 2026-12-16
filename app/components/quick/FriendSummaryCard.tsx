@@ -106,15 +106,19 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
             {extractedUnrepliedMessages.map((msg, idx) => (
               <span
                 key={idx}
-                className="max-w-full truncate"
+                className="max-w-full"
                 title={msg}
                 style={{
                   fontSize: 12,
-                  padding: '3px 10px',
+                  lineHeight: 1.4,
+                  padding: '4px 10px',
                   borderRadius: 8,
                   backgroundColor: '#F5EFE6',
                   border: '1px solid #E8E0D4',
                   color: 'rgba(26,18,8,0.7)',
+                  whiteSpace: 'normal',
+                  overflowWrap: 'anywhere',
+                  textAlign: 'left',
                 }}
               >
                 &quot;{msg}&quot;

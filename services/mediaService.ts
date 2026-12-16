@@ -13,45 +13,38 @@ export interface UploadableImage {
 
 /**
  * Uploads 1-10 compressed screenshots to Cloudflare R2 (/api/media).
- * If R2 is unavailable in local dev (503) or network fails, gracefully falls back
- * to data URLs so history saving never crashes.
+ * Throws when R2 is unavailable so callers can save a text-only history entry
+ * instead of silently embedding inline data URLs in D1.
  */
 export async function uploadQuickImagesToR2(
   images: UploadableImage[]
 ): Promise<string[]> {
   if (images.length === 0) return [];
 
-  try {
-    const authHeaders = await getAuthHeaders();
-    const res = await authenticatedFetch('/api/media', {
-      method: 'POST',
-      headers: {
-        ...authHeaders,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        images: images.slice(0, 10).map((img) => ({
-          data: img.data,
-          mimeType: img.mimeType,
-        })),
-      }),
-    });
+  const authHeaders = await getAuthHeaders();
+  const res = await authenticatedFetch('/api/media', {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      images: images.slice(0, 10).map((img) => ({
+        data: img.data,
+        mimeType: img.mimeType,
+      })),
+    }),
+  });
 
-    if (!res.ok) {
-      throw new Error(`R2 upload returned HTTP ${res.status}`);
-    }
-
-    const data = (await res.json()) as { keys?: string[] };
-    if (Array.isArray(data.keys) && data.keys.length === images.length) {
-      return data.keys;
-    }
-    throw new Error('R2 upload returned mismatched key count');
-  } catch (err) {
-    console.warn('[mediaService] Falling back to inline data URLs for session storage:', err);
-    return images.map((img) =>
-      img.data.startsWith('data:') ? img.data : `data:${img.mimeType || 'image/webp'};base64,${img.data}`
-    );
+  if (!res.ok) {
+    throw new Error(`R2 upload returned HTTP ${res.status}`);
   }
+
+  const data = (await res.json()) as { keys?: string[] };
+  if (Array.isArray(data.keys) && data.keys.length === images.length) {
+    return data.keys;
+  }
+  throw new Error('R2 upload returned mismatched key count');
 }
 
 /**

@@ -145,9 +145,6 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: clip;
-    /* App-like containment: prevent iOS pull-to-refresh/rubber-banding hijacking
-       mid-scroll inside chat containers */
-    overscroll-behavior-y: none;
   }
 
   html {
@@ -213,29 +210,23 @@
   max-width: 368px !important;
 }
 
-.app-shell [style*="font-size: 34px"] { font-size: 30px !important; }
-.app-shell [style*="font-size: 32px"] { font-size: 28px !important; }
-.app-shell [style*="font-size: 30px"] { font-size: 27px !important; }
-.app-shell [style*="font-size: 28px"] { font-size: 25px !important; }
-.app-shell [style*="font-size: 26px"] { font-size: 23px !important; }
-.app-shell [style*="font-size: 24px"] { font-size: 21px !important; }
-.app-shell [style*="font-size: 22px"] { font-size: 20px !important; }
-.app-shell [style*="font-size: 20px"] { font-size: 18px !important; }
-.app-shell [style*="font-size: 18px"] { font-size: 16px !important; }
-.app-shell [style*="font-size: 17px"] { font-size: 15px !important; }
-.app-shell [style*="font-size: 16px"] { font-size: 14px !important; }
-.app-shell [style*="font-size: 15px"] { font-size: 14px !important; }
-.app-shell [style*="font-size: 14px"] { font-size: 13px !important; }
-.app-shell [style*="font-size: 13px"] { font-size: 12px !important; }
-.app-shell [style*="font-size: 12px"] { font-size: 11px !important; }
-.app-shell [style*="font-size: 11px"] { font-size: 10px !important; }
-
-.app-shell [style*="height: 64px"] { height: 58px !important; }
-.app-shell [style*="height: 56px"] { height: 52px !important; }
-.app-shell [style*="height: 52px"] { height: 48px !important; }
-.app-shell [style*="height: 50px"] { height: 46px !important; }
-.app-shell [style*="height: 48px"] { height: 44px !important; }
 .app-shell [style*="border-radius: 24px"] { border-radius: 20px !important; }
+
+/* Chat owns its scroll container, so only it opts out of page overscroll /
+   pull-to-refresh. Other screens keep native pull-to-refresh behavior. */
+.chat-shell {
+  overscroll-behavior-y: none;
+}
+
+/* Prevent iOS Safari focus auto-zoom: form controls must compute to >=16px
+   on touch/mobile. Inline font sizes are overridden only in this context. */
+@media (max-width: 768px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
 
 /* ── Touch device optimizations ── */
 [role="button"] {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import {
   ArrowLeft,
   Check,
@@ -20,6 +20,7 @@ import {
   X,
   Zap,
   AlertCircle,
+  RefreshCw,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { TabBar } from "./TabBar";
@@ -33,10 +34,69 @@ import { useAppContext } from "../app-context";
 import { deleteSession, deleteTherapistSession, getSessions, getTherapistSessions, Session, SessionResult } from "../../services/dbService";
 import { formatShortDate, formatTimeAgo, parseDbDate } from "../utils/formatTime";
 
-const filterOptions = ["All", "Quick Mode"] as const;
+const MODE_FILTERS = ["Quick Mode", "Practice", "Therapist", "Session"] as const;
+type ModeFilter = "All" | (typeof MODE_FILTERS)[number];
 
-const toMode = (mode?: string) =>
+const toMode = (mode?: string): (typeof MODE_FILTERS)[number] =>
   mode === "quick" ? "Quick Mode" : mode === "simulator" ? "Practice" : mode === "therapist" ? "Therapist" : "Session";
+
+const PENDING_SESSIONS_KEY = "rizzbot_pending_sessions";
+const QUICK_SCREENSHOT_PLACEHOLDER = "Analyze the conversation screenshot";
+
+const getSessionKey = (session: Session): string => {
+  if (session.mode === "therapist") {
+    const interactionId = typeof session.interaction_id === "string" ? session.interaction_id.trim() : "";
+    return interactionId ? `t-${interactionId}` : `t-${session.id || 0}-${session.created_at || ""}`;
+  }
+  return `s-${session.id}`;
+};
+
+const getSessionHeadline = (session: Session): string =>
+  session.headline || session.parsedResult?.headline || session.persona_name || "Conversation analysis";
+
+const isSessionDeletable = (session: Session): boolean => {
+  if (session.mode === "therapist") {
+    const interactionId = typeof session.interaction_id === "string" ? session.interaction_id.trim() : "";
+    return interactionId.length > 0 && interactionId !== "0";
+  }
+  return Number.isFinite(session.id) && session.id > 0;
+};
+
+const sortSessionsNewestFirst = (list: Session[]): Session[] =>
+  [...list].sort((a, b) => parseDbDate(b.created_at).getTime() - parseDbDate(a.created_at).getTime());
+
+const mergeSessions = (existing: Session[], incoming: Session[]): Session[] => {
+  const seen = new Set(existing.map(getSessionKey));
+  const merged = [...existing];
+  for (const session of incoming) {
+    const key = getSessionKey(session);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(session);
+  }
+  return sortSessionsNewestFirst(merged);
+};
+
+const readPendingSessionCount = (uid?: string | null): number => {
+  if (!uid) return 0;
+  try {
+    const raw = localStorage.getItem(PENDING_SESSIONS_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return 0;
+    return parsed.filter((item) => item && item.firebaseUid === uid).length;
+  } catch {
+    return 0;
+  }
+};
+
+type DeleteDialogMeta = {
+  key: string;
+  id: number;
+  mode?: string;
+  interactionId?: string;
+  headline: string;
+};
 
 const getAccentColor = (risk: number) =>
   risk > 65 ? "#C8522A" : risk > 35 ? "#D4A853" : "#7A9E7E";
@@ -74,12 +134,43 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
   const response = parsed.response as SessionResult["response"] | undefined;
   const history = parsed.history || [];
   const analysis = parsed.analysis;
-  const theirMessage = parsed.request?.theirMessage;
   const risk = getRisk(session);
   const accent = getAccentColor(risk);
   const isQuick = session.mode === "quick";
+  const isTherapist = session.mode === "therapist";
 
   const parsedAny = parsed as any;
+  const therapy = parsed.therapist;
+  const therapyMessages = Array.isArray(therapy?.messages) ? therapy.messages : [];
+  const therapyThemes = Array.isArray(therapy?.themes) ? therapy.themes : [];
+  const therapySummary = typeof therapy?.summary === "string" ? therapy.summary.trim() : "";
+  const therapyHasNotes = Boolean(
+    therapyThemes.length > 0 ||
+    therapy?.emotionalState ||
+    therapy?.relationshipDynamic ||
+    (therapy?.attachmentStyle && therapy.attachmentStyle !== "unknown") ||
+    therapy?.customNotes
+  );
+  const therapyHasDetails = Boolean(therapySummary || therapyHasNotes || therapyMessages.length > 0);
+
+  const requestGoal = typeof parsed.request?.goal === "string" ? parsed.request.goal.trim() : "";
+  const rawTheirMessage = typeof parsed.request?.theirMessage === "string" ? parsed.request.theirMessage.trim() : "";
+  const isPlaceholderMessage = rawTheirMessage === QUICK_SCREENSHOT_PLACEHOLDER;
+  const messageIsGoalNote =
+    !requestGoal &&
+    screenshots.length > 0 &&
+    Boolean(rawTheirMessage) &&
+    !isPlaceholderMessage;
+  const goalNote = requestGoal || (messageIsGoalNote ? rawTheirMessage : "");
+  const plainTheirMessage = isPlaceholderMessage
+    ? ""
+    : requestGoal
+      ? rawTheirMessage && rawTheirMessage !== requestGoal
+        ? rawTheirMessage
+        : ""
+      : messageIsGoalNote
+        ? ""
+        : rawTheirMessage;
 
   const [activeTone, setActiveTone] = useState<string>(() => {
     const firstAvailable = TONE_ORDER.find((t) => {
@@ -130,6 +221,26 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
   const detectedMeta = response?.detectedMeta || parsedAny.detectedMeta;
   const yourDraft = parsed.request?.yourDraft || parsedAny.yourDraft;
 
+  const proTipText = typeof proTip === "string" ? proTip.trim() : "";
+  const summaryText = String(
+    (response as any)?.summary ||
+    parsedAny.summary ||
+    (response as any)?.tacticalSummary ||
+    parsedAny.tacticalSummary ||
+    ""
+  ).trim();
+  const hasV2Summary = Boolean(
+    (response as any)?.summary ||
+    (response as any)?.tacticalSummary ||
+    parsedAny.summary ||
+    parsedAny.tacticalSummary
+  );
+  // V2 stores the friend summary as both `summary` and `proTip`; show it once.
+  const showProTip = Boolean(proTipText) && !hasV2Summary && proTipText !== summaryText;
+  // Quick never shows a "Next move" card. Legacy normalizers default the action
+  // to MATCH/WAIT, so only surface an explicit non-default legacy action for V1.
+  const showNextMove = Boolean(nextMove) && !hasV2Summary && nextMove !== "MATCH" && nextMove !== "WAIT";
+
   const labelStyle: React.CSSProperties = {
     fontFamily: "'DM Sans', sans-serif",
     fontSize: 11,
@@ -144,7 +255,9 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
       <div className="relative z-10 px-5 pt-4 max-w-[430px] mx-auto">
         <div className="flex items-center justify-between">
           <button
+            type="button"
             onClick={onBack}
+            aria-label="Back to history"
             className="cursor-pointer flex items-center justify-center"
             style={{ color: "rgba(26,18,8,0.7)", width: 44, height: 44 }}
           >
@@ -158,7 +271,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
               color: "#1A1208",
             }}
           >
-            Session Replay
+            {isTherapist ? "Therapy session" : "Session Replay"}
           </p>
           <div style={{ width: 21 }} />
         </div>
@@ -239,6 +352,121 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
           </div>
         </div>
 
+        {isTherapist && (
+          <>
+            {therapySummary && (
+              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+                <p style={{ ...labelStyle, marginBottom: 8 }}>Session summary</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
+                  {therapySummary}
+                </p>
+              </div>
+            )}
+
+            {therapyHasNotes && (
+              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+                <p style={{ ...labelStyle, marginBottom: 8 }}>Themes &amp; notes</p>
+                {therapyThemes.length > 0 && (
+                  <div className="flex flex-wrap gap-2 mb-3">
+                    {therapyThemes.map((theme, i) => (
+                      <span
+                        key={i}
+                        style={{
+                          borderRadius: 999,
+                          padding: "3px 10px",
+                          backgroundColor: "#F5EFE6",
+                          border: "1px solid #E8E0D4",
+                          color: "rgba(26,18,8,0.7)",
+                          fontFamily: "'DM Sans', sans-serif",
+                          fontSize: 11,
+                        }}
+                      >
+                        {theme}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="space-y-1.5">
+                  {therapy?.emotionalState && (
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
+                      <span style={{ color: "rgba(26,18,8,0.45)" }}>Emotional state: </span>
+                      {therapy.emotionalState}
+                    </p>
+                  )}
+                  {therapy?.relationshipDynamic && (
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
+                      <span style={{ color: "rgba(26,18,8,0.45)" }}>Dynamic: </span>
+                      {therapy.relationshipDynamic}
+                    </p>
+                  )}
+                  {therapy?.attachmentStyle && therapy.attachmentStyle !== "unknown" && (
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
+                      <span style={{ color: "rgba(26,18,8,0.45)" }}>Attachment style: </span>
+                      {therapy.attachmentStyle}
+                    </p>
+                  )}
+                  {therapy?.customNotes && (
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+                      {therapy.customNotes}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {therapyMessages.length > 0 && (
+              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+                <div className="flex items-center gap-2 mb-3">
+                  <MessageSquare size={15} color="#C8522A" />
+                  <p style={labelStyle}>Conversation</p>
+                </div>
+                <div className="space-y-3">
+                  {therapyMessages.map((message, idx) => {
+                    const isUserMessage = message.role === "user";
+                    return (
+                      <div key={idx} className={isUserMessage ? "flex justify-end" : "flex justify-start"}>
+                        <div
+                          style={{
+                            maxWidth: "84%",
+                            borderRadius: isUserMessage ? "12px 12px 4px 12px" : "12px 12px 12px 4px",
+                            backgroundColor: isUserMessage ? "#F5E8E0" : "#FFFFFF",
+                            border: "1px solid #E8E0D4",
+                            padding: "8px 10px",
+                          }}
+                        >
+                          <p
+                            style={{
+                              fontFamily: "'DM Sans', sans-serif",
+                              fontSize: 10,
+                              letterSpacing: "0.08em",
+                              textTransform: "uppercase",
+                              color: "rgba(26,18,8,0.45)",
+                              marginBottom: 3,
+                            }}
+                          >
+                            {isUserMessage ? "You" : "Therapist"}
+                          </p>
+                          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+                            {message.content}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {!therapyHasDetails && (
+              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)" }}>
+                  No messages or notes were saved for this therapy session.
+                </p>
+              </div>
+            )}
+          </>
+        )}
+
         {screenshots.length > 0 && (
           <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
             <div className="flex items-center gap-2 mb-3">
@@ -266,8 +494,26 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
           </div>
         )}
 
-        {theirMessage && (
+        {goalNote && (
           <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+            <p style={{ ...labelStyle, marginBottom: 8 }}>
+              Your goal / note
+            </p>
+            <p
+              style={{
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 14,
+                color: "#1A1208",
+                lineHeight: 1.55,
+              }}
+            >
+              {goalNote}
+            </p>
+          </div>
+        )}
+
+        {plainTheirMessage && (
+          <div className={goalNote ? "mt-3 p-4" : "mt-4 p-4"} style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
             <p style={{ ...labelStyle, marginBottom: 8 }}>
               Their message
             </p>
@@ -279,7 +525,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                 lineHeight: 1.55,
               }}
             >
-              {theirMessage}
+              {plainTheirMessage}
             </p>
           </div>
         )}
@@ -303,7 +549,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
           </div>
         )}
 
-        {isQuick && nextMove && (
+        {isQuick && nextMove && showNextMove && (
           <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
             <div className="flex items-center gap-2 mb-3">
               <MessageSquareText size={15} color="#C8522A" />
@@ -357,10 +603,10 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
           </div>
         )}
 
-        {isQuick && proTip && (
+        {isQuick && showProTip && (
           <div className="mt-3 p-4" style={{ backgroundColor: "#F5E8E0", borderRadius: 20 }}>
             <p style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 17, fontStyle: "italic", color: "#1A1208", lineHeight: 1.45 }}>
-              "{proTip}"
+              "{proTipText}"
             </p>
           </div>
         )}
@@ -569,9 +815,9 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     style={{
                       borderRadius: 100,
                       padding: "7px 13px",
-                      backgroundColor: isActive ? "#C8522A" : "transparent",
+                      backgroundColor: isActive ? "#1A1208" : "transparent",
                       color: isActive ? "#FFFFFF" : "rgba(26,18,8,0.55)",
-                      border: isActive ? "1px solid #C8522A" : "1px solid #E8E0D4",
+                      border: isActive ? "1px solid #1A1208" : "1px solid #E8E0D4",
                       fontFamily: "'DM Sans', sans-serif",
                       fontSize: 12,
                       fontWeight: 500,
@@ -689,74 +935,86 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
           </div>
         )}
 
-        {/* Envelope v2 (Quick): summary lives under `response`. Legacy V1 rows
-            stored older shapes at top level — both are read with fallback. */}
-        {isQuick && ((response as any)?.summary || (parsed as any).summary || (response as any)?.tacticalSummary || (parsed as any).tacticalSummary) && (
+        {isQuick && summaryText && (
           <div className="mt-4">
             <FriendSummaryCard
-              summary={(response as any)?.summary || (parsed as any).summary || (response as any)?.tacticalSummary || (parsed as any).tacticalSummary}
+              summary={summaryText}
               shouldWait={Boolean((response as any)?.shouldWait ?? (parsed as any).shouldWait)}
               extractedUnrepliedMessages={(response as any)?.extractedUnrepliedMessages ?? (parsed as any).extractedUnrepliedMessages ?? []}
             />
           </div>
         )}
 
-        {history.length > 0 && (
+        {!isTherapist && history.length > 0 && (
           <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
             <p style={{ ...labelStyle, marginBottom: 8 }}>
               Practice turns
             </p>
             <div className="space-y-3">
-              {history.map((turn: any, idx: number) => (
-                <div key={idx}>
-                  <div className="flex justify-end mb-1">
-                    <div
-                      style={{
-                        maxWidth: "84%",
-                        borderRadius: "12px 12px 4px 12px",
-                        backgroundColor: "#F5E8E0",
-                        border: "1px solid #E8E0D4",
-                        padding: "8px 10px",
-                      }}
-                    >
-                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208" }}>
-                        {turn.draft}
-                      </p>
+              {history.map((turn: any, idx: number) => {
+                const predictedReply =
+                  typeof turn?.result?.predictedReply === "string" ? turn.result.predictedReply.trim() : "";
+                const rewrites = turn?.result?.rewrites || {};
+                const rewriteKeys = (["safe", "bold", "spicy", "you"] as const).filter(
+                  (k) => typeof rewrites?.[k] === "string" && rewrites[k].trim()
+                );
+                const hasPrediction = Boolean(predictedReply || rewriteKeys.length > 0);
+                return (
+                  <div key={idx}>
+                    <div className="flex justify-end mb-1">
+                      <div
+                        style={{
+                          maxWidth: "84%",
+                          borderRadius: "12px 12px 4px 12px",
+                          backgroundColor: "#F5E8E0",
+                          border: "1px solid #E8E0D4",
+                          padding: "8px 10px",
+                        }}
+                      >
+                        <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208" }}>
+                          {turn.draft}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex justify-start">
-                    <div
-                      style={{
-                        maxWidth: "84%",
-                        borderRadius: "12px 12px 12px 4px",
-                        backgroundColor: "#FFFFFF",
-                        border: "1px solid #E8E0D4",
-                        padding: "8px 10px",
-                      }}
-                    >
-                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208" }}>
-                        {turn.result?.predictedReply || "No prediction recorded"}
-                      </p>
-                      {turn.result?.rewrites && (
-                        <div className="mt-2 pt-2 space-y-1" style={{ borderTop: "1px solid rgba(26,18,8,0.06)" }}>
-                          {(["safe", "bold", "spicy", "you"] as const)
-                            .filter((k) => turn.result.rewrites?.[k])
-                            .map((k) => (
-                              <div key={k} className="flex items-start gap-1.5">
-                                <span style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 600, color: "#C8522A", fontFamily: "'DM Sans', sans-serif", marginTop: 2, flexShrink: 0, width: 38 }}>
-                                  {k}
-                                </span>
-                                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.65)", lineHeight: 1.4 }}>
-                                  {turn.result.rewrites[k]}
-                                </p>
-                              </div>
-                            ))}
+                    {hasPrediction && (
+                      <div className="flex justify-start">
+                        <div
+                          style={{
+                            maxWidth: "84%",
+                            borderRadius: "12px 12px 12px 4px",
+                            backgroundColor: "#FFFFFF",
+                            border: "1px solid #E8E0D4",
+                            padding: "8px 10px",
+                          }}
+                        >
+                          {predictedReply && (
+                            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208" }}>
+                              {predictedReply}
+                            </p>
+                          )}
+                          {rewriteKeys.length > 0 && (
+                            <div
+                              className={predictedReply ? "mt-2 pt-2 space-y-1" : "space-y-1"}
+                              style={predictedReply ? { borderTop: "1px solid rgba(26,18,8,0.06)" } : undefined}
+                            >
+                              {rewriteKeys.map((k) => (
+                                <div key={k} className="flex items-start gap-1.5">
+                                  <span style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 600, color: "#C8522A", fontFamily: "'DM Sans', sans-serif", marginTop: 2, flexShrink: 0, width: 38 }}>
+                                    {k}
+                                  </span>
+                                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.65)", lineHeight: 1.4 }}>
+                                    {rewrites[k]}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -809,66 +1067,164 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
 
 export function HistoryScreen() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { toast } = useToast();
   const { authUser, userId } = useAppContext();
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [selectedSession, setSelectedSession] = useState<Session | null>(null);
   const [showFilter, setShowFilter] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<(typeof filterOptions)[number]>("All");
+  const [activeFilter, setActiveFilter] = useState<ModeFilter>("All");
   const [query, setQuery] = useState("");
   const [showSearch, setShowSearch] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
+  const [legacyLoadError, setLegacyLoadError] = useState(false);
   const [reload, setReload] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadMoreRef = useRef(false);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [pendingDeleteMeta, setPendingDeleteMeta] = useState<{ mode?: string; interactionId?: string } | null>(null);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const deletingKeyRef = useRef<string | null>(null);
+  const [pendingCount, setPendingCount] = useState(0);
+  const listScrollRef = useRef(0);
+  const wasShowingDetailRef = useRef(false);
+  const locationRef = useRef(location);
+  locationRef.current = location;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+
+  const sessionParam = useMemo(
+    () => new URLSearchParams(location.search).get("session"),
+    [location.search]
+  );
+  const selectedSession = useMemo(
+    () =>
+      sessionParam
+        ? sessions.find((session) => getSessionKey(session) === sessionParam) || null
+        : null,
+    [sessions, sessionParam]
+  );
+  const deleteDialogMeta =
+    (location.state as { deleteDialog?: DeleteDialogMeta } | null)?.deleteDialog || null;
+  const confirmDeleteKey = deleteDialogMeta?.key ?? null;
+  const isDeletingDialog = Boolean(confirmDeleteKey && deletingKey === confirmDeleteKey);
+
+  useEffect(() => {
+    deletingKeyRef.current = deletingKey;
+  }, [deletingKey]);
+
+  useEffect(() => {
+    if (!authUser?.uid) {
+      setPendingCount(0);
+      return;
+    }
+    const refreshPending = () => setPendingCount(readPendingSessionCount(authUser.uid));
+    refreshPending();
+    window.addEventListener("storage", refreshPending);
+    window.addEventListener("online", refreshPending);
+    window.addEventListener("focus", refreshPending);
+    return () => {
+      window.removeEventListener("storage", refreshPending);
+      window.removeEventListener("online", refreshPending);
+      window.removeEventListener("focus", refreshPending);
+    };
+  }, [authUser?.uid, reload]);
 
   useEffect(() => {
     if (!authUser?.uid) return;
     let alive = true;
     setLoading(true);
     setLoadError(false);
+    setLegacyLoadError(false);
     const load = async () => {
       try {
-        const [response, therapistSessions] = await Promise.all([
+        const [response, therapistResult] = await Promise.all([
           getSessions(userId || authUser.uid, 50, 0),
-          getTherapistSessions(authUser.uid).catch(() => [] as any[]),
+          getTherapistSessions(authUser.uid)
+            .then((sessions) => ({ sessions, ok: true as const }))
+            .catch(() => ({ sessions: [] as any[], ok: false as const })),
         ]);
-        // Normalize therapist sessions into the Session shape so they render in the same list
-        const therapistItems = (therapistSessions || []).map((ts: any) => {
+        const therapistSessions = therapistResult.sessions || [];
+        // Normalize legacy Therapist rows into the Session shape so they render in the same list.
+        const therapistItems: Session[] = therapistSessions.map((ts: any): Session => {
           const notes = (ts.clinical_notes as any) || {};
-          const userMsgs = (ts.messages || [])
-            .filter((m: any) => m.role === "user")
-            .map((m: any) => ({ draft: m.content, result: { predictedReply: "" } }));
+          const rawMessages = Array.isArray(ts.messages)
+            ? ts.messages
+            : typeof ts.messages === "string"
+              ? (() => {
+                  try {
+                    const parsed = JSON.parse(ts.messages);
+                    return Array.isArray(parsed) ? parsed : [];
+                  } catch {
+                    return [];
+                  }
+                })()
+              : [];
+          const messages = rawMessages
+            .filter((m: any) => m && typeof m.content === "string" && m.content.trim())
+            .map((m: any) => ({
+              role: (m.role === "therapist" || m.role === "assistant" ? "therapist" : "user") as
+                | "therapist"
+                | "user",
+              content: m.content.trim(),
+              timestamp: typeof m.timestamp === "number" ? m.timestamp : undefined,
+            }));
+          const summaryText =
+            typeof ts.summary === "string" && ts.summary.trim()
+              ? ts.summary.trim()
+              : typeof notes.summary === "string" && notes.summary.trim()
+                ? notes.summary.trim()
+                : undefined;
+          const themes = Array.isArray(notes.keyThemes)
+            ? notes.keyThemes
+                .filter((theme: any) => typeof theme === "string" && theme.trim())
+                .map((theme: string) => theme.trim())
+            : [];
+          const userMsgs = messages
+            .filter((m) => m.role === "user")
+            .map((m) => ({ draft: m.content, result: { predictedReply: "" } }));
+          const interactionId = typeof ts.interaction_id === "string" ? ts.interaction_id.trim() : "";
+          const headline =
+            (summaryText ? summaryText.split(". ")[0] : undefined) ||
+            (themes.length ? themes[0] : undefined) ||
+            (notes.emotionalState ? `Therapist session — ${notes.emotionalState}` : undefined) ||
+            "Therapist session";
           return {
-            id: ts.id || 0,
-            mode: "therapist" as const,
-            interaction_id: ts.interaction_id,
-            created_at: ts.created_at,
-            headline:
-              (typeof ts.summary === "string" && ts.summary ? ts.summary.split(". ")[0] : undefined) ||
-              (Array.isArray(notes.keyThemes) && notes.keyThemes.length ? notes.keyThemes[0] : undefined) ||
-              (notes.emotionalState ? `Therapist session — ${notes.emotionalState}` : undefined) ||
-              "Therapist session",
-            result: JSON.stringify({
-              history: userMsgs,
-              analysis: undefined,
-            }),
+            id: typeof ts.id === "number" ? ts.id : 0,
+            mode: "therapist",
+            interaction_id: interactionId,
+            created_at: ts.created_at || ts.updated_at || "",
+            headline,
+            result: JSON.stringify({ history: userMsgs }),
             parsedResult: {
               history: userMsgs,
-              analysis: undefined,
+              therapist: {
+                messages,
+                themes,
+                summary: summaryText,
+                emotionalState:
+                  typeof notes.emotionalState === "string" && notes.emotionalState.trim()
+                    ? notes.emotionalState.trim()
+                    : undefined,
+                relationshipDynamic:
+                  typeof notes.relationshipDynamic === "string" && notes.relationshipDynamic.trim()
+                    ? notes.relationshipDynamic.trim()
+                    : undefined,
+                attachmentStyle:
+                  typeof notes.attachmentStyle === "string" && notes.attachmentStyle.trim()
+                    ? notes.attachmentStyle.trim()
+                    : undefined,
+                customNotes:
+                  typeof notes.customNotes === "string" && notes.customNotes.trim()
+                    ? notes.customNotes.trim()
+                    : undefined,
+              },
             },
           };
         });
-        const combined = [...(response.sessions || []), ...therapistItems].sort((a: any, b: any) =>
-          parseDbDate(b.created_at).getTime() - parseDbDate(a.created_at).getTime()
-        );
+        const combined = mergeSessions([], [...(response.sessions || []), ...therapistItems]);
         if (alive) {
+          if (!therapistResult.ok) setLegacyLoadError(true);
           setSessions(combined);
           setHasMore(Boolean(response.pagination?.hasMore));
           setNextOffset(response.sessions?.length || 0);
@@ -876,61 +1232,199 @@ export function HistoryScreen() {
       } catch {
         if (alive) setLoadError(true);
       } finally {
-        if (alive) setLoading(false);
+        if (alive) {
+          setLoading(false);
+          setPendingCount(readPendingSessionCount(authUser.uid));
+        }
       }
     };
     void load();
     return () => { alive = false; };
   }, [authUser?.uid, userId, reload]);
 
+  const filterOptions = useMemo<ModeFilter[]>(() => {
+    const present = new Set(sessions.map((session) => toMode(session.mode)));
+    return ["All", ...MODE_FILTERS.filter((mode) => present.has(mode))];
+  }, [sessions]);
+
+  useEffect(() => {
+    if (!filterOptions.includes(activeFilter)) setActiveFilter("All");
+  }, [filterOptions, activeFilter]);
+
+  useEffect(() => {
+    if (!loading && sessions.length === 0) {
+      setQuery("");
+      setActiveFilter("All");
+      setShowSearch(false);
+      setShowFilter(false);
+    }
+  }, [loading, sessions.length]);
+
   const filtered = useMemo(() => {
     return sessions.filter((session) => {
       const mode = toMode(session.mode);
       const matchesFilter = activeFilter === "All" || mode === activeFilter;
       const text = session.headline || session.parsedResult?.headline || session.persona_name || mode;
-      const matchesQuery = !query || text.toLowerCase().includes(query.toLowerCase());
+      const matchesQuery = !query.trim() || text.toLowerCase().includes(query.trim().toLowerCase());
       return matchesFilter && matchesQuery;
     });
   }, [sessions, activeFilter, query]);
+
+  useEffect(() => {
+    if (selectedSession) {
+      wasShowingDetailRef.current = true;
+      window.scrollTo(0, 0);
+    } else if (wasShowingDetailRef.current && !sessionParam) {
+      wasShowingDetailRef.current = false;
+      const frame = window.requestAnimationFrame(() => {
+        window.scrollTo(0, listScrollRef.current);
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+  }, [selectedSession, sessionParam]);
+
+  useEffect(() => {
+    if (!loading && !loadError && sessionParam && !selectedSession) {
+      navigate({ pathname: "/history", search: "" }, { replace: true });
+    }
+  }, [loading, loadError, sessionParam, selectedSession, navigate]);
+
+  useEffect(() => {
+    if (!confirmDeleteKey) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusTimer = window.setTimeout(() => cancelDeleteRef.current?.focus(), 30);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (!deletingKeyRef.current) navigate(-1);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const focusable = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        root.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !root.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !root.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener("keydown", handleKeyDown);
+      if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus();
+    };
+  }, [confirmDeleteKey, navigate]);
 
   const loadMore = async () => {
     if (!authUser?.uid || loadMoreRef.current) return;
     loadMoreRef.current = true;
     setLoadingMore(true);
     try {
-      const response = await getSessions(authUser.uid, 50, nextOffset);
-      setSessions((previous) => [...previous, ...response.sessions.filter((session) => !previous.some((existing) => existing.mode !== "therapist" && existing.id === session.id))]);
-      setNextOffset(nextOffset + response.sessions.length);
+      const response = await getSessions(userId || authUser.uid, 50, nextOffset);
+      setSessions((previous) => mergeSessions(previous, response.sessions || []));
+      setNextOffset((offset) => offset + (response.sessions?.length || 0));
       setHasMore(Boolean(response.pagination?.hasMore));
     } catch { toast("Couldn’t load more history. Try again.", "error"); }
     finally { loadMoreRef.current = false; setLoadingMore(false); }
   };
 
-  const handleDelete = async (id: number, mode?: string, interactionId?: string) => {
-    if (!authUser?.uid) return;
-    setDeletingId(id);
+  const openSession = (session: Session) => {
+    listScrollRef.current = window.scrollY;
+    navigate(
+      { pathname: "/history", search: `?session=${encodeURIComponent(getSessionKey(session))}` },
+      { state: { fromHistoryList: true } }
+    );
+  };
+
+  const closeSession = () => {
+    if ((location.state as { fromHistoryList?: boolean } | null)?.fromHistoryList) {
+      navigate(-1);
+    } else {
+      navigate({ pathname: "/history", search: "" }, { replace: true });
+    }
+  };
+
+  const openDeleteDialog = (session: Session) => {
+    if (!isSessionDeletable(session)) {
+      toast("Couldn’t delete this session — its record ID is missing.", "error");
+      return;
+    }
+    haptics.medium();
+    const meta: DeleteDialogMeta = {
+      key: getSessionKey(session),
+      id: session.id,
+      mode: session.mode,
+      interactionId: session.interaction_id,
+      headline: getSessionHeadline(session),
+    };
+    const currentState =
+      location.state && typeof location.state === "object"
+        ? (location.state as Record<string, unknown>)
+        : {};
+    navigate(location.pathname + location.search, {
+      state: { ...currentState, deleteDialog: meta },
+    });
+  };
+
+  const dismissDeleteDialog = () => {
+    if (deletingKeyRef.current) return;
+    navigate(-1);
+  };
+
+  const handleDelete = async (meta: DeleteDialogMeta) => {
+    if (!authUser?.uid || deletingKeyRef.current) return;
+    const key = meta.key;
+    deletingKeyRef.current = key;
+    setDeletingKey(key);
     try {
-      if (mode === "therapist" && interactionId) {
+      if (meta.mode === "therapist") {
+        const interactionId = typeof meta.interactionId === "string" ? meta.interactionId.trim() : "";
+        if (!interactionId || interactionId === "0") throw new Error("Missing therapy session ID");
         await deleteTherapistSession(authUser.uid, interactionId);
       } else {
-        await deleteSession(id);
+        if (!Number.isFinite(meta.id) || meta.id <= 0) throw new Error("Invalid session ID");
+        await deleteSession(meta.id);
       }
-      setSessions((prev) => prev.filter((item) => mode === "therapist"
-        ? item.mode !== "therapist" || (item as any).interaction_id !== interactionId
-        : item.mode === "therapist" || item.id !== id));
-      if (selectedSession?.id === id) setSelectedSession(null);
+      setSessions((prev) => sortSessionsNewestFirst(prev.filter((item) => getSessionKey(item) !== key)));
       toast("Session deleted", "info");
     } catch {
       toast("Could not delete session", "error");
     } finally {
-      setDeletingId(null);
-      setConfirmDeleteId(null);
-      setPendingDeleteMeta(null);
+      deletingKeyRef.current = null;
+      setDeletingKey(null);
+      const currentDialog = (locationRef.current.state as { deleteDialog?: DeleteDialogMeta } | null)?.deleteDialog;
+      if (currentDialog?.key === key) {
+        navigate(-1);
+      }
     }
   };
 
+  const trimmedQuery = query.trim();
+  const hasActiveSearchOrFilter = Boolean(trimmedQuery) || activeFilter !== "All";
+  const showScopeHint =
+    !loading && hasMore && sessions.length > 0 && (showSearch || hasActiveSearchOrFilter);
+  const sessionCountLabel = hasActiveSearchOrFilter
+    ? `${filtered.length} of ${sessions.length} loaded`
+    : `${sessions.length} session${sessions.length === 1 ? "" : "s"}${hasMore ? " loaded" : ""}`;
+
   if (selectedSession) {
-    return <SessionDetail session={selectedSession} onBack={() => setSelectedSession(null)} />;
+    return <SessionDetail session={selectedSession} onBack={closeSession} />;
   }
 
   return (
@@ -948,40 +1442,71 @@ export function HistoryScreen() {
           >
             History
           </p>
-          <div className="flex items-center justify-end" style={{ minWidth: 72 }}>
-            {sessions.length > 0 ? (
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    setShowSearch((prev) => !prev);
-                    haptics.light();
-                  }}
-                  className="cursor-pointer p-1"
-                >
-                  <Search size={20} strokeWidth={1.8} color="rgba(26,18,8,0.55)" />
-                </button>
-                <button
-                  onClick={() => {
-                    setShowFilter((prev) => !prev);
-                    haptics.light();
-                  }}
-                  className="cursor-pointer p-1"
-                >
-                  <SlidersHorizontal
-                    size={20}
-                    strokeWidth={1.8}
-                    color={activeFilter !== "All" ? "#C8522A" : "rgba(26,18,8,0.55)"}
-                  />
-                </button>
-              </div>
-            ) : (
-              <div style={{ width: 44, height: 20 }} />
-            )}
+          <div className="flex items-center justify-end">
+            <div className="flex items-center">
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.light();
+                  setReload((value) => value + 1);
+                }}
+                disabled={loading}
+                aria-label={loading ? "Refreshing history" : "Refresh history"}
+                className="cursor-pointer flex items-center justify-center"
+                style={{ width: 44, height: 44, opacity: loading ? 0.4 : 1 }}
+              >
+                <RefreshCw size={19} strokeWidth={1.8} color="rgba(26,18,8,0.55)" />
+              </button>
+              {sessions.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.light();
+                      if (showSearch) {
+                        setQuery("");
+                        setShowSearch(false);
+                      } else {
+                        setShowSearch(true);
+                      }
+                    }}
+                    aria-label={showSearch ? "Close search" : "Search sessions"}
+                    aria-expanded={showSearch}
+                    className="cursor-pointer flex items-center justify-center"
+                    style={{ width: 44, height: 44 }}
+                  >
+                    <Search size={20} strokeWidth={1.8} color={showSearch ? "#C8522A" : "rgba(26,18,8,0.55)"} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowFilter((prev) => !prev);
+                      haptics.light();
+                    }}
+                    aria-label="Filter sessions by mode"
+                    aria-expanded={showFilter}
+                    className="cursor-pointer flex items-center justify-center"
+                    style={{ width: 44, height: 44 }}
+                  >
+                    <SlidersHorizontal
+                      size={20}
+                      strokeWidth={1.8}
+                      color={activeFilter !== "All" ? "#C8522A" : "rgba(26,18,8,0.55)"}
+                    />
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
         {!loading && sessions.length > 0 && (
           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", marginTop: 4, textAlign: "right" }}>
-            {sessions.length} session{sessions.length !== 1 ? "s" : ""}
+            {sessionCountLabel}
+          </p>
+        )}
+        {showScopeHint && (
+          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.45)", marginTop: 2, textAlign: "right" }}>
+            Search and filters cover loaded sessions only.
           </p>
         )}
 
@@ -1003,14 +1528,18 @@ export function HistoryScreen() {
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search sessions..."
+                  placeholder="Search loaded sessions..."
+                  aria-label="Search loaded sessions"
                   className="flex-1 outline-none bg-transparent text-[14px] text-[#1A1208]"
                   style={{ fontFamily: "'DM Sans', sans-serif" }}
                 />
                 {query && (
                   <button
+                    type="button"
                     onClick={() => setQuery("")}
-                    className="cursor-pointer"
+                    aria-label="Clear search"
+                    className="cursor-pointer flex items-center justify-center"
+                    style={{ width: 32, height: 32 }}
                   >
                     <X size={14} strokeWidth={2} color="rgba(26,18,8,0.4)" />
                   </button>
@@ -1052,6 +1581,7 @@ export function HistoryScreen() {
                 {filterOptions.map((opt) => (
                   <button
                     key={opt}
+                    type="button"
                     onClick={() => {
                       setActiveFilter(opt);
                       setShowFilter(false);
@@ -1078,23 +1608,75 @@ export function HistoryScreen() {
           )}
         </AnimatePresence>
 
-        <div className="mt-4 flex flex-col gap-2">
+        {legacyLoadError && !loading && (
+          <div
+            role="alert"
+            className="mt-3 flex items-center justify-between gap-3"
+            style={{ backgroundColor: "#FEF3E2", border: "1px solid rgba(212,168,83,0.35)", borderRadius: 14, padding: "10px 12px" }}
+          >
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#7A5400", margin: 0 }}>
+              Couldn’t load older therapy sessions.
+            </p>
+            <button
+              type="button"
+              onClick={() => setReload((value) => value + 1)}
+              className="cursor-pointer shrink-0 inline-flex items-center justify-center"
+              style={{ minHeight: 44, padding: "0 14px", borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208" }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {pendingCount > 0 && !loading && (
+          <div
+            role="status"
+            className="mt-3"
+            style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 14, padding: "10px 12px" }}
+          >
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.65)", margin: 0, lineHeight: 1.45 }}>
+              {pendingCount} Quick result{pendingCount === 1 ? "" : "s"} waiting to sync — we’ll retry automatically.
+            </p>
+          </div>
+        )}
+
+        <div className="mt-4 flex flex-col gap-2" aria-busy={loading}>
           {loading ? (
-            <div style={{ backgroundColor: "#FDFAF5", borderRadius: 18, padding: 16 }}>
-              <p
-                style={{
-                  fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 13,
-                  color: "rgba(26,18,8,0.55)",
-                }}
-              >
-                Loading sessions...
-              </p>
+            <div role="status" aria-live="polite" className="flex flex-col gap-2">
+              <span className="sr-only">Loading sessions...</span>
+              {[0, 1, 2].map((item) => (
+                <div
+                  key={item}
+                  aria-hidden="true"
+                  style={{
+                    backgroundColor: "#FDFAF5",
+                    borderRadius: 18,
+                    padding: 16,
+                    boxShadow: "0 2px 16px rgba(26,18,8,0.07)",
+                  }}
+                >
+                  <div className="flex items-center justify-between" style={{ marginBottom: 12 }}>
+                    <span style={{ display: "block", width: 88, height: 10, borderRadius: 999, backgroundColor: "#EFE7DC" }} />
+                    <span style={{ display: "block", width: 42, height: 8, borderRadius: 999, backgroundColor: "#EFE7DC" }} />
+                  </div>
+                  <span style={{ display: "block", width: "72%", height: 16, borderRadius: 6, backgroundColor: "#EFE7DC", marginBottom: 14 }} />
+                  <span style={{ display: "block", width: 64, height: 10, borderRadius: 999, backgroundColor: "#EFE7DC" }} />
+                </div>
+              ))}
             </div>
           ) : loadError ? (
             <div role="alert" style={{ padding: 20, backgroundColor: "#FDFAF5", borderRadius: 16 }}>
-              <p>Couldn’t load your history.</p>
-              <button type="button" onClick={() => setReload((value) => value + 1)} style={{ marginTop: 12, padding: "10px 18px", borderRadius: 20, backgroundColor: "#A8401C", color: "white" }}>Try again</button>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", margin: 0 }}>
+                Couldn’t load your history. Your sessions are still saved.
+              </p>
+              <button
+                type="button"
+                onClick={() => setReload((value) => value + 1)}
+                className="cursor-pointer"
+                style={{ marginTop: 12, minHeight: 44, padding: "0 18px", borderRadius: 20, backgroundColor: "#A8401C", color: "white", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}
+              >
+                Try again
+              </button>
             </div>
           ) : filtered.length === 0 ? (
             <div className="flex flex-col mt-2">
@@ -1119,8 +1701,10 @@ export function HistoryScreen() {
                     textAlign: "center"
                   }}
                 >
-                  {query || activeFilter !== "All"
-                    ? "No matching sessions"
+                  {hasActiveSearchOrFilter
+                    ? hasMore
+                      ? "No matches in loaded sessions"
+                      : "No matching sessions"
                     : "Your story starts here."}
                 </p>
                 <p
@@ -1132,11 +1716,13 @@ export function HistoryScreen() {
                     marginBottom: 16,
                   }}
                 >
-                  {query || activeFilter !== "All"
-                    ? "Try adjusting your filters to find what you're looking for."
+                  {hasActiveSearchOrFilter
+                    ? hasMore
+                      ? "Older sessions aren’t loaded yet. Load more to keep looking."
+                      : "Try a different search or filter."
                     : "Analyze a screenshot or type out a message to get started."}
                 </p>
-                {!(query || activeFilter !== "All") && (
+                {!hasActiveSearchOrFilter && (
                   <button
                     onClick={() => navigate("/quick")}
                     className="hover-scale fade-press"
@@ -1166,125 +1752,131 @@ export function HistoryScreen() {
               const risk = getRisk(session);
               const mode = toMode(session.mode);
               const accent = getAccentColor(risk);
+              const screenshots = getScreenshots(session);
+              const headline = getSessionHeadline(session);
+              const key = getSessionKey(session);
+              const canDelete = isSessionDeletable(session);
+              const isTherapistSession = session.mode === "therapist";
+              const isDeleting = deletingKey === key;
               return (
                 <div
-                  key={session.mode === "therapist" ? `t-${(session as any).interaction_id || session.id}` : `s-${session.id}`}
-                  onClick={() => {
-                    setSelectedSession(session);
-                    navigate("/history");
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedSession(session);
-                      navigate("/history");
-                    }
-                  }}
-                  role="button"
-                  tabIndex={0}
+                  key={key}
                   style={{
                     backgroundColor: "#FDFAF5",
                     borderRadius: 18,
                     boxShadow: "0 2px 16px rgba(26, 18, 8, 0.07)",
                     width: "100%",
-                    textAlign: "left",
-                    cursor: "pointer",
                   }}
                 >
                   <div className="flex">
-                    <div style={{ width: 4, borderRadius: "18px 0 0 18px", backgroundColor: accent }} />
-                    <div className="p-3 flex-1">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <Zap size={15} color="#C8522A" />
+                    <div style={{ width: 4, borderRadius: "18px 0 0 18px", backgroundColor: accent, flexShrink: 0 }} />
+                    <div className="p-3 flex-1 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => openSession(session)}
+                        aria-label={`Open session: ${headline}`}
+                        className="block w-full text-left cursor-pointer"
+                        style={{ background: "none", border: "none", padding: 0, color: "inherit" }}
+                      >
+                        <span className="flex items-center justify-between">
+                          <span className="flex items-center gap-2">
+                            {isTherapistSession ? (
+                              <MessageSquare size={15} color="#C8522A" />
+                            ) : (
+                              <Zap size={15} color="#C8522A" />
+                            )}
+                            <span
+                              style={{
+                                fontFamily: "'DM Sans', sans-serif",
+                                fontSize: 14,
+                                fontWeight: 500,
+                                color: "#1A1208",
+                              }}
+                            >
+                              {mode}
+                            </span>
+                          </span>
                           <span
                             style={{
-                              fontFamily: "'DM Sans', sans-serif",
-                              fontSize: 14,
+                              fontFamily: "'JetBrains Mono', monospace",
+                              fontSize: 11,
+                              color: "rgba(26,18,8,0.45)",
                               fontWeight: 500,
-                              color: "#1A1208",
                             }}
                           >
-                            {mode}
+                            {formatAgo(session.created_at)}
                           </span>
-                        </div>
+                        </span>
                         <span
+                          className="mt-1 line-clamp-1"
                           style={{
-                            fontFamily: "'JetBrains Mono', monospace",
-                            fontSize: 11,
-                            color: "rgba(26,18,8,0.45)",
-                            fontWeight: 500,
+                            fontFamily: "'Cormorant Garamond', serif",
+                            fontSize: 20,
+                            fontStyle: "italic",
+                            color: "#1A1208",
+                            lineHeight: 1.2,
                           }}
                         >
-                          {formatAgo(session.created_at)}
+                          {headline}
                         </span>
-                      </div>
-                      <p
-                        className="mt-1 line-clamp-1"
-                        style={{
-                          fontFamily: "'Cormorant Garamond', serif",
-                          fontSize: 20,
-                          fontStyle: "italic",
-                          color: "#1A1208",
-                          lineHeight: 1.2,
-                        }}
-                      >
-                        {session.headline || session.parsedResult?.headline || session.persona_name || "Conversation analysis"}
-                      </p>
-                      <div className="mt-2 flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                          {typeof session.ghost_risk === "number" && session.ghost_risk > 0 && (
-                          <span
-                            style={{
-                              borderRadius: 999,
-                              padding: "2px 8px",
-                              backgroundColor: "rgba(122,158,126,0.1)",
-                              color: accent,
-                              fontFamily: "'JetBrains Mono', monospace",
-                              fontSize: 10,
-                              fontWeight: 600,
-                              border: `1px solid ${accent}20`
-                            }}
-                          >
-                            {risk}% risk
+                        <span className="mt-2 flex items-center justify-between">
+                          <span className="flex items-center gap-3">
+                            {!isTherapistSession && risk > 0 && (
+                              <span
+                                style={{
+                                  borderRadius: 999,
+                                  padding: "2px 8px",
+                                  backgroundColor: "rgba(122,158,126,0.1)",
+                                  color: accent,
+                                  fontFamily: "'JetBrains Mono', monospace",
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  border: `1px solid ${accent}20`
+                                }}
+                              >
+                                {risk}% risk
+                              </span>
+                            )}
+                            {screenshots.length > 0 && (
+                              <span className="flex items-center gap-1 opacity-40">
+                                <Image size={12} />
+                                <span style={{ fontSize: 10, fontFamily: "'DM Sans', sans-serif" }}>{screenshots.length}</span>
+                              </span>
+                            )}
                           </span>
-                          )}
-                          {session.parsedResult?.request?.screenshots?.length > 0 && (
-                            <div className="flex items-center gap-1 opacity-40">
-                              <Image size={12} />
-                              <span style={{ fontSize: 10, fontFamily: "'DM Sans', sans-serif" }}>{session.parsedResult.request.screenshots.length}</span>
-                            </div>
-                          )}
-                        </div>
-                      <ChevronRight size={16} color="rgba(26,18,8,0.2)" />
-                      </div>
+                          <ChevronRight size={16} color="rgba(26,18,8,0.2)" />
+                        </span>
+                      </button>
                       <div className="flex items-center gap-3 mt-2 pt-2" style={{ borderTop: "1px solid rgba(26,18,8,0.06)" }}>
                         <button
-                          className="cursor-pointer shrink-0"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            haptics.medium();
-                            setConfirmDeleteId(session.id);
-                            setPendingDeleteMeta({ mode: session.mode, interactionId: (session as any).interaction_id });
-                          }}
-                          aria-label="Delete session"
-                          disabled={deletingId === session.id}
+                          type="button"
+                          className="cursor-pointer shrink-0 flex items-center justify-center"
+                          onClick={() => openDeleteDialog(session)}
+                          aria-label={canDelete ? `Delete session: ${headline}` : `Delete unavailable for session: ${headline}`}
+                          disabled={!canDelete || isDeleting}
                           style={{
                             border: "none",
                             background: "none",
                             color: "rgba(26,18,8,0.3)",
-                            padding: 8,
-                            minWidth: 40,
-                            minHeight: 40,
-                            opacity: deletingId === session.id ? 0.4 : 1,
+                            padding: 0,
+                            width: 44,
+                            height: 44,
+                            opacity: !canDelete ? 0.25 : isDeleting ? 0.4 : 1,
+                            cursor: !canDelete ? "not-allowed" : "pointer",
                           }}
                         >
                           <Trash2 size={14} />
                         </button>
                         <span className="flex-1" />
-                        <span
+                        <button
+                          type="button"
+                          onClick={() => openSession(session)}
+                          className="cursor-pointer flex items-center"
                           style={{
+                            minHeight: 44,
+                            background: "none",
+                            border: "none",
+                            padding: "0 2px",
                             fontFamily: "'DM Sans', sans-serif",
                             fontSize: 13,
                             fontWeight: 500,
@@ -1292,7 +1884,7 @@ export function HistoryScreen() {
                           }}
                         >
                           View →
-                        </span>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1301,7 +1893,25 @@ export function HistoryScreen() {
             })
           )}
           {!loading && !loadError && hasMore && (
-            <button type="button" disabled={loadingMore} onClick={() => void loadMore()} style={{ padding: "12px 18px", borderRadius: 16, border: "1px solid #D8CCBC", marginTop: 8 }}>
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void loadMore()}
+              className="cursor-pointer"
+              style={{
+                minHeight: 44,
+                padding: "10px 18px",
+                borderRadius: 16,
+                border: "1px solid #D8CCBC",
+                marginTop: 8,
+                backgroundColor: "transparent",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13,
+                fontWeight: 500,
+                color: "#1A1208",
+                opacity: loadingMore ? 0.6 : 1,
+              }}
+            >
               {loadingMore ? "Loading…" : "Load more history"}
             </button>
           )}
@@ -1309,7 +1919,7 @@ export function HistoryScreen() {
       </div>
 
       <AnimatePresence>
-        {confirmDeleteId && (
+        {deleteDialogMeta && (
           <>
             <motion.div
               initial={{ opacity: 0 }}
@@ -1317,7 +1927,8 @@ export function HistoryScreen() {
               exit={{ opacity: 0 }}
               className="fixed inset-0 z-[100]"
               style={{ backgroundColor: "rgba(26, 18, 8, 0.45)", backdropFilter: "blur(8px)" }}
-              onClick={() => setConfirmDeleteId(null)}
+              onClick={dismissDeleteDialog}
+              aria-hidden="true"
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.9 }}
@@ -1327,21 +1938,33 @@ export function HistoryScreen() {
               className="fixed inset-x-5 top-1/2 z-[101] max-w-[360px] mx-auto"
               style={{ translateY: "-50%" }}
             >
-              <div style={{ backgroundColor: "#FDFAF5", borderRadius: 24, padding: 20, boxShadow: "0 20px 60px rgba(26,18,8,0.15)" }}>
+              <div
+                ref={dialogRef}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="delete-session-title"
+                aria-describedby="delete-session-desc"
+                aria-busy={isDeletingDialog}
+                tabIndex={-1}
+                style={{ backgroundColor: "#FDFAF5", borderRadius: 24, padding: 20, boxShadow: "0 20px 60px rgba(26,18,8,0.15)", outline: "none" }}
+              >
                 <div className="flex items-center gap-3 mb-3">
                   <div style={{ width: 40, height: 40, borderRadius: "50%", backgroundColor: "#F5E8E0", display: "flex", alignItems: "center", justifyContent: "center" }}>
                     <AlertCircle size={20} strokeWidth={1.8} color="#C8522A" />
                   </div>
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 17, fontWeight: 600, color: "#1A1208" }}>
+                  <p id="delete-session-title" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 17, fontWeight: 600, color: "#1A1208" }}>
                     Delete Session?
                   </p>
                 </div>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", lineHeight: 1.5, marginBottom: 20 }}>
+                <p id="delete-session-desc" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", lineHeight: 1.5, marginBottom: 20 }}>
                   This session will be permanently removed from your history.
                 </p>
                 <div className="flex gap-3">
                   <button
-                    onClick={() => setConfirmDeleteId(null)}
+                    ref={cancelDeleteRef}
+                    type="button"
+                    onClick={dismissDeleteDialog}
+                    disabled={isDeletingDialog}
                     style={{
                       flex: 1,
                       height: 48,
@@ -1351,14 +1974,16 @@ export function HistoryScreen() {
                       color: "rgba(26,18,8,0.6)",
                       fontFamily: "'DM Sans', sans-serif",
                       fontSize: 14,
-                      cursor: "pointer",
+                      cursor: isDeletingDialog ? "not-allowed" : "pointer",
+                      opacity: isDeletingDialog ? 0.5 : 1,
                     }}
                   >
                     Cancel
                   </button>
                   <button
-                    onClick={() => void handleDelete(confirmDeleteId, pendingDeleteMeta?.mode, pendingDeleteMeta?.interactionId)}
-                    disabled={deletingId === confirmDeleteId}
+                    type="button"
+                    onClick={() => void handleDelete(deleteDialogMeta)}
+                    disabled={isDeletingDialog}
                     style={{
                       flex: 1,
                       height: 48,
@@ -1369,11 +1994,11 @@ export function HistoryScreen() {
                       fontFamily: "'DM Sans', sans-serif",
                       fontSize: 14,
                       fontWeight: 600,
-                      cursor: "pointer",
-                      opacity: deletingId === confirmDeleteId ? 0.7 : 1,
+                      cursor: isDeletingDialog ? "not-allowed" : "pointer",
+                      opacity: isDeletingDialog ? 0.7 : 1,
                     }}
                   >
-                    {deletingId === confirmDeleteId ? "Deleting..." : "Delete"}
+                    {isDeletingDialog ? "Deleting..." : "Delete"}
                   </button>
                 </div>
               </div>

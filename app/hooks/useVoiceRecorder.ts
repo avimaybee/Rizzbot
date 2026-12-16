@@ -54,6 +54,11 @@ export const useVoiceRecorder = (): UseVoiceRecorderReturn => {
     chunksRef.current = [];
 
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        const unsupported = new Error('Voice input is not supported in this browser');
+        unsupported.name = 'NotSupportedError';
+        throw unsupported;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!mountedRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = stream;
@@ -104,10 +109,17 @@ export const useVoiceRecorder = (): UseVoiceRecorderReturn => {
       setIsRecording(false);
       setVolume(0);
       console.error('Failed to start recording:', err);
-      if (err.name === 'NotAllowedError') {
-        setError('Microphone permission denied');
+      const errName = err?.name;
+      if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+        setError('Mic blocked. Allow microphone in browser settings, then try again.');
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setError('No microphone found. Connect one and try again.');
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setError('Microphone is busy in another app. Close it and try again.');
+      } else if (errName === 'NotSupportedError') {
+        setError('Voice input is not supported in this browser.');
       } else {
-        setError('Could not access microphone');
+        setError('Could not access microphone. Check permissions and try again.');
       }
     } finally { startingRef.current = false; }
   }, [updateVolume]);
