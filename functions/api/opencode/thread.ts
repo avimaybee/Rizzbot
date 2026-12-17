@@ -4,7 +4,7 @@ import { telemetry } from "../../lib/telemetry";
 import { base64ToBytes, cleanJsonObject } from "../../lib/json";
 import { DEEPSEEK_MODEL_ID, EMBER_MODEL_ID, type ModelReasoningLevel } from "../../lib/chatModels";
 import { buildUserContent, requestModelRawText, streamModelReply } from "../../lib/modelApi";
-import { formatMessageTimestamp, resolveTimeZone, withTimeContext } from "../../lib/timeContext";
+import { formatMessageTimestamp, resolveTimeZone, stripTimestampLabels, withTimeContext } from "../../lib/timeContext";
 import { CHAT_SI_V1 } from "../../lib/chatPrompts";
 import {
   DRAFT_REPLIES_TOOL,
@@ -607,7 +607,7 @@ export async function onRequest(context: any) {
   let budget = 8000;
   for (const r of histRows) {
     const uText = String(r.user_text || "").slice(0, 1500);
-    const aText = String(r.assistant_text || "").slice(0, 1500) + (r.status === "drafting" ? "\n[Reply options for this request are still generating in the background. Continue chatting normally. The options are not available to inspect yet.]" : r.status === "draft_failed" ? "\n[The reply generation for this message failed. The user can retry it.]" : "");
+    const aText = stripTimestampLabels(String(r.assistant_text || "")).slice(0, 1500) + (r.status === "drafting" ? "\n[Reply options for this request are still generating in the background. Continue chatting normally. The options are not available to inspect yet.]" : r.status === "draft_failed" ? "\n[The reply generation for this message failed. The user can retry it.]" : "");
     let cardSummary = "";
     if (r.card_json) {
       try {
@@ -1127,7 +1127,7 @@ export async function onRequest(context: any) {
       async function commitTurn() {
         const cardJson = finalCard ? JSON.stringify({ v: 1, ...finalCard }) : null;
         const now = utcNowIso();
-        const persistedText = assistantText.slice(0, 8000);
+        const persistedText = stripTimestampLabels(assistantText).trim().slice(0, 8000);
         const results = await db.batch([
           db.prepare(`UPDATE chat_turns SET assistant_text=?, card_json=?, status='complete'
             WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status IN ('pending','drafting')
@@ -1489,7 +1489,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           attachmentsUnavailable: 0,
           ...(savedRef ? { ref: savedRef } : {}),
           ...(savedQuote ? { replyQuote: savedQuote } : {}),
-          assistantText: row.assistant_text || "", card, status: "complete", attempt: row.attempt,
+          assistantText: stripTimestampLabels(row.assistant_text || ""), card, status: "complete", attempt: row.attempt,
         } }) + "\n"));
       } finally { try { await wr.close(); } catch { /* ignore */ } }
     })();
@@ -1683,7 +1683,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       const ping = setInterval(() => { void send({ type: "ping", ts: Date.now() }); }, 10_000);
       let full = "";
       const runIncDraft = async <T,>(generate: () => Promise<T>): Promise<T> => {
-        await send({ type: "draft_started", turn: { id: incTurnId, assistantText: full, status: "drafting" } });
+        await send({ type: "draft_started", turn: { id: incTurnId, assistantText: stripTimestampLabels(full), status: "drafting" } });
         return generate();
       };
       try {
@@ -1703,7 +1703,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
               }
               throw err;
             }
-            await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
+            await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: stripTimestampLabels(full), card: revCard, status: "complete" } });
             return;
           }
           const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => {
@@ -1714,7 +1714,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: priorUserExcerpts, styleHints, screenshotCount: parts.length });
           const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), timeRequest), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
-          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
+          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: stripTimestampLabels(full), card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
         }
         const t0 = Date.now();
@@ -1739,7 +1739,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           if (scope === "revision" && incRefCard) {
             const refObj = resolveIncRevisionRef(incRefCard, b?.ref);
             const revCard = await runIncDraft(() => runIncRevision(incRefCard, refObj, turnAbort.signal, goal));
-            await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
+            await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: stripTimestampLabels(full), card: revCard, status: "complete" } });
             return;
           }
           const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
@@ -1759,7 +1759,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           });
           const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), timeRequest), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
-          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
+          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: stripTimestampLabels(full), card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
         }
         if (incThinkCall) {
@@ -1793,7 +1793,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           });
         }
         // Reject any incognito memory write attempt server-side (tool not advertised, but double-guard)
-        await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, status: "complete" } });
+        await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: stripTimestampLabels(full), status: "complete" } });
       } catch (e: any) {
         const msg = String(e?.message || "");
         if (turnAbort.signal.aborted) {

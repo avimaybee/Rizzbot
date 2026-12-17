@@ -1,4 +1,5 @@
 import { corsHeadersFor } from "../../../lib/cors";
+import { stripTimestampLabels } from "../../../lib/timeContext";
 import {
   checkChatAllowlist,
   deleteChatMedia,
@@ -211,7 +212,7 @@ function serializeTurn(row: any) {
       optionIndex: typeof row.ref_option_index === "number" ? row.ref_option_index : undefined,
       bubbleIndex: typeof row.ref_bubble_index === "number" ? row.ref_bubble_index : undefined,
     } : undefined,
-    assistantText: row.assistant_text || "",
+    assistantText: stripTimestampLabels(row.assistant_text || ""),
     card: row.card_json ? safeParseCard(row.card_json) : undefined,
     status: row.status,
     attempt: row.attempt,

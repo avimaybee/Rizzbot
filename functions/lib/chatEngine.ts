@@ -1,4 +1,5 @@
 import { CHAT_SI_V1, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompts";
+import { stripTimestampLabels } from "./timeContext";
 
 export interface LedgerEntryWire { id: string; text: string; label?: string; source: "user" | "agent" }
 
@@ -178,7 +179,6 @@ export function buildConversationalMessages(args: {
   currentTimestamp?: string;
 }): Array<{ role: string; content: string }> {
   const { ledger, threadNote, vibe, history, currentText, currentQuote, currentTimestamp } = args;
-  const sentPrefix = (timestamp?: string) => (timestamp ? `[Sent: ${timestamp}]\n` : "");
   const messages: Array<{ role: string; content: string }> = [];
   const contextBlocks: string[] = [];
   if (vibe === "balanced") {
@@ -192,15 +192,21 @@ export function buildConversationalMessages(args: {
   if (threadNote && threadNote.trim()) {
     contextBlocks.push(`Thread note (data): ${threadNote.trim().slice(0, 500)}`);
   }
+  const timeline: string[] = history.map((h, index) => `- Message ${index + 1} (${h.role === "user" ? "user" : "assistant"}): ${h.timestamp || "unknown time"}`);
+  if (currentTimestamp) timeline.push(`- Message ${history.length + 1} (current user): ${currentTimestamp}`);
+  if (timeline.length) {
+    contextBlocks.push(`THREAD TIMESTAMPS (metadata for the conversation messages that follow; use them for timing and gaps, but NEVER output timestamps or labels like [Sent: ...] in your reply):\n${timeline.join("\n")}`);
+  }
   if (contextBlocks.length) {
     messages.push({ role: "user", content: `[CONTEXT]\n${contextBlocks.join("\n\n")}` });
   }
   for (const h of history) {
     const qPrefix = h.role === "user" ? formatQuotedPrefix(h.replyQuote) : "";
-    const body = h.cardSummary ? `${qPrefix}${h.text}\n${h.cardSummary}`.slice(0, 2600) : `${qPrefix}${h.text}`.slice(0, 2000);
-    messages.push({ role: h.role, content: `${sentPrefix(h.timestamp)}${body}` });
+    const cleanText = h.role === "assistant" ? stripTimestampLabels(h.text) : h.text;
+    const body = h.cardSummary ? `${qPrefix}${cleanText}\n${h.cardSummary}`.slice(0, 2600) : `${qPrefix}${cleanText}`.slice(0, 2000);
+    messages.push({ role: h.role, content: body });
   }
-  messages.push({ role: "user", content: `${sentPrefix(currentTimestamp)}${formatQuotedPrefix(currentQuote)}${currentText}` });
+  messages.push({ role: "user", content: `${formatQuotedPrefix(currentQuote)}${currentText}` });
   return messages;
 }
 

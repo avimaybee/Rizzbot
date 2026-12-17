@@ -72,6 +72,16 @@ function messageFormatterFor(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
+/** Remove timestamp labels the model may have copied from old prompt formats or context. */
+export function stripTimestampLabels(text: string): string {
+  if (!text) return text;
+  return text
+    .split("\n")
+    .map((line) => line.replace(/^[ \t]*(?:\[(?:Sent|Timestamp):[^\]\r\n]*\][ \t]*)+/i, ""))
+    .join("\n")
+    .replace(/^\n+/, "");
+}
+
 /** Format a thread message timestamp in the user's timezone, e.g. "Thu, Dec 17, 2026, 10:30 AM EST". */
 export function formatMessageTimestamp(value: unknown, request?: any, explicitTimeZone?: unknown): string | undefined {
   const date = parseMessageDate(value);
@@ -95,7 +105,7 @@ export function currentTimeContext(request?: any, now: Date = new Date(), explic
     formatted = nowFormatterFor("UTC").format(now);
   }
 
-  return `Current date and time: ${formatted}${effectiveZone === "UTC" ? "" : ` (${effectiveZone})`}. Use this as "now" to interpret relative dates and times like today, tonight, tomorrow, weekdays, and message timestamps. Each message in the thread is prefixed with its sent timestamp; use those to track response gaps and timing. Do not mention the clock or timezone unless it is relevant to the user's question.`;
+  return `Current date and time: ${formatted}${effectiveZone === "UTC" ? "" : ` (${effectiveZone})`}. Use this as "now" to interpret relative dates and times like today, tonight, tomorrow, weekdays, and message timestamps. Thread message timestamps are supplied as context metadata in [CONTEXT]; use them to track response gaps and timing, but never output timestamps or labels like [Sent: ...] in your reply. Do not mention the clock or timezone unless it is relevant to the user's question.`;
 }
 
 export function withTimeContext(systemPrompt: string, request?: any, now: Date = new Date(), explicitTimeZone?: unknown): string {
