@@ -18,11 +18,9 @@ import {
   buildDraftUserData,
   buildRevisionUserData,
   estimateTokens,
-  extractExplicitSearchQuery,
   finalizeRevisionVariations,
   formatContinuationStart,
   hasLedgerPatchChanges,
-  isExplicitSearchCue,
   resolveRevisionSource,
   sanitizeRelationshipStage,
   summarizeCardForContext,
@@ -460,16 +458,11 @@ export async function onRequest(context: any) {
   if (!isInternalJob) await ensureChatSchema(db);
 
   const mode: Mode = body?.mode === "incognito" ? "incognito" : "regular";
-  let action: "draft" | "refine" | "search" | undefined =
-    body?.action === "draft" || body?.action === "refine" || body?.action === "search" ? body.action : undefined;
-  let explicitSearchQuery: string | null = null;
+  const action: "draft" | "refine" | undefined = body?.action === "draft" || body?.action === "refine" ? body.action : undefined;
 
   // ---- incognito branch (no persistence) ----
   if (mode === "incognito") {
     const text = typeof body?.text === "string" ? body.text : "";
-    if (action === "search") {
-      return errJson("search_unavailable", "Web search isn't available in incognito. Use a regular chat to search.", 400, { ...corsBase, "Content-Type": "application/json" });
-    }
     if (!text.trim() && (!Array.isArray(body?.images) || body.images.length === 0) && (!Array.isArray(body?.priorTurns) || body.priorTurns.length === 0)) {
       return errJson("invalid_input", "Couldn’t send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
     }
@@ -485,19 +478,8 @@ export async function onRequest(context: any) {
   const turnId = typeof body?.turnId === "string" ? body.turnId.trim() : "";
   const text = typeof body?.text === "string" ? body.text : "";
   const attachmentKeys = Array.isArray(body?.attachmentKeys) ? (body.attachmentKeys as unknown[]).filter((k) => typeof k === "string").map((k) => String(k)).slice(0, MAX_IMAGES) as string[] : [];
-  if (action === "search") {
-    const query = (extractExplicitSearchQuery(text) || text.replace(/\s+/g, " ").trim()).slice(0, 400);
-    if (!query) return errJson("invalid_input", "Couldn't send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
-    explicitSearchQuery = query;
-  } else if (!action && !attachmentKeys.length && !body?.ref && !body?.replyQuote) {
-    const derivedQuery = extractExplicitSearchQuery(text);
-    if (derivedQuery) {
-      action = "search";
-      explicitSearchQuery = derivedQuery;
-    }
-  }
   const rawQuote = body?.replyQuote;
-  let replyQuote: ReplyQuoteWire | undefined =
+  const replyQuote: ReplyQuoteWire | undefined =
     rawQuote && typeof rawQuote === "object" && typeof rawQuote.text === "string" && rawQuote.text.trim()
       ? {
           author: typeof rawQuote.author === "string" ? rawQuote.author.trim().slice(0, 40) : "Message",
@@ -514,12 +496,6 @@ export async function onRequest(context: any) {
     optionIndex: typeof body.ref.optionIndex === "number" ? body.ref.optionIndex : undefined,
     bubbleIndex: typeof body.ref.bubbleIndex === "number" ? body.ref.bubbleIndex : undefined,
   } : undefined;
-  if (action === "search") {
-    // Explicit public lookup: never forward attachments, quoted messages, or refine refs to the search provider.
-    attachmentKeys.length = 0;
-    replyQuote = undefined;
-    ref = undefined;
-  }
 
   // Explicit refine actions can source their target from the quoted reply metadata when body.ref is missing.
   if (action === "refine" && !ref?.sourceTurnId && replyQuote?.turnId) {
@@ -990,7 +966,7 @@ export async function onRequest(context: any) {
         }
       };
 
-      const runSearchTurn = async (args: { query: string; explicit: boolean; baseMessages: any[] }): Promise<{ ok: boolean; code?: string; message?: string }> => {
+      const runSearchTurn = async (args: { query: string; baseMessages: any[] }): Promise<{ ok: boolean; code?: string; message?: string }> => {
         searchState.requested = true;
         searchState.dispatched = true;
         searchState.outcome = "pending";
@@ -1037,15 +1013,6 @@ export async function onRequest(context: any) {
           searchState.results = 0;
           turnSources = [];
           await send({ type: "sources", sources: [] });
-          if (args.explicit) {
-            const message = "I couldn't find any results for that search. Try rephrasing it or checking the spelling.";
-            assistantText = message;
-            await send({ type: "delta", text: message });
-            searchState.stage = "done";
-            searchState.answer = "ok";
-            recordSearchTelemetry(true, Date.now() - searchStartedAt);
-            return { ok: true };
-          }
           return synthesizeSearchAnswer(args.baseMessages, buildSearchNoMatchesMessage(args.query));
         }
         searchState.results = outcome.results.length;
@@ -1093,17 +1060,6 @@ export async function onRequest(context: any) {
       }
       if (unavailable) openAiMessages.push({ role: "user", content: `[Attachment availability: ${unavailable} screenshot(s) could not be loaded. Explain any missing visual context instead of guessing.]` });
       if (runningDraft) openAiMessages.unshift({ role: "user", content: `[Application status: reply options are still generating for an earlier message. Keep chatting normally. Current request being drafted (data): ${JSON.stringify(runningDraft.user_text).slice(0, 1000)}]` });
-      if (action === "search") {
-        const query = (explicitSearchQuery || text.replace(/\s+/g, " ").trim()).slice(0, 400);
-        callsMade = 1;
-        const result = await runSearchTurn({ query, explicit: true, baseMessages: openAiMessages });
-        if (!result.ok) {
-          await finishFailed(result.code || "upstream", result.message || "Couldn't finish that reply.");
-          return;
-        }
-        await commitTurn();
-        return;
-      }
       const activeTools: any[] = [SEARCH_WEB_TOOL, THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL, UPDATE_LEDGER_TOOL];
       if (!runningDraft) activeTools.unshift(DRAFT_REPLIES_TOOL);
 
@@ -1190,8 +1146,7 @@ export async function onRequest(context: any) {
         } catch { /* fall through with no patch — never break the turn */ }
       }
 
-      const preferSearch = Boolean(searchCall) && (!draftCall || isExplicitSearchCue(text));
-      if (searchCall && preferSearch) {
+      if (searchCall) {
         const rawQuery = (searchCall.args as any)?.query;
         const query = !searchCall.argsInvalid && typeof rawQuery === "string" && rawQuery.trim()
           ? rawQuery.trim().slice(0, 400)
@@ -1209,11 +1164,11 @@ export async function onRequest(context: any) {
           searchStartedAt = Date.now();
           recordSearchTelemetry(false, 0);
           failedPersistText = "";
-          await finishFailed("search_invalid", "Couldn't run that search. Try again or tap Search web.");
+          await finishFailed("search_invalid", "Couldn't run that search. Try again.");
           return;
         }
         callsMade = 2;
-        const result = await runSearchTurn({ query, explicit: false, baseMessages: openAiMessages });
+        const result = await runSearchTurn({ query, baseMessages: openAiMessages });
         if (!result.ok) {
           await finishFailed(result.code || "upstream", result.message || "Couldn't finish that reply.");
           return;
@@ -1453,7 +1408,7 @@ export async function onRequest(context: any) {
           },
         });
         // Quiet post-turn background memory pass (like Claude): files durable user-stated facts without interrupting replies.
-        if (action !== "search" && userSettings.autoSaveMemory && !hasLedgerPatchChanges(ledgerPatch) && text.trim().length >= 2) {
+        if (!searchState.requested && userSettings.autoSaveMemory && !hasLedgerPatchChanges(ledgerPatch) && text.trim().length >= 2) {
           const bgJob = maybeExtractBackgroundMemory({
             apiKey,
             db,

@@ -10,7 +10,7 @@ export interface SendTurnInput {
   attachmentKeys?: string[];
   ref?: ChatRef & { card?: any };
   replyQuote?: ReplyQuote;
-  action?: "draft" | "refine" | "search";
+  action?: "draft" | "refine";
   // incognito-only
   images?: Array<{ data: string; mimeType: string }>;
   priorTurns?: Array<{ role: "user" | "assistant"; text: string; createdAt?: string; cardSummary?: string; replyQuote?: ReplyQuote }>;

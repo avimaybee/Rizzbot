@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { CornerDownRight, ImagePlus, Mic, Plus, Search, Send, Square, Trash2, X } from "lucide-react";
+import { CornerDownRight, ImagePlus, Mic, Plus, Send, Square, Trash2, X } from "lucide-react";
 import { MAX_QUICK_SCREENSHOTS, optimizeImageFile } from "../../utils/imageOptimize";
 import { getSupportedMimeType } from "../../hooks/useVoiceRecorder";
 import { transcribeAudio } from "../../../services/voiceService";
@@ -25,9 +25,6 @@ interface ChatComposerProps {
   preparing: boolean;
   onSend: () => void;
   onStop?: () => void;
-  showSearchWeb?: boolean;
-  searchWebDisabled?: boolean;
-  onSearchWeb?: () => void;
   quoteReply?: ReplyQuote | null;
   onClearQuote?: () => void;
   refineLabel?: string | null;
@@ -833,19 +830,6 @@ export function ChatComposer(props: ChatComposerProps) {
               >
                 <Mic size={19} />
               </button>
-              {props.showSearchWeb && (
-                <button
-                  type="button"
-                  onClick={props.onSearchWeb}
-                  disabled={props.searchWebDisabled || !props.onSearchWeb}
-                  aria-label="Search the web"
-                  title={props.searchWebDisabled ? "Add text only to search the web" : "Search the web (public lookup)"}
-                  className={`${props.searchWebDisabled ? "cursor-default" : "cursor-pointer hover:bg-[#F5E8E0]/60"} shrink-0 flex items-center justify-center rounded-xl transition-colors`}
-                  style={{ width: 44, height: 44, border: "none", background: "none", color: props.searchWebDisabled ? "rgba(26,18,8,0.28)" : "rgba(26,18,8,0.62)" }}
-                >
-                  <Search size={18} />
-                </button>
-              )}
               <textarea
                 id="chat-composer-input"
                 ref={props.textareaRef}

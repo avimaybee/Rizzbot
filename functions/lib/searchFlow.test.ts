@@ -290,13 +290,14 @@ test("runWebSearch uses one primary provider and returns distinct outcomes", asy
   }
 });
 
-test("explicit search action runs lookup before answering, persists server sources, and logs private-free diagnostics", async () => {
+test("model-selected search runs lookup before answering, persists server sources, and logs private-free diagnostics", async () => {
   const db = sqliteD1();
   await setupThread(db);
   const originalFetch = globalThis.fetch;
   const fetchUrls: string[] = [];
   const modelBodies: any[] = [];
   let searchUrl = "";
+  let modelCalls = 0;
   globalThis.fetch = (async (url: any, init: any) => {
     const target = String(url);
     fetchUrls.push(target);
@@ -305,7 +306,13 @@ test("explicit search action runs lookup before answering, persists server sourc
       return new Response(JINA_NEWS, { status: 200 });
     }
     if (target.includes("opencode.ai")) {
-      modelBodies.push(JSON.parse(init.body));
+      modelCalls++;
+      const body = JSON.parse(init.body);
+      modelBodies.push(body);
+      if (modelCalls === 1) {
+        expect(body.tools.some((tool: any) => (tool.name || tool.function?.name) === "search_web")).toBe(true);
+        return emberToolStream([{ name: "search_web", args: { query: "latest AI news" } }], "let me check");
+      }
       return emberStream("It's Destroy Lonely's track. The source confirms it.");
     }
     throw new Error(`unexpected fetch ${target}`);
@@ -315,14 +322,12 @@ test("explicit search action runs lookup before answering, persists server sourc
     const response = await threadHandler(makeContext(db, {
       threadId: "search-thread",
       turnId: "search-turn",
-      text: "latest AI news",
-      action: "search",
+      text: "what happened with latest ai news?",
     }, { jobs }));
     const events = await parseEvents(response);
     const done = events.find((event) => event.type === "done");
     expect(done?.turn.assistantText).toContain("Destroy Lonely");
     expect(done?.turn.status).toBe("complete");
-    expect(done?.turn.action).toBe("search");
     expect(done?.turn.sources).toEqual([
       { title: "Example News", url: "https://example.com/news?a=1" },
       { title: "Second Source", url: "https://example.com/second" },
@@ -330,11 +335,12 @@ test("explicit search action runs lookup before answering, persists server sourc
     expect(events.some((event) => event.type === "status" && event.code === "searching")).toBe(true);
     expect(events.filter((event) => event.type === "sources").at(-1)?.sources).toHaveLength(2);
 
-    // The search provider received only the typed query, and the model was called once (answer only, no tools).
+    // The model chose the search query; the synthesis call gets bounded results data with tools disabled.
     expect(new URL(searchUrl).searchParams.get("q")).toBe("latest AI news");
-    expect(modelBodies).toHaveLength(1);
-    expect(modelBodies[0].tools).toBeUndefined();
-    const modelInput = JSON.stringify(modelBodies[0].input);
+    expect(modelBodies).toHaveLength(2);
+    expect(modelBodies[0].tools.some((tool: any) => (tool.name || tool.function?.name) === "search_web")).toBe(true);
+    expect(modelBodies[1].tools).toBeUndefined();
+    const modelInput = JSON.stringify(modelBodies[1].input);
     expect(modelInput).toContain("WEB SEARCH RESULTS");
     expect(modelInput).toContain("Example News");
     expect(modelInput).toContain("https://example.com/news?a=1");
@@ -342,7 +348,7 @@ test("explicit search action runs lookup before answering, persists server sourc
 
     const row: any = await db.prepare("SELECT status, assistant_text, request_action, sources_json FROM chat_turns WHERE id='search-turn'").first();
     expect(row.status).toBe("complete");
-    expect(row.request_action).toBe("search");
+    expect(row.request_action).toBeNull();
     expect(row.assistant_text).toContain("Destroy Lonely");
     expect(JSON.parse(row.sources_json)[0].url).toBe("https://example.com/news?a=1");
 
@@ -354,7 +360,7 @@ test("explicit search action runs lookup before answering, persists server sourc
     expect(log?.error).toContain("dispatched=1");
     expect(log?.error).toContain("outcome=results");
     expect(log?.error).toContain("answer=ok");
-    expect(log?.error).not.toContain("latest AI news");
+    expect(log?.error).not.toContain("latest ai news");
     expect(log?.error).not.toContain("Example News");
   } finally {
     globalThis.fetch = originalFetch;
@@ -362,38 +368,33 @@ test("explicit search action runs lookup before answering, persists server sourc
   }
 });
 
-test("typed explicit search commands bypass the conversational model and search only the extracted public query", async () => {
+test("regular chat always advertises search_web but lets the model answer without searching when it chooses", async () => {
   const db = sqliteD1();
   await setupThread(db);
   const originalFetch = globalThis.fetch;
-  let searchUrl = "";
-  let modelCalls = 0;
+  const fetchUrls: string[] = [];
   globalThis.fetch = (async (url: any, init: any) => {
     const target = String(url);
-    if (target.startsWith("https://r.jina.ai/")) {
-      searchUrl = target;
-      return new Response(JINA_NEWS, { status: 200 });
-    }
+    fetchUrls.push(target);
     if (target.includes("opencode.ai")) {
-      modelCalls++;
       const body = JSON.parse(init.body);
-      expect(JSON.stringify(body.input)).toContain("WEB SEARCH RESULTS");
-      return emberStream("Answer from results.");
+      expect(body.tools.some((tool: any) => (tool.name || tool.function?.name) === "search_web")).toBe(true);
+      return emberStream("Just a normal answer without searching.");
     }
     throw new Error(`unexpected fetch ${target}`);
   }) as any;
   try {
     const response = await threadHandler(makeContext(db, {
       threadId: "search-thread",
-      turnId: "typed-search-turn",
+      turnId: "no-search-turn",
       text: "search the web for latest AI news",
     }));
     const events = await parseEvents(response);
-    expect(events.find((event) => event.type === "done")?.turn.assistantText).toContain("Answer from results");
-    expect(new URL(searchUrl).searchParams.get("q")).toBe("latest AI news");
-    expect(modelCalls).toBe(1);
-    const row: any = await db.prepare("SELECT request_action, status FROM chat_turns WHERE id='typed-search-turn'").first();
-    expect(row.request_action).toBe("search");
+    expect(events.find((event) => event.type === "done")?.turn.assistantText).toContain("without searching");
+    expect(fetchUrls).toHaveLength(1);
+    expect(fetchUrls[0]).toContain("opencode.ai");
+    const row: any = await db.prepare("SELECT request_action, status FROM chat_turns WHERE id='no-search-turn'").first();
+    expect(row.request_action).toBeNull();
     expect(row.status).toBe("complete");
   } finally {
     globalThis.fetch = originalFetch;
@@ -483,51 +484,62 @@ test("invalid or malformed search_web arguments fail explicitly without dispatch
   globalThis.fetch = originalFetch;
 });
 
-test("provider failure and genuine no matches are handled distinctly for explicit search", async () => {
+test("search provider failure and genuine no matches are handled distinctly for model-selected search", async () => {
   const db = sqliteD1();
   await setupThread(db);
   const originalFetch = globalThis.fetch;
-  let modelCalls = 0;
   try {
     // Provider unavailable -> explicit failure, no fabricated answer, no synthesis call.
+    let modelCalls = 0;
     globalThis.fetch = (async (url: any) => {
       const target = String(url);
       if (target.startsWith("https://r.jina.ai/")) return new Response("down", { status: 503 });
-      if (target.includes("opencode.ai")) { modelCalls++; return emberStream("should not be called"); }
+      if (target.includes("opencode.ai")) {
+        modelCalls++;
+        if (modelCalls === 1) return emberToolStream([{ name: "search_web", args: { query: "latest AI news" } }], "checking");
+        return emberStream("synthesis should not be called");
+      }
       throw new Error(`unexpected fetch ${target}`);
     }) as any;
     const unavailableResponse = await threadHandler(makeContext(db, {
       threadId: "search-thread",
       turnId: "unavailable-turn",
-      text: "latest AI news",
-      action: "search",
+      text: "what happened with latest ai news?",
     }));
     const unavailableEvents = await parseEvents(unavailableResponse);
     expect(unavailableEvents.some((event) => event.type === "done")).toBe(false);
     expect(unavailableEvents.find((event) => event.type === "error")?.code).toBe("search_unavailable");
-    expect(modelCalls).toBe(0);
+    expect(modelCalls).toBe(1);
     const failedRow: any = await db.prepare("SELECT status, assistant_text FROM chat_turns WHERE id='unavailable-turn'").first();
     expect(failedRow.status).toBe("failed");
     expect(failedRow.assistant_text).toBe("");
 
-    // Genuine no matches -> clear deterministic message, no model call.
-    globalThis.fetch = (async (url: any) => {
+    // Genuine no matches -> model is told search returned no matches and must still produce the answer.
+    modelCalls = 0;
+    const modelBodies: any[] = [];
+    globalThis.fetch = (async (url: any, init: any) => {
       const target = String(url);
       if (target.startsWith("https://r.jina.ai/")) return new Response(JINA_NO_RESULTS, { status: 200 });
-      if (target.includes("opencode.ai")) { modelCalls++; return emberStream("should not be called"); }
+      if (target.includes("opencode.ai")) {
+        modelCalls++;
+        const body = JSON.parse(init.body);
+        modelBodies.push(body);
+        if (modelCalls === 1) return emberToolStream([{ name: "search_web", args: { query: "latest AI news" } }], "checking");
+        return emberStream("I couldn't find any results for that search.");
+      }
       throw new Error(`unexpected fetch ${target}`);
     }) as any;
     const noneResponse = await threadHandler(makeContext(db, {
       threadId: "search-thread",
       turnId: "no-matches-turn",
-      text: "latest AI news",
-      action: "search",
+      text: "what happened with latest ai news?",
     }));
     const noneEvents = await parseEvents(noneResponse);
     const done = noneEvents.find((event) => event.type === "done");
     expect(done?.turn.assistantText).toContain("couldn't find any results");
     expect(done?.turn.sources).toBeUndefined();
-    expect(modelCalls).toBe(0);
+    expect(modelCalls).toBe(2);
+    expect(JSON.stringify(modelBodies[1].input)).toContain("returned no matches");
     const okRow: any = await db.prepare("SELECT status FROM chat_turns WHERE id='no-matches-turn'").first();
     expect(okRow.status).toBe("complete");
   } finally {
@@ -536,28 +548,21 @@ test("provider failure and genuine no matches are handled distinctly for explici
   }
 });
 
-test("incognito rejects explicit search and its prompt says search is unavailable", async () => {
+test("incognito keeps search disabled and says so if asked", async () => {
   const db = sqliteD1();
   await ensureAppSchema(db);
   const originalFetch = globalThis.fetch;
   const fetchUrls: string[] = [];
   let systemPrompt = "";
+  let toolNames: string[] = [];
   globalThis.fetch = (async (url: any, init: any) => {
     fetchUrls.push(String(url));
     const body = JSON.parse(init.body);
     systemPrompt = body.messages?.[0]?.content || body.instructions || "";
+    toolNames = Array.isArray(body.tools) ? body.tools.map((tool: any) => tool.function?.name || tool.name) : [];
     return chatStream("I can't search in incognito, but I can still help with the message.");
   }) as any;
   try {
-    const rejected = await threadHandler(makeContext(db, {
-      mode: "incognito",
-      text: "latest AI news",
-      action: "search",
-    }));
-    expect(rejected.status).toBe(400);
-    expect((await rejected.json()).error).toBe("search_unavailable");
-    expect(fetchUrls).toHaveLength(0);
-
     const response = await threadHandler(makeContext(db, {
       mode: "incognito",
       turnId: "inc-search-turn",
@@ -568,20 +573,18 @@ test("incognito rejects explicit search and its prompt says search is unavailabl
     expect(fetchUrls).toHaveLength(1);
     expect(fetchUrls[0]).toContain("opencode.ai");
     expect(systemPrompt).toContain("web search is disabled");
-    const sentTools = fetchUrls.length ? JSON.stringify(fetchUrls) : "";
-    expect(sentTools).not.toContain("tavily");
+    expect(toolNames).not.toContain("search_web");
   } finally {
     globalThis.fetch = originalFetch;
     db.sqlite.close();
   }
 });
 
-test("tool conflicts are decided by explicit search intent", async () => {
+test("model-selected search_web is honored even when draft_replies is emitted alongside it", async () => {
   const db = sqliteD1();
   await setupThread(db);
   const originalFetch = globalThis.fetch;
   try {
-    // Explicit online-lookup cue with both draft_replies and search_web -> search wins.
     let modelCalls = 0;
     let searchCalls = 0;
     globalThis.fetch = (async (url: any, init: any) => {
@@ -604,7 +607,7 @@ test("tool conflicts are decided by explicit search intent", async () => {
     const searched = await threadHandler(makeContext(db, {
       threadId: "search-thread",
       turnId: "conflict-search-turn",
-      text: "can you find it online for top floor boss?",
+      text: "what does top floor boss mean?",
     }));
     const searchEvents = await parseEvents(searched);
     const searchDone = searchEvents.find((event) => event.type === "done");
@@ -612,41 +615,6 @@ test("tool conflicts are decided by explicit search intent", async () => {
     expect(searchDone?.turn.card).toBeUndefined();
     expect(searchDone?.turn.sources).toHaveLength(2);
     expect(searchCalls).toBe(1);
-
-    // No explicit search cue with both tools -> draft_replies wins and no search provider call.
-    const draftDeck = {
-      summary: "A grounded read",
-      suggestions: Object.fromEntries(["real", "smooth", "playful", "bold", "yourStyle"].map((tone) => [
-        tone,
-        [{ bubbles: [{ text: `hello ${tone}`, replyTo: null }] }],
-      ])),
-    };
-    searchCalls = 0;
-    let draftModelCalls = 0;
-    globalThis.fetch = (async (url: any) => {
-      const target = String(url);
-      if (target.includes("opencode.ai")) {
-        draftModelCalls++;
-        if (draftModelCalls === 1) {
-          return emberToolStream([
-            { name: "draft_replies", args: { draft_goal: "reply", scope: "full" } },
-            { name: "search_web", args: { query: "unnecessary" } },
-          ], "let me draft");
-        }
-        return emberJson(draftDeck);
-      }
-      if (target.startsWith("https://r.jina.ai/")) { searchCalls++; return new Response(JINA_NEWS, { status: 200 }); }
-      throw new Error(`unexpected fetch ${target}`);
-    }) as any;
-    const drafted = await threadHandler(makeContext(db, {
-      threadId: "search-thread",
-      turnId: "conflict-draft-turn",
-      text: "what should I send back?",
-    }));
-    const draftEvents = await parseEvents(drafted);
-    const draftDone = draftEvents.find((event) => event.type === "done");
-    expect(draftDone?.turn.card?.kind).toBe("deck");
-    expect(searchCalls).toBe(0);
   } finally {
     globalThis.fetch = originalFetch;
     db.sqlite.close();

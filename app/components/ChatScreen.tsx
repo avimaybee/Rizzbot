@@ -88,7 +88,7 @@ function failedCopyFor(turn: UiTurn): string {
   if (turn.failedCode === "not_found") return "This chat isn’t available.";
   if (turn.failedCode === "search_unavailable") return "Web search is unavailable right now. Try again in a moment.";
   if (turn.failedCode === "search_answer_failed") return "Search worked, but I couldn't finish the answer. Retry to try again.";
-  if (turn.failedCode === "search_invalid") return "Couldn't run that search. Try again or tap Search web.";
+  if (turn.failedCode === "search_invalid") return "Couldn't run that search. Try again.";
   if (turn.failedCode === "search_failed") return "Web search failed. Try again in a moment.";
   if (turn.failedCode === "unauthorized") return "Sign in to use Chat.";
   return "Couldn’t finish that reply.";
@@ -1481,21 +1481,17 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     priorTurns?: UiTurn[];
     overrideTurnKey?: string;
     overrideRefine?: ChatRef;
-    overrideAction?: "search";
     clearComposer?: boolean;
   }) => {
     if (sending || preparing || activeSendInfoRef.current || turns.some((turn) => turn.status === "pending") || loadingThread || threadError) return;
-    const isSearchSend = params?.overrideAction === "search";
-    if (isSearchSend && isIncognito) return;
     const text = params?.overrideText ?? draft;
-    const localAttachments = isSearchSend ? [] : params?.overrideAttachments ?? [...attachments];
-    const preservedKeys = isSearchSend ? [] : params?.preservedKeys ?? [];
-    const activeQuote = isSearchSend ? null : params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
+    const localAttachments = params?.overrideAttachments ?? [...attachments];
+    const preservedKeys = params?.preservedKeys ?? [];
+    const activeQuote = params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
     // Quote replies and refinements are mutually exclusive; never send both.
-    const activeRefine = isSearchSend ? null : activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
+    const activeRefine = activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
     const clearComposer = params?.clearComposer ?? true;
 
-    if (isSearchSend && !text.trim()) return;
     if (!text.trim() && localAttachments.length === 0 && preservedKeys.length === 0) return;
     if (text.length > 12_000) { setSkippedNote("Message is over 12,000 characters."); return; }
 
@@ -1635,7 +1631,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       activeSendInfoRef.current = { threadId, turnId, isIncognito: false };
 
       const refPayload = activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex } : undefined;
-      const actionPayload: "search" | "refine" | undefined = isSearchSend ? "search" : activeRefine ? "refine" : undefined;
+      const actionPayload: "refine" | undefined = activeRefine ? "refine" : undefined;
 
       const optimisticTurn: UiTurn = {
         id: turnId,
@@ -3191,9 +3187,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               sending={sending}
               preparing={preparing || loadingThread || Boolean(threadError)}
               onSend={() => void doSend()}
-              showSearchWeb={!isIncognito}
-              searchWebDisabled={sending || preparing || loadingThread || Boolean(threadError) || !draft.trim() || attachments.length > 0 || Boolean(quoteReply) || Boolean(refine)}
-              onSearchWeb={() => void executeSend({ overrideAction: "search" })}
               onStop={handleStop}
               quoteReply={quoteReply}
               onClearQuote={() => applyQuoteReply(null)}

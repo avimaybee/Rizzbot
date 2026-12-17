@@ -32,7 +32,7 @@ export interface ChatSource {
 }
 
 export interface ChatTurnWire {
-  action?: "draft" | "refine" | "search";
+  action?: "draft" | "refine";
   id: string;
   threadId?: string;
   userText: string;
