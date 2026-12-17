@@ -18,6 +18,7 @@ import {
   uploadChatImages,
   type ChatThreadSummary,
   type ChatRef,
+  type ChatSource,
   type ChatTurnWire,
   type ReplyQuote,
 } from "../../services/chatApi";
@@ -85,6 +86,10 @@ function failedCopyFor(turn: UiTurn): string {
   if (turn.failedCode === "interrupted") return "Connection interrupted. Retry to recover your reply.";
   if (turn.failedCode === "upload") return "Couldn’t upload those images.";
   if (turn.failedCode === "not_found") return "This chat isn’t available.";
+  if (turn.failedCode === "search_unavailable") return "Web search is unavailable right now. Try again in a moment.";
+  if (turn.failedCode === "search_answer_failed") return "Search worked, but I couldn't finish the answer. Retry to try again.";
+  if (turn.failedCode === "search_invalid") return "Couldn't run that search. Try again or tap Search web.";
+  if (turn.failedCode === "search_failed") return "Web search failed. Try again in a moment.";
   if (turn.failedCode === "unauthorized") return "Sign in to use Chat.";
   return "Couldn’t finish that reply.";
 }
@@ -534,6 +539,45 @@ function renderInlineText(text: string): React.ReactNode {
   });
 }
 
+/** Server-returned source links for sourced search turns (never model-generated URLs). */
+function TurnSources({ sources }: { sources?: ChatSource[] }) {
+  const valid = (sources || []).filter((source) => /^https?:\/\//i.test(source.url));
+  if (!valid.length) return null;
+  return (
+    <div aria-label="Sources" style={{ marginTop: 8, maxWidth: "min(85%, 520px)" }}>
+      <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, letterSpacing: "0.02em", color: "rgba(26,18,8,0.48)", marginBottom: 4, paddingLeft: 2 }}>
+        Sources
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {valid.slice(0, 4).map((source, idx) => (
+          <a
+            key={`${source.url}-${idx}`}
+            href={source.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-xl transition-colors hover:bg-[#F5E8E0] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
+            style={{
+              minHeight: 44,
+              maxWidth: "100%",
+              padding: "8px 12px",
+              backgroundColor: "#FDFAF5",
+              border: "1px solid rgba(26,18,8,0.1)",
+              fontFamily: "'DM Sans', sans-serif",
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: "#9E3B1A",
+              textDecoration: "none",
+            }}
+          >
+            <span aria-hidden="true" style={{ fontSize: 11, color: "rgba(26,18,8,0.4)" }}>{idx + 1}</span>
+            <span className="truncate" style={{ maxWidth: 240 }}>{source.title || source.url}</span>
+          </a>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function AssistantBubbles({
   text,
   hasCard,
@@ -770,6 +814,7 @@ function statusWhisperFor(code: string): string | null {
   if (code === "thinking") return "Thinking…";
   if (code === "drafting") return "Writing options…";
   if (code === "refining") return "Reworking…";
+  if (code === "searching") return "Searching the web...";
   if (code === "reading") return "Reading screenshots…";
   if (code === "reconnecting") return "Reconnecting…";
   return null;
@@ -1383,6 +1428,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           if (input.mode === "regular") void loadThreads(null);
         },
         onStatus: (code, message) => { if (!background && ownsStream() && turnAbortRef.current === controller) callbacks.onStatus?.(code, message); },
+        onSources: (sources) => {
+          if (!ownsStream()) return;
+          if (!background && turnAbortRef.current === controller) callbacks.onSources?.(sources);
+        },
         onDelta: (delta) => {
           if (!ownsStream()) return;
           text += delta;
@@ -1432,17 +1481,21 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     priorTurns?: UiTurn[];
     overrideTurnKey?: string;
     overrideRefine?: ChatRef;
+    overrideAction?: "search";
     clearComposer?: boolean;
   }) => {
     if (sending || preparing || activeSendInfoRef.current || turns.some((turn) => turn.status === "pending") || loadingThread || threadError) return;
+    const isSearchSend = params?.overrideAction === "search";
+    if (isSearchSend && isIncognito) return;
     const text = params?.overrideText ?? draft;
-    const localAttachments = params?.overrideAttachments ?? [...attachments];
-    const preservedKeys = params?.preservedKeys ?? [];
-    const activeQuote = params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
+    const localAttachments = isSearchSend ? [] : params?.overrideAttachments ?? [...attachments];
+    const preservedKeys = isSearchSend ? [] : params?.preservedKeys ?? [];
+    const activeQuote = isSearchSend ? null : params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
     // Quote replies and refinements are mutually exclusive; never send both.
-    const activeRefine = activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
+    const activeRefine = isSearchSend ? null : activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
     const clearComposer = params?.clearComposer ?? true;
 
+    if (isSearchSend && !text.trim()) return;
     if (!text.trim() && localAttachments.length === 0 && preservedKeys.length === 0) return;
     if (text.length > 12_000) { setSkippedNote("Message is over 12,000 characters."); return; }
 
@@ -1582,7 +1635,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       activeSendInfoRef.current = { threadId, turnId, isIncognito: false };
 
       const refPayload = activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex } : undefined;
-      const actionPayload = activeRefine ? "refine" : undefined;
+      const actionPayload: "search" | "refine" | undefined = isSearchSend ? "search" : activeRefine ? "refine" : undefined;
 
       const optimisticTurn: UiTurn = {
         id: turnId,
@@ -1684,6 +1737,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             candidateIds.current = null;
           },
           onStatus: (c) => { if (activeThreadIdRef.current !== threadId) return; setPendingStatusCode(c); },
+          onSources: (sources) => {
+            if (activeThreadIdRef.current !== threadId) return;
+            setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, sources } : x)));
+          },
           onDelta: (t) => {
             if (activeThreadIdRef.current !== threadId) return;
             streamedTextRef.current += t;
@@ -1698,9 +1755,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               const found = p.some((x) => x.localKey === turnId);
               const doneText = turn.assistantText || streamedTextRef.current || "";
               if (!found) {
-                return [...p, { id: turn.id || turnId, localKey: turnId, threadId, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? (activeQuote || undefined), assistantText: doneText, card: turn.card, status: "complete", attempt: turn.attempt, createdAt: new Date().toISOString(), pendingUpload: undefined, failedCode: undefined, failedMessage: undefined }];
+                return [...p, { id: turn.id || turnId, localKey: turnId, threadId, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? (activeQuote || undefined), ...(turn.sources ? { sources: turn.sources } : {}), assistantText: doneText, card: turn.card, status: "complete", attempt: turn.attempt, createdAt: new Date().toISOString(), pendingUpload: undefined, failedCode: undefined, failedMessage: undefined }];
               }
-              return p.map((x) => (x.localKey === turnId ? { ...x, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? x.replyQuote, assistantText: doneText, card: turn.card, status: "complete", attempt: turn.attempt, pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : x));
+              return p.map((x) => (x.localKey === turnId ? { ...x, userText: turn.userText ?? text, attachments: turn.attachments ?? keys, replyQuote: turn.replyQuote ?? x.replyQuote, sources: turn.sources ?? x.sources, assistantText: doneText, card: turn.card, status: "complete", attempt: turn.attempt, pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : x));
             });
             streamedTextRef.current = "";
             if (turn.memoryNotice) setMemoryNotice(turn.memoryNotice);
@@ -1724,7 +1781,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             if (activeThreadIdRef.current !== threadId) return;
             turnAbortRef.current = null;
             activeSendInfoRef.current = null;
-            const partial = streamedTextRef.current;
+            const searchFailure = code === "search_answer_failed" || code === "search_unavailable" || code === "search_invalid";
+            const partial = searchFailure ? "" : streamedTextRef.current;
             streamedTextRef.current = "";
             setPendingText("");
             setPreparing(false);
@@ -1743,7 +1801,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             setPendingStatusCode("");
             setPendingTurnId(null);
             setAnnounce(message);
-            setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: code, failedMessage: message, assistantText: x.assistantText || partial } : x)));
+            setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "failed", failedCode: code, failedMessage: message, assistantText: searchFailure ? "" : (x.assistantText || partial) } : x)));
           },
         }
       );
@@ -1918,7 +1976,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setPendingText("");
       setPendingStatusCode("thinking");
       setEditError(null);
-      setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending", failedCode: undefined, failedMessage: undefined, assistantText: "" } : x)));
+      setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending", failedCode: undefined, failedMessage: undefined, assistantText: "", sources: undefined } : x)));
       setPendingTurnId(turn.id);
 
       try {
@@ -1984,6 +2042,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               }
             },
             onStatus: (c) => { if (activeThreadIdRef.current !== tid) return; setPendingStatusCode(c); },
+            onSources: (sources) => {
+              if (activeThreadIdRef.current !== tid) return;
+              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, sources } : x)));
+            },
             onDelta: (t) => {
               if (activeThreadIdRef.current !== tid) return;
               streamedTextRef.current += t;
@@ -1996,7 +2058,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               activeSendInfoRef.current = null;
               const doneText = done.assistantText || streamedTextRef.current || "";
               streamedTextRef.current = "";
-              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: doneText, card: done.card, status: "complete", pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : x)));
+              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: doneText, card: done.card, sources: done.sources ?? x.sources, status: "complete", pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : x)));
               if (done.memoryNotice) setMemoryNotice(done.memoryNotice);
               if (updatedTitle) {
                 applyThreadTitle(tid, updatedTitle);
@@ -2012,7 +2074,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               if (activeThreadIdRef.current !== tid) return;
               turnAbortRef.current = null;
               activeSendInfoRef.current = null;
-              const partial = streamedTextRef.current;
+              const searchFailure = code === "search_answer_failed" || code === "search_unavailable" || code === "search_invalid";
+              const partial = searchFailure ? "" : streamedTextRef.current;
               streamedTextRef.current = "";
               setPendingText("");
               setPreparing(false);
@@ -2028,7 +2091,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                 return;
               }
               setSending(false); setPendingTurnId(null); setPendingStatusCode("");
-              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: code, failedMessage: message, assistantText: x.assistantText || partial } : x)));
+              setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "failed", failedCode: code, failedMessage: message, assistantText: searchFailure ? "" : (x.assistantText || partial) } : x)));
               setAnnounce(message);
             },
           }
@@ -2128,6 +2191,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           return [...previous, {
             id: turn.id || turnId, localKey, threadId: tid,
             userText: turn.userText || "", attachments: turn.attachments || [],
+            ...(turn.sources ? { sources: turn.sources } : {}),
             replyQuote: turn.replyQuote, assistantText: doneText, card: turn.card,
             status: "complete", attempt: turn.attempt, createdAt: new Date().toISOString(),
             pendingUpload: undefined, failedCode: undefined, failedMessage: undefined,
@@ -2170,6 +2234,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           signal: controller.signal,
           onAccepted: () => { if (!disposed) setPendingStatusCode("thinking"); },
           onStatus: (code) => { if (!disposed) setPendingStatusCode(code); },
+          onSources: (sources) => {
+            if (disposed) return;
+            setTurns((previous) => previous.map((turn) => (
+              turn.localKey === localKey || turn.id === turnId ? { ...turn, sources } : turn
+            )));
+          },
           onDraftStarted: (draftTurn) => {
             if (disposed) return;
             setTurns((previous) => previous.map((turn) => (
@@ -2855,6 +2925,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                     {retryButton}
                                   </div>
                                 )}
+                                <TurnSources sources={t.sources} />
                               </div>
                             );
                           }
@@ -2891,6 +2962,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 </p>
                               )}
                             </div>
+                            <TurnSources sources={t.sources} />
                           </>
                         );
                       })() : (() => {
@@ -2966,6 +3038,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 }}
                               />
                             ) : null}
+                            <TurnSources sources={t.sources} />
                           </div>
                         );
                       })()}
@@ -3118,6 +3191,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               sending={sending}
               preparing={preparing || loadingThread || Boolean(threadError)}
               onSend={() => void doSend()}
+              showSearchWeb={!isIncognito}
+              searchWebDisabled={sending || preparing || loadingThread || Boolean(threadError) || !draft.trim() || attachments.length > 0 || Boolean(quoteReply) || Boolean(refine)}
+              onSearchWeb={() => void executeSend({ overrideAction: "search" })}
               onStop={handleStop}
               quoteReply={quoteReply}
               onClearQuote={() => applyQuoteReply(null)}

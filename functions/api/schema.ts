@@ -282,6 +282,7 @@ const ensureSchemaInternal = async (db: D1Database): Promise<void> => {
   await runSchemaStatement(db, `ALTER TABLE chat_turns ADD COLUMN request_action TEXT`);
   await runSchemaStatement(db, `ALTER TABLE chat_turns ADD COLUMN reply_quote TEXT`);
   await runSchemaStatement(db, `ALTER TABLE chat_turns ADD COLUMN draft_request TEXT`);
+  await runSchemaStatement(db, `ALTER TABLE chat_turns ADD COLUMN sources_json TEXT`);
   await runSchemaStatement(db, `CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_turns_thread_drafting ON chat_turns(thread_id) WHERE status = 'drafting'`);
   await runSchemaStatement(db, `CREATE INDEX IF NOT EXISTS idx_chat_turns_thread_created ON chat_turns(thread_id, created_at, id)`);
   await runSchemaStatement(db, `CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_turns_thread_pending ON chat_turns(thread_id) WHERE status = 'pending'`);

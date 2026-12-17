@@ -199,6 +199,22 @@ function serializeTurn(row: any) {
   if (row.reply_quote) {
     try { replyQuote = JSON.parse(row.reply_quote); } catch { replyQuote = undefined; }
   }
+  let sources: any = undefined;
+  if (row.sources_json) {
+    try {
+      const parsed = JSON.parse(row.sources_json);
+      if (Array.isArray(parsed)) {
+        const clean = parsed
+          .filter((item: any) => item && typeof item.url === "string" && /^https?:\/\//i.test(item.url))
+          .slice(0, 4)
+          .map((item: any) => ({
+            title: typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 160) : item.url,
+            url: item.url.trim().slice(0, 500),
+          }));
+        if (clean.length) sources = clean;
+      }
+    } catch { sources = undefined; }
+  }
   return {
     id: row.id,
     threadId: row.thread_id,
@@ -206,6 +222,7 @@ function serializeTurn(row: any) {
     attachments: parseAttachments(row.attachments),
     action: row.request_action || undefined,
     replyQuote,
+    ...(sources ? { sources } : {}),
     ref: row.ref_source_turn_id ? {
       sourceTurnId: row.ref_source_turn_id,
       tone: row.ref_tone || undefined,

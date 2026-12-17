@@ -1,6 +1,6 @@
 import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from "./authHeaders";
-import type { ChatRef, ReplyQuote } from "./chatApi";
+import type { ChatRef, ChatSource, ReplyQuote } from "./chatApi";
 
 export interface SendTurnInput {
   mode: "regular" | "incognito";
@@ -10,7 +10,7 @@ export interface SendTurnInput {
   attachmentKeys?: string[];
   ref?: ChatRef & { card?: any };
   replyQuote?: ReplyQuote;
-  action?: "draft" | "refine";
+  action?: "draft" | "refine" | "search";
   // incognito-only
   images?: Array<{ data: string; mimeType: string }>;
   priorTurns?: Array<{ role: "user" | "assistant"; text: string; createdAt?: string; cardSummary?: string; replyQuote?: ReplyQuote }>;
@@ -22,6 +22,7 @@ export interface StreamCallbacks {
   onAccepted?: (turnId: string) => void;
   onDraftStarted?: (turn: any, reconnecting?: boolean) => void;
   onStatus?: (code: string, message: string) => void;
+  onSources?: (sources: ChatSource[]) => void;
   onDelta?: (text: string) => void;
   onDone?: (turn: any, updatedTitle?: string) => void;
   onTitle?: (title: string) => void;
@@ -134,10 +135,14 @@ export async function readChatStream(body: ReadableStream<Uint8Array>, cb: Strea
     if (evt.type === "accepted") cb.onAccepted?.(evt.turnId || "");
     else if (evt.type === "draft_started") cb.onDraftStarted?.(evt.turn);
     else if (evt.type === "status") cb.onStatus?.(evt.code || "thinking", typeof evt.message === "string" ? evt.message : "");
+    else if (evt.type === "sources" && Array.isArray(evt.sources)) cb.onSources?.(evt.sources);
     else if (evt.type === "delta" && typeof evt.text === "string") cb.onDelta?.(evt.text);
     else if (evt.type === "done") cb.onDone?.(evt.turn, typeof evt.updatedTitle === "string" ? evt.updatedTitle : undefined);
     else if (evt.type === "title" && typeof evt.title === "string" && evt.title.trim()) cb.onTitle?.(evt.title.trim());
-    else if (evt.type === "error") cb.onError?.(evt.code || "upstream", evt.message || "Couldn’t finish that reply.");
+    else if (evt.type === "error") {
+      if (Array.isArray(evt.sources)) cb.onSources?.(evt.sources);
+      cb.onError?.(evt.code || "upstream", evt.message || "Couldn't finish that reply.");
+    }
   };
 
   try {

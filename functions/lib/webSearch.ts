@@ -4,6 +4,28 @@ export interface WebSearchResult {
   snippet: string;
 }
 
+export interface SearchSourceLink {
+  title: string;
+  url: string;
+}
+
+export type WebSearchOutcome =
+  | { status: "results"; results: WebSearchResult[]; provider: string; queryUsed: string; elapsedMs: number }
+  | { status: "no_matches"; provider: string; queryUsed: string; elapsedMs: number }
+  | { status: "provider_unavailable"; provider: string; reason: string; queryUsed: string; elapsedMs: number }
+  | { status: "cancelled"; provider?: string; queryUsed: string; elapsedMs: number };
+
+type ProviderAttempt =
+  | { kind: "results"; results: WebSearchResult[] }
+  | { kind: "no_matches" }
+  | { kind: "unavailable"; reason: string }
+  | { kind: "cancelled" };
+
+const DEFAULT_SEARCH_DEADLINE_MS = 8_000;
+const TAVILY_TIMEOUT_MS = 4_000;
+const JINA_TIMEOUT_MS = 5_000;
+const WIKI_TIMEOUT_MS = 3_000;
+
 function decodeEntities(input: string): string {
   return input
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
@@ -24,58 +46,101 @@ function stripHtml(input: string): string {
   return decodeEntities(input.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
 }
 
-function normalizeDuckDuckGoUrl(raw: string): string {
+/** Decode a DuckDuckGo redirect once. URLSearchParams.get already percent-decodes uddg. */
+export function normalizeDuckDuckGoUrl(raw: string): string {
   let href = decodeEntities(raw).trim();
   if (href.startsWith("//")) href = `https:${href}`;
   try {
     const parsed = new URL(href);
     const target = parsed.searchParams.get("uddg");
-    if (target) return decodeURIComponent(target);
+    if (target) {
+      const trimmed = target.trim();
+      if (trimmed.startsWith("//")) return `https:${trimmed}`;
+      return trimmed;
+    }
     return href;
   } catch {
     return href;
   }
 }
 
-export function parseDuckDuckGoHtml(html: string, maxResults = 5): WebSearchResult[] {
+function parseAttributes(rawAttrs: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+  for (const match of rawAttrs.matchAll(re)) {
+    const name = match[1].toLowerCase();
+    const value = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs[name] = decodeEntities(value);
+  }
+  return attrs;
+}
+
+function hasClass(attrs: Record<string, string>, className: string): boolean {
+  const cls = attrs.class || "";
+  return cls.split(/\s+/).includes(className);
+}
+
+function extractElementsWithClass(html: string, className: string): Array<{ attrs: Record<string, string>; inner: string; index: number; end: number }> {
+  const out: Array<{ attrs: Record<string, string>; inner: string; index: number; end: number }> = [];
+  const tagRe = /<([a-zA-Z0-9]+)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi;
+  for (const match of html.matchAll(tagRe)) {
+    const attrs = parseAttributes(match[2] || "");
+    if (!hasClass(attrs, className)) continue;
+    out.push({
+      attrs,
+      inner: match[3] || "",
+      index: match.index ?? 0,
+      end: (match.index ?? 0) + match[0].length,
+    });
+  }
+  return out;
+}
+
+function extractAnchorsWithClass(html: string, className: string): Array<{ attrs: Record<string, string>; text: string; index: number; end: number }> {
+  const out: Array<{ attrs: Record<string, string>; text: string; index: number; end: number }> = [];
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi;
+  for (const match of html.matchAll(anchorRe)) {
+    const attrs = parseAttributes(match[1] || "");
+    if (!hasClass(attrs, className)) continue;
+    out.push({
+      attrs,
+      text: match[2] || "",
+      index: match.index ?? 0,
+      end: (match.index ?? 0) + match[0].length,
+    });
+  }
+  return out;
+}
+
+function parseResultList(
+  html: string,
+  maxResults: number,
+  anchorClass: string,
+  snippetClass: string,
+): WebSearchResult[] {
   const results: WebSearchResult[] = [];
-  const anchorRe = /<a[^>]+class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  const anchors = [...html.matchAll(anchorRe)];
+  const anchors = extractAnchorsWithClass(html, anchorClass);
+  const allSnippets = extractElementsWithClass(html, snippetClass);
   for (let i = 0; i < anchors.length && results.length < maxResults; i++) {
     const anchor = anchors[i];
-    const start = (anchor.index ?? 0) + anchor[0].length;
-    const next = i + 1 < anchors.length ? (anchors[i + 1].index ?? html.length) : html.length;
-    const range = html.slice(start, next);
-    const snippetMatch = range.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/i)
-      || range.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)(?=<)/i);
-    const url = normalizeDuckDuckGoUrl(anchor[1]);
+    const nextStart = i + 1 < anchors.length ? anchors[i + 1].index : html.length;
+    const snippetEl = allSnippets.find((el) => el.index >= anchor.end && el.index < nextStart);
+    const url = normalizeDuckDuckGoUrl(anchor.attrs.href || "");
     if (!/^https?:\/\//i.test(url)) continue;
-    const title = stripHtml(anchor[2]);
-    const snippet = snippetMatch ? stripHtml(snippetMatch[1]) : "";
+    const title = stripHtml(anchor.text);
+    const snippet = snippetEl ? stripHtml(snippetEl.inner) : "";
     if (!title && !snippet) continue;
     results.push({ title: title || url, url, snippet: snippet.slice(0, 600) });
   }
   return results;
 }
 
+export function parseDuckDuckGoHtml(html: string, maxResults = 5): WebSearchResult[] {
+  return parseResultList(html, maxResults, "result__a", "result__snippet");
+}
+
 export function parseDuckDuckGoLite(html: string, maxResults = 5): WebSearchResult[] {
-  const results: WebSearchResult[] = [];
-  const anchorRe = /<a[^>]+class="result-link"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  const anchors = [...html.matchAll(anchorRe)];
-  for (let i = 0; i < anchors.length && results.length < maxResults; i++) {
-    const anchor = anchors[i];
-    const start = (anchor.index ?? 0) + anchor[0].length;
-    const next = i + 1 < anchors.length ? (anchors[i + 1].index ?? html.length) : html.length;
-    const range = html.slice(start, next);
-    const snippetMatch = range.match(/class="result-snippet"[^>]*>([\s\S]*?)</i);
-    const url = normalizeDuckDuckGoUrl(anchor[1]);
-    if (!/^https?:\/\//i.test(url)) continue;
-    const title = stripHtml(anchor[2]);
-    const snippet = snippetMatch ? stripHtml(snippetMatch[1]) : "";
-    if (!title && !snippet) continue;
-    results.push({ title: title || url, url, snippet: snippet.slice(0, 600) });
-  }
-  return results;
+  return parseResultList(html, maxResults, "result-link", "result-snippet");
 }
 
 function cleanMarkdown(input: string): string {
@@ -125,24 +190,106 @@ export function parseJinaDuckDuckGoMarkdown(markdown: string, maxResults = 5): W
   return results.slice(0, maxResults);
 }
 
-function searchSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
+function cleanQuery(query: string): string {
+  return String(query || "").replace(/\s+/g, " ").trim().slice(0, 400);
+}
+
+function simplifySearchQuery(query: string): string {
+  return cleanQuery(query.replace(/["\u201c\u201d'\u2018\u2019]/g, " "));
+}
+
+function isLiveInfoQuery(query: string): boolean {
+  return /\b(?:news|latest|today|tonight|yesterday|tomorrow|weather|forecast|price|prices|stock|stocks|score|scores|schedule|live|current|currently|now|trending|release|released|box office|election|poll|tweet|tweets|match|game|202[4-9])\b/i.test(query);
+}
+
+/** Wikipedia is only a bounded fallback for encyclopedic/general queries, not live claims or casual chat. */
+export function isEncyclopedicQuery(query: string): boolean {
+  const cleaned = cleanQuery(query);
+  if (!cleaned) return false;
+  if (isLiveInfoQuery(cleaned)) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length <= 2) return true;
+  const markers = /\b(?:history|biography|meaning|definition|lyrics|discography|album|song|film|movie|book|author|artist|actor|actress|rapper|singer|band|country|capital|species|planet|war|treaty|theory|language|etymology|origin|founded|born|died)\b|^(?:who|what|when|where)\s+(?:is|was|are|were)\b/i;
+  if (markers.test(cleaned)) return true;
+  const capitalized = words.filter((word) => /^[A-Z][A-Za-z0-9'.-]+$/.test(word)).length;
+  return capitalized >= 1 && words.length <= 5;
+}
+
+function remainingMs(deadlineAt: number): number {
+  return Math.max(0, deadlineAt - Date.now());
+}
+
+function timeoutSignal(signal: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(Math.max(1, ms));
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-// Keep each provider attempt short so one stalled endpoint cannot consume the
-// whole continuation budget and starve the later fallbacks.
-const TAVILY_TIMEOUT_MS = 3_500;
-const DDG_TIMEOUT_MS = 3_000;
-const JINA_TIMEOUT_MS = 4_500;
-const WIKI_TIMEOUT_MS = 3_000;
+function normalizeResultUrl(raw: string): string | null {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
-async function searchTavily(query: string, apiKey: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
+function dedupeResults(results: WebSearchResult[], maxResults: number): WebSearchResult[] {
+  const seen = new Set<string>();
+  const out: WebSearchResult[] = [];
+  for (const item of results) {
+    if (out.length >= maxResults) break;
+    const url = normalizeResultUrl(item.url);
+    if (!url) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const title = String(item.title || "").trim().slice(0, 240) || url;
+    const snippet = String(item.snippet || "").trim().slice(0, 600);
+    out.push({ title, url, snippet });
+  }
+  return out;
+}
+
+/** Convert provider results into safe, deduped source links shown next to sourced turns. */
+export function sanitizeSearchSources(results: WebSearchResult[], maxSources = 4): SearchSourceLink[] {
+  const out: SearchSourceLink[] = [];
+  for (const item of results) {
+    if (out.length >= maxSources) break;
+    const url = normalizeResultUrl(item.url);
+    if (!url) continue;
+    if (out.some((link) => link.url === url)) continue;
+    let fallbackTitle = url;
+    try { fallbackTitle = new URL(url).hostname.replace(/^www\./i, ""); } catch { /* keep url */ }
+    out.push({ title: String(item.title || "").trim().slice(0, 160) || fallbackTitle, url: url.slice(0, 500) });
+  }
+  return out;
+}
+
+function classifyFetchError(error: any, outerSignal?: AbortSignal): ProviderAttempt {
+  if (outerSignal?.aborted) return { kind: "cancelled" };
+  const name = String(error?.name || "");
+  if (name === "TimeoutError" || name === "AbortError") return { kind: "unavailable", reason: "timeout" };
+  return { kind: "unavailable", reason: "network_error" };
+}
+
+async function searchTavilyOutcome(
+  query: string,
+  apiKey: string,
+  maxResults: number,
+  signal: AbortSignal | undefined,
+  deadlineAt: number,
+): Promise<ProviderAttempt> {
+  const budget = Math.min(TAVILY_TIMEOUT_MS, remainingMs(deadlineAt));
+  if (budget <= 0) return { kind: "unavailable", reason: "timeout" };
+  if (signal?.aborted) return { kind: "cancelled" };
   try {
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: searchSignal(signal, TAVILY_TIMEOUT_MS),
+      signal: timeoutSignal(signal, budget),
       body: JSON.stringify({
         api_key: apiKey,
         query,
@@ -152,125 +299,187 @@ async function searchTavily(query: string, apiKey: string, maxResults: number, s
         include_raw_content: false,
       }),
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as any;
-    if (!Array.isArray(data?.results)) return [];
-    return data.results
-      .slice(0, maxResults)
-      .map((item: any) => ({
+    if (!res.ok) return { kind: "unavailable", reason: `http_${res.status}` };
+    let data: any;
+    try { data = await res.json(); } catch { return { kind: "unavailable", reason: "invalid_json" }; }
+    if (!Array.isArray(data?.results)) return { kind: "unavailable", reason: "unexpected_response" };
+    const results = dedupeResults(
+      data.results.map((item: any) => ({
         title: String(item?.title || "").trim().slice(0, 240),
         url: String(item?.url || "").trim(),
         snippet: String(item?.content || "").trim().slice(0, 600),
-      }))
-      .filter((item: WebSearchResult) => /^https?:\/\//i.test(item.url) && (item.title || item.snippet));
-  } catch {
-    return [];
+      })),
+      maxResults,
+    );
+    return results.length ? { kind: "results", results } : { kind: "no_matches" };
+  } catch (error: any) {
+    return classifyFetchError(error, signal);
   }
 }
 
-async function searchDuckDuckGo(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
-  const headers = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    Accept: "text/html,application/xhtml+xml",
-    "Accept-Language": "en-US,en;q=0.9",
-  };
-  const endpoints: Array<{ url: string; parse: (html: string) => WebSearchResult[] }> = [
-    {
-      url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
-      parse: (html) => parseDuckDuckGoHtml(html, maxResults),
-    },
-    {
-      url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
-      parse: (html) => parseDuckDuckGoLite(html, maxResults),
-    },
-  ];
-  const settled = await Promise.all(endpoints.map(async (endpoint) => {
-    try {
-      const res = await fetch(endpoint.url, { headers, signal: searchSignal(signal, DDG_TIMEOUT_MS) });
-      if (!res.ok) return [];
-      return endpoint.parse(await res.text()).slice(0, maxResults);
-    } catch {
-      return [];
-    }
-  }));
-  return settled.find((results) => results.length > 0) || [];
+function looksLikeJinaErrorPage(text: string): boolean {
+  return /^(?:Warning|Error):/im.test(text)
+    || /Target URL returned error/i.test(text)
+    || /SecurityCompromiseError|DDoS|rate limit|too many requests/i.test(text);
 }
 
-async function searchJinaDuckDuckGo(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
+async function searchDuckDuckGoViaJinaOutcome(
+  query: string,
+  maxResults: number,
+  signal: AbortSignal | undefined,
+  deadlineAt: number,
+): Promise<ProviderAttempt> {
+  const budget = Math.min(JINA_TIMEOUT_MS, remainingMs(deadlineAt));
+  if (budget <= 0) return { kind: "unavailable", reason: "timeout" };
+  if (signal?.aborted) return { kind: "cancelled" };
   const headers = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     Accept: "text/plain, text/markdown",
   };
-  const endpoints = [
-    `https://r.jina.ai/http://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
-    `https://r.jina.ai/http://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
-  ];
-  const settled = await Promise.all(endpoints.map(async (endpoint) => {
-    try {
-      const res = await fetch(endpoint, { headers, signal: searchSignal(signal, JINA_TIMEOUT_MS) });
-      if (!res.ok) return [];
-      return parseJinaDuckDuckGoMarkdown(await res.text(), maxResults).slice(0, maxResults);
-    } catch {
-      return [];
-    }
-  }));
-  return settled.find((results) => results.length > 0) || [];
+  try {
+    const url = `https://r.jina.ai/http://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+    const res = await fetch(url, { headers, signal: timeoutSignal(signal, budget) });
+    if (!res.ok) return { kind: "unavailable", reason: `http_${res.status}` };
+    const text = await res.text();
+    if (looksLikeJinaErrorPage(text)) return { kind: "unavailable", reason: "provider_error_page" };
+    const parsed = dedupeResults(parseJinaDuckDuckGoMarkdown(text, maxResults), maxResults);
+    if (parsed.length) return { kind: "results", results: parsed };
+    if (/no results|no results found|could not find|couldn't find/i.test(text)) return { kind: "no_matches" };
+    return { kind: "unavailable", reason: "unexpected_markup" };
+  } catch (error: any) {
+    return classifyFetchError(error, signal);
+  }
 }
 
-async function searchWikipedia(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
+async function searchWikipediaOutcome(
+  query: string,
+  maxResults: number,
+  signal: AbortSignal | undefined,
+  deadlineAt: number,
+): Promise<ProviderAttempt> {
+  const budget = Math.min(WIKI_TIMEOUT_MS, remainingMs(deadlineAt));
+  if (budget <= 0) return { kind: "unavailable", reason: "timeout" };
+  if (signal?.aborted) return { kind: "cancelled" };
   try {
     const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${maxResults}&origin=*`;
     const res = await fetch(url, {
       headers: { "User-Agent": "Rizzbot/1.0 (web search)", Accept: "application/json" },
-      signal: searchSignal(signal, WIKI_TIMEOUT_MS),
+      signal: timeoutSignal(signal, budget),
     });
-    if (!res.ok) return [];
-    const data = (await res.json()) as any;
-    const rows = Array.isArray(data?.query?.search) ? data.query.search : [];
-    return rows.slice(0, maxResults).map((row: any) => ({
-      title: String(row?.title || "").trim(),
-      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(row?.title || "").replace(/ /g, "_"))}`,
-      snippet: stripHtml(String(row?.snippet || "")).slice(0, 600),
-    })).filter((item: WebSearchResult) => item.title && item.url);
-  } catch {
-    return [];
+    if (!res.ok) return { kind: "unavailable", reason: `http_${res.status}` };
+    let data: any;
+    try { data = await res.json(); } catch { return { kind: "unavailable", reason: "invalid_json" }; }
+    if (!data || typeof data !== "object" || !data.query || !Array.isArray(data.query.search)) {
+      return { kind: "unavailable", reason: "unexpected_response" };
+    }
+    const results = dedupeResults(
+      data.query.search.map((row: any) => ({
+        title: String(row?.title || "").trim(),
+        url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(row?.title || "").replace(/ /g, "_"))}`,
+        snippet: stripHtml(String(row?.snippet || "")).slice(0, 600),
+      })),
+      maxResults,
+    );
+    return results.length ? { kind: "results", results } : { kind: "no_matches" };
+  } catch (error: any) {
+    return classifyFetchError(error, signal);
   }
-}
-
-async function runSearchChain(query: string, maxResults: number, apiKey?: string, signal?: AbortSignal): Promise<WebSearchResult[]> {
-  if (apiKey && apiKey.trim()) {
-    const tavily = await searchTavily(query, apiKey.trim(), maxResults, signal);
-    if (tavily.length) return tavily;
-  }
-  const ddg = await searchDuckDuckGo(query, maxResults, signal);
-  if (ddg.length) return ddg;
-  const jina = await searchJinaDuckDuckGo(query, maxResults, signal);
-  if (jina.length) return jina;
-  return searchWikipedia(query, maxResults, signal);
-}
-
-/** Models often quote phrases ("top floor boss") plus add question words; retry unquoted if the literal query comes back empty. */
-function simplifySearchQuery(query: string): string {
-  return query.replace(/["“”'‘’]/g, " ").replace(/\s+/g, " ").trim().slice(0, 400);
 }
 
 /**
- * Live web search for the chat search_web tool.
- * Uses Tavily when TAVILY_API_KEY is configured; otherwise falls back to keyless
- * DuckDuckGo HTML/Lite, then Jina-backed DuckDuckGo, then Wikipedia search.
+ * One primary provider (Tavily when configured, otherwise Jina-backed DuckDuckGo
+ * HTML) plus at most one bounded fallback (Wikipedia, encyclopedic queries only).
+ * Lookup and quote-stripped retry share a single short deadline. Outcomes are
+ * explicit so callers can distinguish no matches, provider failure and cancel.
  */
+export async function runWebSearch(
+  query: string,
+  opts: { apiKey?: string; maxResults?: number; signal?: AbortSignal; deadlineMs?: number } = {},
+): Promise<WebSearchOutcome> {
+  const startedAt = Date.now();
+  const cleaned = cleanQuery(query);
+  const maxResults = Math.max(1, Math.min(opts.maxResults ?? 5, 8));
+  const deadlineMs = Math.max(500, Math.min(opts.deadlineMs ?? DEFAULT_SEARCH_DEADLINE_MS, 15_000));
+  const deadlineAt = startedAt + deadlineMs;
+  const signal = opts.signal;
+  const apiKey = opts.apiKey && opts.apiKey.trim() ? opts.apiKey.trim() : "";
+  const primaryProvider = apiKey ? "tavily" : "duckduckgo_jina";
+  const elapsed = () => Date.now() - startedAt;
+
+  if (!cleaned) return { status: "no_matches", provider: primaryProvider, queryUsed: cleaned, elapsedMs: 0 };
+  if (signal?.aborted) return { status: "cancelled", provider: primaryProvider, queryUsed: cleaned, elapsedMs: elapsed() };
+
+  const runPrimary = (q: string) => apiKey
+    ? searchTavilyOutcome(q, apiKey, maxResults, signal, deadlineAt)
+    : searchDuckDuckGoViaJinaOutcome(q, maxResults, signal, deadlineAt);
+
+  let queryUsed = cleaned;
+  let attempt = await runPrimary(cleaned);
+  if (attempt.kind === "results") {
+    return { status: "results", results: attempt.results, provider: primaryProvider, queryUsed, elapsedMs: elapsed() };
+  }
+  if (attempt.kind === "cancelled" || signal?.aborted) {
+    return { status: "cancelled", provider: primaryProvider, queryUsed, elapsedMs: elapsed() };
+  }
+
+  if (attempt.kind === "no_matches") {
+    const simplified = simplifySearchQuery(cleaned);
+    if (simplified && simplified !== cleaned && remainingMs(deadlineAt) > 150) {
+      const retry = await runPrimary(simplified);
+      if (retry.kind === "results") {
+        return { status: "results", results: retry.results, provider: primaryProvider, queryUsed: simplified, elapsedMs: elapsed() };
+      }
+      if (retry.kind === "cancelled" || signal?.aborted) {
+        return { status: "cancelled", provider: primaryProvider, queryUsed: simplified, elapsedMs: elapsed() };
+      }
+      if (retry.kind === "unavailable") {
+        attempt = retry;
+      } else {
+        queryUsed = simplified;
+        attempt = retry;
+      }
+    }
+  }
+
+  if (isEncyclopedicQuery(cleaned) && remainingMs(deadlineAt) > 150) {
+    const wiki = await searchWikipediaOutcome(cleaned, maxResults, signal, deadlineAt);
+    if (wiki.kind === "results") {
+      return { status: "results", results: wiki.results, provider: "wikipedia", queryUsed: cleaned, elapsedMs: elapsed() };
+    }
+    if (wiki.kind === "cancelled" || signal?.aborted) {
+      return { status: "cancelled", provider: primaryProvider, queryUsed: cleaned, elapsedMs: elapsed() };
+    }
+    if (wiki.kind === "unavailable") {
+      if (attempt.kind === "no_matches") {
+        return {
+          status: "provider_unavailable",
+          provider: "wikipedia",
+          reason: `wikipedia:${wiki.reason}`.slice(0, 80),
+          queryUsed: cleaned,
+          elapsedMs: elapsed(),
+        };
+      }
+      return {
+        status: "provider_unavailable",
+        provider: primaryProvider,
+        reason: `${attempt.reason};wikipedia:${wiki.reason}`.slice(0, 80),
+        queryUsed: cleaned,
+        elapsedMs: elapsed(),
+      };
+    }
+  }
+
+  if (attempt.kind === "unavailable") {
+    return { status: "provider_unavailable", provider: primaryProvider, reason: attempt.reason.slice(0, 80), queryUsed, elapsedMs: elapsed() };
+  }
+  return { status: "no_matches", provider: primaryProvider, queryUsed, elapsedMs: elapsed() };
+}
+
+/** Compatibility wrapper for callers that only need result rows. */
 export async function webSearch(
   query: string,
-  opts: { apiKey?: string; maxResults?: number; signal?: AbortSignal } = {},
+  opts: { apiKey?: string; maxResults?: number; signal?: AbortSignal; deadlineMs?: number } = {},
 ): Promise<WebSearchResult[]> {
-  const cleaned = query.replace(/\s+/g, " ").trim().slice(0, 400);
-  if (!cleaned) return [];
-  const maxResults = Math.max(1, Math.min(opts.maxResults ?? 5, 8));
-  const primary = await runSearchChain(cleaned, maxResults, opts.apiKey, opts.signal);
-  if (primary.length) return primary;
-  const simplified = simplifySearchQuery(cleaned);
-  if (simplified && simplified !== cleaned) {
-    return runSearchChain(simplified, maxResults, opts.apiKey, opts.signal);
-  }
-  return [];
+  const outcome = await runWebSearch(query, opts);
+  return outcome.status === "results" ? outcome.results : [];
 }

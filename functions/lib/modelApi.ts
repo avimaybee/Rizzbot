@@ -15,6 +15,8 @@ export interface ModelMessage {
 export interface ModelToolCall {
   name: string;
   args: any;
+  id?: string;
+  argsInvalid?: boolean;
 }
 
 function toDataUrl(mimeType: string, data: string): string {
@@ -177,7 +179,7 @@ export async function streamModelReply(args: {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  const acc = new Map<number, { name: string; argsText: string }>();
+  const acc = new Map<number, { name: string; argsText: string; id?: string }>();
   let completed = false;
   const flushText = async (text: string) => {
     if (text) await args.onText(text);
@@ -196,6 +198,8 @@ export async function streamModelReply(args: {
         const idx = typeof evt.output_index === "number" ? evt.output_index : acc.size;
         const cur = acc.get(idx) || { name: "", argsText: "" };
         if (typeof evt.item.name === "string" && evt.item.name) cur.name = evt.item.name;
+        const callId = evt.item.call_id || evt.item.id;
+        if (typeof callId === "string" && callId) cur.id = callId;
         if (typeof evt.item.arguments === "string" && evt.item.arguments) cur.argsText = evt.item.arguments;
         acc.set(idx, cur);
         return;
@@ -223,9 +227,11 @@ export async function streamModelReply(args: {
           : evt.item.arguments && typeof evt.item.arguments === "object"
             ? JSON.stringify(evt.item.arguments)
             : "";
+        const callId = evt.item.call_id || evt.item.id || cur.id;
         acc.set(idx, {
           name: evt.item.name || cur.name || "",
           argsText: argsStr || cur.argsText || "",
+          ...(typeof callId === "string" && callId ? { id: callId } : {}),
         });
         return;
       }
@@ -239,9 +245,11 @@ export async function streamModelReply(args: {
               ? JSON.stringify(item.arguments)
               : "";
           const existing = acc.get(index);
+          const callId = item.call_id || item.id || existing?.id;
           acc.set(index, {
             name: item.name || existing?.name || "",
             argsText: argsStr || existing?.argsText || "",
+            ...(typeof callId === "string" && callId ? { id: callId } : {}),
           });
         }
       }
@@ -255,6 +263,7 @@ export async function streamModelReply(args: {
       for (const tc of delta.tool_calls) {
         const idx = typeof tc.index === "number" ? tc.index : 0;
         const cur = acc.get(idx) || { name: "", argsText: "" };
+        if (typeof tc.id === "string" && tc.id) cur.id = tc.id;
         if (tc.function?.name) cur.name = tc.function.name;
         if (typeof tc.function?.arguments === "string") cur.argsText += tc.function.arguments;
         acc.set(idx, cur);
@@ -292,11 +301,23 @@ export async function streamModelReply(args: {
   const calls: ModelToolCall[] = [];
   for (const [, entry] of [...acc.entries()].sort((a, b) => a[0] - b[0])) {
     if (!entry.name) continue;
-    try {
-      calls.push({ name: entry.name, args: entry.argsText ? JSON.parse(entry.argsText) : {} });
-    } catch {
-      calls.push({ name: entry.name, args: {} });
+    let args: any = {};
+    let argsInvalid = false;
+    if (entry.argsText.trim()) {
+      try {
+        const parsed = JSON.parse(entry.argsText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed;
+        else argsInvalid = true;
+      } catch {
+        argsInvalid = true;
+      }
     }
+    calls.push({
+      name: entry.name,
+      args,
+      ...(entry.id ? { id: entry.id } : {}),
+      ...(argsInvalid ? { argsInvalid: true } : {}),
+    });
   }
   return { toolCalls: calls, model: args.model };
 }

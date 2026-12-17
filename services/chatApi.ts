@@ -26,14 +26,20 @@ export interface ReplyQuote {
   bubbleIndex?: number;
 }
 
+export interface ChatSource {
+  title: string;
+  url: string;
+}
+
 export interface ChatTurnWire {
-  action?: "draft" | "refine";
+  action?: "draft" | "refine" | "search";
   id: string;
   threadId?: string;
   userText: string;
   attachments: string[];
   ref?: ChatRef;
   replyQuote?: ReplyQuote;
+  sources?: ChatSource[];
   assistantText: string;
   card?: any;
   status: string;
