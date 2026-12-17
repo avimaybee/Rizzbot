@@ -25,7 +25,7 @@ import { onRequest as quickHandler, validateQuickV2Payload } from "../api/openco
 import { checkChatAllowlist } from "./chatStore";
 import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
 import { currentTimeContext, formatMessageTimestamp, stripTimestampLabels, withTimeContext } from "./timeContext";
-import { webSearch } from "./webSearch";
+import { parseJinaDuckDuckGoMarkdown, webSearch } from "./webSearch";
 
 const EMBER = "muse-ember-1.1";
 const DEEPSEEK = "deepseek-v4.1-flash";
@@ -1379,6 +1379,41 @@ test("web search parses DuckDuckGo results and supports Tavily when configured",
     const tavily = await webSearch("latest news", { apiKey: "tvly-test" });
     expect(sent.api_key).toBe("tvly-test");
     expect(tavily).toEqual([{ title: "Tavily title", url: "https://tavily.example/story", snippet: "Tavily snippet" }]);
+
+    const markdown = [
+      "Title: test",
+      "",
+      "## [Top Floor Boss : r/playboicarti - Reddit](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.reddit.com%2Fr%2Fplayboicarti%2Fcomments%2Fna1drg%2Ftop_floor_boss%2F&rut=x)",
+      "",
+      "[www.reddit.com/r/playboicarti/comments/na1drg/top_floor_boss/](https://duckduckgo.com/l/?uddg=x)",
+      "",
+      "A subreddit dedicated to **Playboi Carti** discussion.",
+      "",
+      "## [Second result](https://example.com/two)",
+      "",
+      "Second snippet.",
+    ].join("\n");
+    const parsed = parseJinaDuckDuckGoMarkdown(markdown);
+    expect(parsed[0]).toEqual({
+      title: "Top Floor Boss : r/playboicarti - Reddit",
+      url: "https://www.reddit.com/r/playboicarti/comments/na1drg/top_floor_boss/",
+      snippet: "A subreddit dedicated to Playboi Carti discussion.",
+    });
+    expect(parsed[1]).toEqual({ title: "Second result", url: "https://example.com/two", snippet: "Second snippet." });
+
+    const fallbackUrls: string[] = [];
+    globalThis.fetch = (async (url: any) => {
+      const target = String(url);
+      fallbackUrls.push(target);
+      if (target.startsWith("https://html.duckduckgo.com/") || target.startsWith("https://lite.duckduckgo.com/")) {
+        return new Response("challenge", { status: 202 });
+      }
+      if (target.startsWith("https://r.jina.ai/")) return new Response(markdown, { status: 200 });
+      throw new Error(`unexpected fetch ${target}`);
+    }) as any;
+    const jinaResults = await webSearch("top floor boss", { maxResults: 2 });
+    expect(jinaResults).toHaveLength(2);
+    expect(fallbackUrls.some((url) => url.includes("r.jina.ai/http://html.duckduckgo.com"))).toBe(true);
   } finally {
     globalThis.fetch = originalFetch;
   }

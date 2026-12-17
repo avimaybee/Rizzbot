@@ -78,8 +78,52 @@ export function parseDuckDuckGoLite(html: string, maxResults = 5): WebSearchResu
   return results;
 }
 
+function cleanMarkdown(input: string): string {
+  return decodeEntities(
+    input
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s+/g, " "),
+  ).trim();
+}
+
+function isUrlLike(text: string): boolean {
+  return /^(?:https?:\/\/|www\.)\S+$/i.test(text) || /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/\S*)?$/i.test(text);
+}
+
+export function parseJinaDuckDuckGoMarkdown(markdown: string, maxResults = 5): WebSearchResult[] {
+  const results: WebSearchResult[] = [];
+  let current: { title: string; url: string; snippets: string[] } | null = null;
+  const flush = () => {
+    if (!current) return;
+    if (/^https?:\/\//i.test(current.url)) {
+      const snippet = current.snippets.filter((line) => line && !isUrlLike(line)).join(" ").slice(0, 600);
+      if (current.title || snippet) results.push({ title: current.title || current.url, url: current.url, snippet });
+    }
+    current = null;
+  };
+  for (const line of markdown.split(/\r?\n/)) {
+    const heading = line.match(/^\s{0,3}#{1,3}\s+\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s*$/);
+    if (heading) {
+      flush();
+      if (results.length >= maxResults) break;
+      const url = normalizeDuckDuckGoUrl(heading[2]);
+      if (!/^https?:\/\//i.test(url)) continue;
+      current = { title: cleanMarkdown(heading[1]), url, snippets: [] };
+      continue;
+    }
+    if (!current) continue;
+    if (/^(?:URL Source|Final URL|Markdown Content):/i.test(line.trim())) continue;
+    const cleaned = cleanMarkdown(line);
+    if (cleaned) current.snippets.push(cleaned);
+  }
+  flush();
+  return results.slice(0, maxResults);
+}
+
 function searchSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(9_000);
+  const timeout = AbortSignal.timeout(15_000);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
@@ -143,9 +187,52 @@ async function searchDuckDuckGo(query: string, maxResults: number, signal?: Abor
   return [];
 }
 
+async function searchJinaDuckDuckGo(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    Accept: "text/plain, text/markdown",
+  };
+  const endpoints = [
+    `https://r.jina.ai/http://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+    `https://r.jina.ai/http://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
+  ];
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, { headers, signal: searchSignal(signal) });
+      if (!res.ok) continue;
+      const results = parseJinaDuckDuckGoMarkdown(await res.text(), maxResults);
+      if (results.length) return results.slice(0, maxResults);
+    } catch {
+      // Try the next Jina-backed endpoint.
+    }
+  }
+  return [];
+}
+
+async function searchWikipedia(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
+  try {
+    const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${maxResults}&origin=*`;
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Rizzbot/1.0 (web search)", Accept: "application/json" },
+      signal: searchSignal(signal),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as any;
+    const rows = Array.isArray(data?.query?.search) ? data.query.search : [];
+    return rows.slice(0, maxResults).map((row: any) => ({
+      title: String(row?.title || "").trim(),
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(row?.title || "").replace(/ /g, "_"))}`,
+      snippet: stripHtml(String(row?.snippet || "")).slice(0, 600),
+    })).filter((item: WebSearchResult) => item.title && item.url);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Live web search for the chat search_web tool.
- * Uses Tavily when TAVILY_API_KEY is configured; otherwise falls back to keyless DuckDuckGo HTML/Lite.
+ * Uses Tavily when TAVILY_API_KEY is configured; otherwise falls back to keyless
+ * DuckDuckGo HTML/Lite, then Jina-backed DuckDuckGo, then Wikipedia search.
  */
 export async function webSearch(
   query: string,
@@ -158,5 +245,9 @@ export async function webSearch(
     const tavily = await searchTavily(cleaned, opts.apiKey.trim(), maxResults, opts.signal);
     if (tavily.length) return tavily;
   }
-  return searchDuckDuckGo(cleaned, maxResults, opts.signal);
+  const ddg = await searchDuckDuckGo(cleaned, maxResults, opts.signal);
+  if (ddg.length) return ddg;
+  const jina = await searchJinaDuckDuckGo(cleaned, maxResults, opts.signal);
+  if (jina.length) return jina;
+  return searchWikipedia(cleaned, maxResults, opts.signal);
 }
