@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useBlocker, useNavigate, useParams } from "react-router";
 import { ArrowDown, Brain, Check, ChevronLeft, ChevronRight, Copy, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, SquarePen, Trash2, X } from "lucide-react";
@@ -180,11 +181,289 @@ function SwipeReplyWrap({
   );
 }
 
+interface MessageAction {
+  label: string;
+  icon: React.ReactNode;
+  onSelect: () => void;
+  ariaLabel?: string;
+}
+
+interface MessageSurfaceProps extends React.HTMLAttributes<HTMLDivElement> {
+  actions?: MessageAction[];
+  actionsLabel?: string;
+  children: React.ReactNode;
+}
+
+/**
+ * Message bubble surface:
+ * - Desktop reveals the quiet inline actions on hover/focus (CSS).
+ * - Touch/pen long-press opens a small anchored action menu (Instagram-style).
+ * - Keyboard/assistive users can focus the bubble and press Enter to open it.
+ */
+function MessageSurface({
+  actions = [],
+  actionsLabel = "Message options",
+  children,
+  style,
+  className = "",
+  onClickCapture,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+  onPointerCancel,
+  onKeyDown,
+  onContextMenu,
+  ...rest
+}: MessageSurfaceProps) {
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const holdTimerRef = useRef<number | null>(null);
+  const holdOriginRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
+  const suppressClickRef = useRef(false);
+  const [menu, setMenu] = useState<{ left: number; top: number; above: boolean } | null>(null);
+  const hasActions = actions.length > 0;
+
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  }, []);
+
+  const openMenu = useCallback(() => {
+    const rect = surfaceRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const estimatedHalfWidth = Math.min((actions.length * 78 + 12) / 2, (window.innerWidth - 24) / 2);
+    const center = rect.left + rect.width / 2;
+    const left = Math.min(Math.max(center, estimatedHalfWidth + 12), Math.max(estimatedHalfWidth + 12, window.innerWidth - estimatedHalfWidth - 12));
+    const above = rect.top > 104;
+    setMenu({ left, top: above ? rect.top - 8 : rect.bottom + 8, above });
+  }, [actions.length]);
+
+  const dismissMenu = useCallback((restoreFocus: boolean) => {
+    setMenu(null);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        try { surfaceRef.current?.focus({ preventScroll: true }); } catch { /* ignore */ }
+      });
+    }
+  }, []);
+
+  useEffect(() => () => clearHoldTimer(), [clearHoldTimer]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const first = menuRef.current?.querySelector<HTMLButtonElement>("button");
+    first?.focus({ preventScroll: true });
+    const close = () => dismissMenu(false);
+    const onDocPointerDown = (e: PointerEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissMenu(true);
+      }
+    };
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [menu, dismissMenu]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    onPointerDown?.(e);
+    if (!hasActions || e.pointerType === "mouse" || !e.isPrimary) return;
+    clearHoldTimer();
+    holdOriginRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      holdOriginRef.current = null;
+      suppressClickRef.current = true;
+      try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
+      haptics.light();
+      openMenu();
+      window.setTimeout(() => { suppressClickRef.current = false; }, 450);
+    }, 420);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    onPointerMove?.(e);
+    const origin = holdOriginRef.current;
+    if (!origin || origin.pointerId !== e.pointerId) return;
+    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 10) {
+      clearHoldTimer();
+      holdOriginRef.current = null;
+    }
+  };
+
+  const finishHold = (e: React.PointerEvent<HTMLDivElement>) => {
+    clearHoldTimer();
+    holdOriginRef.current = null;
+    if (e.type === "pointercancel") onPointerCancel?.(e);
+    else onPointerUp?.(e);
+  };
+
+  const menuWidth = actions.length * 78 + 12;
+  const menuNode = menu && createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={actionsLabel}
+      data-message-action
+      style={{
+        position: "fixed",
+        left: menu.left,
+        top: menu.top,
+        transform: menu.above ? "translate(-50%, -100%)" : "translate(-50%, 0)",
+        zIndex: 130,
+        display: "flex",
+        alignItems: "center",
+        gap: 4,
+        width: menuWidth,
+        padding: 5,
+        borderRadius: 14,
+        border: "1px solid rgba(26,18,8,0.10)",
+        backgroundColor: "#FDFAF5",
+        boxShadow: "0 6px 20px rgba(26,18,8,0.12)",
+        fontFamily: "'DM Sans', sans-serif",
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Tab") return;
+        const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button") || []);
+        if (!items.length) return;
+        const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+        const next = e.shiftKey ? (idx <= 0 ? items.length - 1 : idx - 1) : (idx === items.length - 1 ? 0 : idx + 1);
+        e.preventDefault();
+        items[next]?.focus({ preventScroll: true });
+      }}
+    >
+      {actions.map((action) => (
+        <button
+          key={action.label}
+          type="button"
+          role="menuitem"
+          data-message-action
+          aria-label={action.ariaLabel || action.label}
+          onClick={() => {
+            setMenu(null);
+            action.onSelect();
+          }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            height: 44,
+            padding: "0 8px",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+            border: "none",
+            borderRadius: 10,
+            background: "transparent",
+            color: "#1A1208",
+            fontFamily: "'DM Sans', sans-serif",
+            fontSize: 13,
+            fontWeight: 600,
+            cursor: "pointer",
+            whiteSpace: "nowrap",
+          }}
+          onPointerEnter={(e) => { e.currentTarget.style.backgroundColor = "#F5E8E0"; }}
+          onPointerLeave={(e) => { e.currentTarget.style.backgroundColor = "transparent"; }}
+          onFocus={(e) => { e.currentTarget.style.backgroundColor = "#F5E8E0"; }}
+          onBlur={(e) => { e.currentTarget.style.backgroundColor = "transparent"; }}
+        >
+          <span aria-hidden="true" style={{ display: "inline-flex", flexShrink: 0 }}>{action.icon}</span>
+          <span>{action.label}</span>
+        </button>
+      ))}
+    </div>,
+    document.body,
+  );
+
+  return (
+    <>
+      <div
+        {...rest}
+        ref={surfaceRef}
+        tabIndex={hasActions ? 0 : undefined}
+        role={hasActions ? "group" : undefined}
+        aria-label={hasActions ? actionsLabel : undefined}
+        aria-haspopup={hasActions ? "menu" : undefined}
+        aria-expanded={hasActions && menu ? true : undefined}
+        className={`hold-surface ${className}`.trim()}
+        style={{
+          ...style,
+          transform: menu ? "scale(0.985)" : style?.transform,
+          transition: style?.transition || "transform 140ms ease",
+          WebkitTouchCallout: "none",
+        }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishHold}
+        onPointerCancel={finishHold}
+        onContextMenu={(e) => {
+          if (hasActions) {
+            onContextMenu?.(e);
+            if (window.matchMedia("(hover: none), (pointer: coarse)").matches) {
+              e.preventDefault();
+              openMenu();
+            }
+          }
+        }}
+        onClickCapture={(e) => {
+          if (suppressClickRef.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            suppressClickRef.current = false;
+            return;
+          }
+          onClickCapture?.(e);
+        }}
+        onKeyDown={(e) => {
+          if (e.target === e.currentTarget && hasActions && (e.key === "Enter" || e.key === " " || e.key === "ContextMenu")) {
+            e.preventDefault();
+            openMenu();
+          } else {
+            onKeyDown?.(e);
+          }
+        }}
+      >
+        {children}
+      </div>
+      {menuNode}
+    </>
+  );
+}
+
 function splitAssistantBubbles(text: string): string[] {
   return text
     .split(/\n{2,}/)
     .map((part) => part.trim())
     .filter(Boolean);
+}
+
+/** Drop an unfinished trailing bubble from a stopped stream; keep only completed bubbles. */
+function completeBubbleText(raw: string): string {
+  if (!raw || !/\n{2,}/.test(raw)) return "";
+  const parts = raw.split(/\n{2,}/);
+  if (parts.length < 2) return "";
+  return parts.slice(0, -1).map((part) => part.trim()).filter(Boolean).join("\n\n");
+}
+
+// Human-ish typing pause before each follow-up bubble lands (first bubble is never delayed).
+const BUBBLE_TYPING_MIN_MS = 480;
+const BUBBLE_TYPING_MAX_MS = 1500;
+function bubbleLandingDelayMs(text: string): number {
+  const chars = text.replace(/\s+/g, " ").trim().length;
+  return Math.min(BUBBLE_TYPING_MAX_MS, Math.max(BUBBLE_TYPING_MIN_MS, 360 + chars * 12));
 }
 
 /** Lightweight safe inline emphasis (**bold**, *italic*) so markdown symbols don't leak raw. */
@@ -210,6 +489,9 @@ function AssistantBubbles({
   onQuote,
   animateBubbles,
   prefersReducedMotion,
+  paceBubbles,
+  streaming,
+  onPacingDone,
 }: {
   text: string;
   hasCard?: boolean;
@@ -218,12 +500,52 @@ function AssistantBubbles({
   onQuote?: (quotedText: string) => void;
   animateBubbles?: boolean;
   prefersReducedMotion?: boolean | null;
+  paceBubbles?: boolean;
+  streaming?: boolean;
+  onPacingDone?: () => void;
 }) {
-  const bubbles = splitAssistantBubbles(text);
+  const rawBubbles = splitAssistantBubbles(text);
+  // Never reveal a partial bubble while the model is still streaming: hold the
+  // trailing in-progress chunk until a blank-line boundary or stream completion.
+  const hidePartialLast = Boolean(streaming) && !settled;
+  const bubbles = hidePartialLast ? rawBubbles.slice(0, Math.max(0, rawBubbles.length - 1)) : rawBubbles;
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [copyFailedIdx, setCopyFailedIdx] = useState<number | null>(null);
   const bubbleTextRefs = useRef<Record<number, HTMLParagraphElement | null>>({});
-  if (!bubbles.length) return null;
+  const pacingActive = Boolean(paceBubbles) && !prefersReducedMotion;
+  const [revealedCount, setRevealedCount] = useState(1);
+  const pacingDoneRef = useRef(false);
+  const visibleCount = pacingActive
+    ? Math.min(bubbles.length, Math.max(1, revealedCount))
+    : bubbles.length;
+  const visibleBubbles = bubbles.slice(0, visibleCount);
+  const pacingInProgress = pacingActive && revealedCount < bubbles.length;
+  const actionsReady = Boolean(settled) && !pacingInProgress;
+  const shouldShowTyping = Boolean(streaming) || (pacingActive && revealedCount < bubbles.length);
+  const shouldAnimateIn = (Boolean(animateBubbles) || pacingActive) && !prefersReducedMotion;
+
+  useEffect(() => {
+    if (!pacingActive) return;
+    if (revealedCount >= bubbles.length) return;
+    const nextIdx = revealedCount;
+    // Reveal only complete bubbles (all but the last partial one), or the final bubble once streaming settles.
+    const nextComplete = nextIdx < bubbles.length - 1 || Boolean(settled);
+    if (!nextComplete) return;
+    const delay = bubbleLandingDelayMs(bubbles[nextIdx] || "");
+    const timer = window.setTimeout(() => {
+      setRevealedCount((count) => Math.max(count, nextIdx + 1));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [pacingActive, revealedCount, bubbles.length, settled]);
+
+  useEffect(() => {
+    if (!pacingActive || pacingDoneRef.current) return;
+    if (revealedCount < bubbles.length || !settled) return;
+    pacingDoneRef.current = true;
+    onPacingDone?.();
+  }, [pacingActive, revealedCount, bubbles.length, settled, onPacingDone]);
+
+  if (!rawBubbles.length) return null;
 
   const handleCopyBubble = async (chunk: string, idx: number) => {
     try {
@@ -255,7 +577,7 @@ function AssistantBubbles({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 3, marginBottom: hasCard ? 10 : 0 }}>
-      {bubbles.map((chunk, i) => {
+      {visibleBubbles.map((chunk, i) => {
         const isFirst = i === 0;
         const isLast = i === bubbles.length - 1;
         const radius =
@@ -266,11 +588,32 @@ function AssistantBubbles({
               : isLast
                 ? "6px 18px 18px 5px"
                 : "6px 18px 18px 6px";
+        const bubbleActions: MessageAction[] = actionsReady
+          ? [
+              {
+                label: copiedIdx === i ? "Copied" : "Copy",
+                icon: copiedIdx === i ? <Check size={14} /> : <Copy size={14} />,
+                ariaLabel: "Copy message",
+                onSelect: () => void handleCopyBubble(chunk, i),
+              },
+              ...(onQuote
+                ? [{
+                    label: "Reply",
+                    icon: <Reply size={14} />,
+                    ariaLabel: `Reply to this message: ${chunk.slice(0, 60)}`,
+                    onSelect: () => onQuote(chunk),
+                  }]
+                : []),
+            ]
+          : [];
         const row = (
           <div className="flex items-end gap-1.5 max-w-full" style={{ width: "100%" }}>
-            <div
+            <MessageSurface
+              actions={bubbleActions}
+              actionsLabel="Message options"
+              className="assistant-bubble"
               style={{
-                maxWidth: settled ? "min(85%, calc(100% - 70px))" : "85%",
+                maxWidth: actionsReady ? "min(85%, calc(100% - 70px))" : "85%",
                 width: "fit-content",
                 backgroundColor: "#FDFAF5",
                 border: "1px solid rgba(26, 18, 8, 0.09)",
@@ -285,9 +628,9 @@ function AssistantBubbles({
               >
                 {renderInlineText(chunk)}
               </p>
-            </div>
-            {settled && (
-              <div className="flex items-center gap-0.5 shrink-0 mb-0.5">
+            </MessageSurface>
+            {actionsReady && (
+              <div className="message-actions flex items-center gap-0.5 shrink-0 mb-0.5">
                 <button
                   type="button"
                   onClick={() => void handleCopyBubble(chunk, i)}
@@ -317,13 +660,13 @@ function AssistantBubbles({
         return (
           <motion.div
             key={i}
-            initial={animateBubbles && !prefersReducedMotion ? { opacity: 0, y: 5 } : false}
+            initial={shouldAnimateIn ? { opacity: 0, y: 5 } : false}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-            className="group/bubble"
+            className="group/bubble message-block"
             style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", width: "100%" }}
           >
-            {settled && onQuote ? (
+            {actionsReady && onQuote ? (
               <SwipeReplyWrap onQuote={() => onQuote(chunk)}>{row}</SwipeReplyWrap>
             ) : (
               row
@@ -336,7 +679,28 @@ function AssistantBubbles({
           </motion.div>
         );
       })}
-      {settled && !hasCard && ts && (
+      {shouldShowTyping && (
+        <motion.div
+          key="bubble-typing"
+          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.14 }}
+          role="status"
+          aria-label="Kai is typing"
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            marginTop: visibleBubbles.length ? 4 : 0,
+            backgroundColor: "#FDFAF5",
+            border: "1px solid rgba(26, 18, 8, 0.09)",
+            borderRadius: "18px 18px 18px 5px",
+            padding: "7px 13px",
+          }}
+        >
+          <TypingDots label="Kai is typing" />
+        </motion.div>
+      )}
+      {actionsReady && !hasCard && ts && (
         <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, color: "rgba(26,18,8,0.35)", marginTop: 1, marginLeft: 4 }}>
           {ts}
         </span>
@@ -453,6 +817,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const backgroundStreamsRef = useRef(new Map<string, AbortController>());
   const viewAliveRef = useRef(true);
   const activeSendInfoRef = useRef<{ threadId?: string; turnId: string; isIncognito: boolean } | null>(null);
+  const liveReplyKeysRef = useRef<Set<string>>(new Set());
   const streamedTextRef = useRef("");
   const prevCompleteCountRef = useRef(0);
   const draftAnnounceRef = useRef<Set<string>>(new Set());
@@ -608,6 +973,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setMemoryNotice(null);
     followRef.current = true;
     prevCompleteCountRef.current = 0;
+    liveReplyKeysRef.current.clear();
     if (isIncognito) {
       createdInViewRef.current = null;
       setActiveThread(null);
@@ -640,7 +1006,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         if (!alive) return;
         const manual = manualTitlesRef.current[tid];
         setActiveThread(manual && res.thread.title !== manual ? { ...res.thread, title: manual } : res.thread);
-        setTurns((res.turns || []).map((t) => ({ ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id })));
+        setTurns((res.turns || []).map((t) => (
+          t.status === "stopped"
+            ? { ...t, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", localKey: t.id }
+            : { ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id }
+        )));
         setTurnsCursor(res.nextCursor || null);
         requestAnimationFrame(() => scrollToBottom(false));
       })
@@ -790,6 +1160,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     for (const controller of backgroundStreamsRef.current.values()) controller.abort();
     backgroundStreamsRef.current.clear();
     candidateIds.current = null;
+    liveReplyKeysRef.current.clear();
     incognitoSession.current = `inc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     followRef.current = true;
     prevCompleteCountRef.current = 0;
@@ -834,6 +1205,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     const controller = turnAbortRef.current;
     const localKey = input.turnId;
     if (!controller || !localKey) return;
+    liveReplyKeysRef.current.add(localKey);
     backgroundStreamsRef.current.set(localKey, controller);
     const ownsStream = () => backgroundStreamsRef.current.get(localKey) === controller;
     const route = routeUidRef.current;
@@ -1550,9 +1922,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
         setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce("Options are still generating.");
       } else {
+        const stopped = saved.status === "stopped";
         const failedStatus = saved.status === "draft_failed" ? "draft_failed" : "failed";
-        const message = saved.status === "expired" ? "This reply expired. Try again." : "Couldn’t finish that reply.";
-        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, assistantText: saved.assistantText || x.assistantText, status: failedStatus, localKey: x.localKey, failedCode: "upstream", failedMessage: message } : x)));
+        const message = stopped ? "Stopped." : saved.status === "expired" ? "This reply expired. Try again." : "Couldn’t finish that reply.";
+        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, assistantText: saved.assistantText || x.assistantText, status: failedStatus, localKey: x.localKey, failedCode: stopped ? "aborted" : "upstream", failedMessage: message } : x)));
         setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce(message);
       }
     } catch {
@@ -1581,9 +1954,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setAnnounce(message);
     };
     const finish = (saved: any) => {
-      const normalized = saved.status === "expired" ? "failed" : saved.status;
+      const stopped = saved.status === "stopped";
+      const normalized = saved.status === "expired" || stopped ? "failed" : saved.status;
       const failed = normalized === "failed" || normalized === "draft_failed";
-      const failedMessage = failed ? "Couldn’t finish that reply." : undefined;
+      const failedMessage = stopped ? "Stopped." : failed ? "Couldn’t finish that reply." : undefined;
       setTurns((previous) => previous.map((turn) => (turn.localKey === pending.localKey || turn.id === pending.id) ? {
         ...turn,
         ...saved,
@@ -1591,7 +1965,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         status: normalized,
         localKey: turn.localKey,
         pendingUpload: undefined,
-        failedCode: failed ? "upstream" : undefined,
+        failedCode: failed ? (stopped ? "aborted" : "upstream") : undefined,
         failedMessage,
         draftStartedAt: normalized === "drafting" ? (turn.draftStartedAt || (turn.createdAt ? Date.parse(turn.createdAt) : undefined)) : turn.draftStartedAt,
       } : turn));
@@ -1604,6 +1978,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setPendingStatusCode("");
       if (normalized === "complete") { setAnnounce("Reply ready"); haptics.success(); }
       else if (normalized === "drafting") setAnnounce("Options are still generating.");
+      else if (stopped) setAnnounce("Stopped.");
       else if (failed) setAnnounce("Couldn’t finish that reply.");
     };
     const check = async () => {
@@ -1643,15 +2018,16 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         try {
           const saved = await reconcileTurn(tid, id);
           if (!alive || !saved) return;
-          const normalized = saved.status === "expired" ? "failed" : saved.status;
+          const stopped = saved.status === "stopped";
+          const normalized = saved.status === "expired" || stopped ? "failed" : saved.status;
           setTurns((previous) => previous.map((turn) => turn.id === id ? {
             ...turn,
             ...saved,
             status: normalized,
             localKey: turn.localKey,
             draftStartedAt: normalized === "drafting" ? (turn.draftStartedAt || (turn.createdAt ? Date.parse(turn.createdAt) : undefined)) : turn.draftStartedAt,
-            failedCode: normalized === "failed" || normalized === "draft_failed" ? (turn.failedCode || "upstream") : undefined,
-            failedMessage: normalized === "failed" || normalized === "draft_failed" ? turn.failedMessage : undefined,
+            failedCode: normalized === "failed" || normalized === "draft_failed" ? (stopped ? "aborted" : (turn.failedCode || "upstream")) : undefined,
+            failedMessage: normalized === "failed" || normalized === "draft_failed" ? (stopped ? "Stopped." : turn.failedMessage) : undefined,
           } : turn));
           if (normalized === "drafting") {
             for (const key of Array.from(draftAnnounceRef.current)) {
@@ -1723,7 +2099,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       const result = await getThread(tid, { cursor: turnsCursor });
       if (activeThreadIdRef.current !== tid) return;
       followRef.current = false;
-      setTurns((previous) => [...(result.turns || []).filter((turn) => !previous.some((existing) => existing.id === turn.id)).map((turn) => ({ ...turn, status: turn.status === "expired" ? "failed" : turn.status, localKey: turn.id })), ...previous]);
+      setTurns((previous) => [...(result.turns || []).filter((turn) => !previous.some((existing) => existing.id === turn.id)).map((turn) => (
+        turn.status === "stopped"
+          ? { ...turn, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", localKey: turn.id }
+          : { ...turn, status: turn.status === "expired" ? "failed" : turn.status, localKey: turn.id }
+      )), ...previous]);
       setTurnsCursor(result.nextCursor || null);
       requestAnimationFrame(() => { if (scrollRef.current && activeThreadIdRef.current === tid) scrollRef.current.scrollTop = top + scrollRef.current.scrollHeight - height; });
     } catch {
@@ -2041,6 +2421,38 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
                     }
                   };
+                  const copyUserMessage = async () => {
+                    if (!t.userText) return;
+                    try {
+                      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+                      await navigator.clipboard.writeText(t.userText);
+                      setCopiedUserKey(t.localKey);
+                      haptics.light();
+                      setTimeout(() => setCopiedUserKey((c) => (c === t.localKey ? null : c)), 1400);
+                    } catch {
+                      haptics.error();
+                      setSkippedNote("Couldn’t copy — press and hold the message to try again.");
+                    }
+                  };
+                  const startEditUser = () => {
+                    setEditingTurnKey(t.localKey);
+                    setEditingDraft(t.userText);
+                    setEditError(null);
+                    setEditingBusy(false);
+                  };
+                  const userActions: MessageAction[] = [];
+                  if (!sending && t.status !== "pending") {
+                    userActions.push({ label: "Edit", icon: <Pencil size={14} />, ariaLabel: "Edit and rewind to here", onSelect: startEditUser });
+                  }
+                  if (t.userText) {
+                    userActions.push({
+                      label: copiedUserKey === t.localKey ? "Copied" : "Copy",
+                      icon: copiedUserKey === t.localKey ? <Check size={14} /> : <Copy size={14} />,
+                      ariaLabel: "Copy your message",
+                      onSelect: () => void copyUserMessage(),
+                    });
+                  }
+                  userActions.push({ label: "Reply", icon: <Reply size={14} />, ariaLabel: "Reply to your message", onSelect: () => { quoteUser(); } });
                   return (
                     <motion.article
                       key={t.localKey}
@@ -2126,18 +2538,13 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                         </motion.div>
                       ) : (
                         <SwipeReplyWrap onQuote={quoteUser}>
-                          <div className="group flex flex-col items-end mb-1.5">
+                          <div className="group message-block flex flex-col items-end mb-1.5">
                             <div className="flex items-end justify-end gap-1 max-w-full" style={{ width: "100%" }}>
-                              <div className="flex items-center gap-0.5 shrink-0 mb-0.5">
+                              <div className="message-actions flex items-center gap-0.5 shrink-0 mb-0.5">
                                 {!sending && t.status !== "pending" && (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      setEditingTurnKey(t.localKey);
-                                      setEditingDraft(t.userText);
-                                      setEditError(null);
-                                      setEditingBusy(false);
-                                    }}
+                                    onClick={startEditUser}
                                     aria-label="Edit and rewind to here"
                                     title="Edit"
                                     className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
@@ -2149,13 +2556,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 {t.userText && (
                                   <button
                                     type="button"
-                                    onClick={() => {
-                                      void navigator.clipboard.writeText(t.userText).then(() => {
-                                        setCopiedUserKey(t.localKey);
-                                        haptics.light();
-                                        setTimeout(() => setCopiedUserKey((c) => (c === t.localKey ? null : c)), 1400);
-                                      }).catch(() => {});
-                                    }}
+                                    onClick={() => void copyUserMessage()}
                                     aria-label="Copy your message"
                                     title="Copy"
                                     className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
@@ -2175,7 +2576,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                   <Reply size={12} />
                                 </button>
                               </div>
-                              <div
+                              <MessageSurface
+                                actions={userActions}
+                                actionsLabel="Your message options"
+                                className="user-bubble"
                                 style={{ maxWidth: "calc(100% - 88px)", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere" }}
                               >
                                 {t.replyQuote && (
@@ -2209,12 +2613,27 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                   </div>
                                 )}
                                 {t.userText ? <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.45, color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>{t.userText}</p> : null}
-                              </div>
+                              </MessageSurface>
                             </div>
                           </div>
                         </SwipeReplyWrap>
                       )}
                       {t.status === "failed" || t.status === "draft_failed" ? (() => {
+                        if (t.failedCode === "aborted") {
+                          const stoppedText = completeBubbleText(t.assistantText || "");
+                          if (!stoppedText) return null;
+                          return (
+                            <div style={{ marginBottom: 12, maxWidth: "65ch" }}>
+                              <AssistantBubbles
+                                text={stoppedText}
+                                settled
+                                createdAt={t.createdAt}
+                                onQuote={quoteAssistantBubble}
+                                prefersReducedMotion={prefersReducedMotion}
+                              />
+                            </div>
+                          );
+                        }
                         const latestFailed = turns[turns.length - 1]?.localKey === t.localKey;
                         const draftRunning = turns.some((turn) => turn.status === "drafting");
                         const retryable = isRetryableFailure(t.failedCode);
@@ -2262,34 +2681,33 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 onQuote={quoteAssistantBubble}
                                 animateBubbles={isThisTurnPending}
                                 prefersReducedMotion={prefersReducedMotion}
+                                paceBubbles={isThisTurnPending || liveReplyKeysRef.current.has(t.localKey)}
+                                streaming={isThisTurnPending && sending}
+                                onPacingDone={() => liveReplyKeysRef.current.delete(t.localKey)}
                               />
                             ) : null}
-                            <AnimatePresence initial={false}>
-                              {isThisTurnPending && sending && (
-                                <motion.div
-                                  key="inline-typing"
-                                  initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
-                                  animate={{ opacity: 1, scale: 1 }}
-                                  exit={{ opacity: 0, scale: 0.94 }}
-                                  transition={{ duration: 0.14 }}
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 8,
-                                    marginTop: displayAssistantText ? 4 : 0,
-                                    backgroundColor: "#FDFAF5",
-                                    border: "1px solid rgba(26, 18, 8, 0.09)",
-                                    borderRadius: "18px 18px 18px 5px",
-                                    padding: "7px 13px",
-                                  }}
-                                >
-                                  <TypingDots label={whisper || pendingStatusCode || "typing"} />
-                                  {whisper && (
-                                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{whisper}</span>
-                                  )}
-                                </motion.div>
-                              )}
-                            </AnimatePresence>
+                            {isThisTurnPending && sending && !displayAssistantText && (
+                              <motion.div
+                                key="inline-typing"
+                                initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
+                                animate={{ opacity: 1, scale: 1 }}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  marginTop: 0,
+                                  backgroundColor: "#FDFAF5",
+                                  border: "1px solid rgba(26, 18, 8, 0.09)",
+                                  borderRadius: "18px 18px 18px 5px",
+                                  padding: "7px 13px",
+                                }}
+                              >
+                                <TypingDots label={whisper || pendingStatusCode || "typing"} />
+                                {whisper && (
+                                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{whisper}</span>
+                                )}
+                              </motion.div>
+                            )}
                             {isThisTurnPending && pendingStatusCode === "checking" && (
                               <div className="flex items-center gap-2.5 flex-wrap mt-2">
                                 <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
@@ -2340,9 +2758,15 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       style={{ marginBottom: 18, maxWidth: "65ch" }}
                     >
                       {pendingText ? (
-                        <AssistantBubbles text={pendingText} animateBubbles prefersReducedMotion={prefersReducedMotion} />
+                        <AssistantBubbles
+                          text={pendingText}
+                          animateBubbles
+                          prefersReducedMotion={prefersReducedMotion}
+                          paceBubbles
+                          streaming={sending}
+                        />
                       ) : null}
-                      {sending && (
+                      {sending && !pendingText && (
                         <motion.div
                           initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
                           animate={{ opacity: 1, scale: 1 }}

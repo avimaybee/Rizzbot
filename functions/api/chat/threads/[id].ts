@@ -118,7 +118,9 @@ export async function onRequest(context: any) {
     const turnId = typeof body?.turnId === "string" ? body.turnId.trim() : "";
 
     if (action === "abort_pending" && turnId) {
-      await db.prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND thread_id=? AND uid=? AND status IN ('pending','drafting')`).bind(turnId, threadId, uid).run().catch(() => {});
+      // User-initiated stop is not an error: mark it so reloads hide the error card.
+      // Allow 'failed' here because the client's stream abort can race this request.
+      await db.prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'stopped' END WHERE id=? AND thread_id=? AND uid=? AND status IN ('pending','drafting','failed')`).bind(turnId, threadId, uid).run().catch(() => {});
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: cors });
     }
 

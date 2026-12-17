@@ -390,3 +390,36 @@
   .reply-line:hover .reply-line-more, .reply-line:focus-within .reply-line-more, .reply-line-more[aria-expanded='true'] { opacity: 1; }
   .reply-line-more:hover { background: #ead5c8; }
 }
+
+/* Chat message actions: quiet hover/focus reveal on desktop, hold-to-reveal on touch. */
+.hold-surface {
+  -webkit-touch-callout: none;
+  outline: none;
+}
+.hold-surface:focus-visible {
+  outline: 2px solid rgba(168, 64, 28, 0.55);
+  outline-offset: 2px;
+}
+.message-block .message-actions {
+  transition: opacity 140ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .message-block .message-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .message-block:hover .message-actions,
+  .message-block:focus-within .message-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (hover: none), (pointer: coarse) {
+  .message-block .message-actions {
+    display: none;
+  }
+  .assistant-bubble,
+  .user-bubble {
+    max-width: 85% !important;
+  }
+}

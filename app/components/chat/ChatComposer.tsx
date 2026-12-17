@@ -97,6 +97,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending && !preparing && !optimizing && !recording && !transcribing && !capturedBlob;
   const showCount = draft.length >= 10_500;
+  const showVoiceBar = recording || transcribing || requestingMic || Boolean(capturedBlob);
 
   const updateDraft = (value: string) => {
     const withinLimit = value.length <= MAX_CHARS;
@@ -194,7 +195,7 @@ export function ChatComposer(props: ChatComposerProps) {
       el.style.height = "auto";
       el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
     }
-  }, [draft, props.textareaRef]);
+  }, [draft, props.textareaRef, showVoiceBar]);
 
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
@@ -298,11 +299,14 @@ export function ChatComposer(props: ChatComposerProps) {
       const nextCursor = (before + sepBefore + text).length;
       setCapturedBlob(null);
       cursorPosRef.current = null;
+      focusAfterVoiceRef.current = nextCursor;
       updateDraft(next);
       requestAnimationFrame(() => {
-        if (el) {
-          el.focus();
-          try { el.setSelectionRange(nextCursor, nextCursor); } catch { /* ignore */ }
+        const target = props.textareaRef.current;
+        if (target) {
+          focusAfterVoiceRef.current = null;
+          target.focus();
+          try { target.setSelectionRange(nextCursor, nextCursor); } catch { /* ignore */ }
         }
       });
     } catch (err: any) {
@@ -496,7 +500,18 @@ export function ChatComposer(props: ChatComposerProps) {
     fileRef.current?.click();
   };
 
-  const showVoiceBar = recording || transcribing || requestingMic || Boolean(capturedBlob);
+  const focusAfterVoiceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (showVoiceBar) return;
+    const pos = focusAfterVoiceRef.current;
+    if (pos === null) return;
+    focusAfterVoiceRef.current = null;
+    const el = props.textareaRef.current;
+    if (!el) return;
+    el.focus();
+    try { el.setSelectionRange(pos, pos); } catch { /* ignore */ }
+  }, [showVoiceBar, props.textareaRef]);
 
   return (
     <div>
@@ -588,7 +603,7 @@ export function ChatComposer(props: ChatComposerProps) {
           }
         }}
         className="transition-colors duration-150 border border-[#E4D9CB] focus-within:border-[#C8522A]/45"
-        style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: "8px 10px" }}
+        style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: "6px 8px" }}
       >
         <AnimatePresence initial={false}>
           {props.refineLabel && !props.quoteReply && (
@@ -670,63 +685,14 @@ export function ChatComposer(props: ChatComposerProps) {
             </motion.div>
           )}
         </AnimatePresence>
-        <label htmlFor="chat-composer-input" className="sr-only">Message Kai</label>
-        <textarea
-          id="chat-composer-input"
-          ref={props.textareaRef}
-          value={draft}
-          onChange={(e) => updateDraft(e.target.value)}
-          onPaste={(e) => {
-            const pastedFiles: File[] = [];
-            const seen = new Set<string>();
-            const pushUnique = (f: File | null) => {
-              if (!f || !isLikelyImageFile(f)) return;
-              const sig = `${f.name}:${f.size}:${f.type}`;
-              if (seen.has(sig)) return;
-              seen.add(sig);
-              pastedFiles.push(f);
-            };
-            if (e.clipboardData?.files?.length) {
-              for (let i = 0; i < e.clipboardData.files.length; i++) pushUnique(e.clipboardData.files[i]);
-            }
-            const items = e.clipboardData?.items;
-            if (items) {
-              for (let i = 0; i < items.length; i++) {
-                if (items[i].type.startsWith("image/")) pushUnique(items[i].getAsFile());
-              }
-            }
-            if (pastedFiles.length) {
-              e.preventDefault();
-              const text = e.clipboardData?.getData("text/plain");
-              if (text) {
-                const { selectionStart, selectionEnd } = e.currentTarget;
-                updateDraft(draft.slice(0, selectionStart) + text + draft.slice(selectionEnd));
-              }
-              void addFiles(pastedFiles);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            const isDesktop = window.matchMedia("(pointer: fine)").matches;
-            if (e.key === "Enter" && !e.shiftKey && isDesktop) {
-              e.preventDefault();
-              if (canSend) onSend();
-            }
-          }}
-          placeholder={attachments.length > 0 ? "Add context or ask what to reply…" : "Message Kai…"}
-          rows={1}
-          className="border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0"
-          style={{ width: "100%", resize: "none", overflowY: "auto", background: "transparent", border: "none", outline: "none", boxShadow: "none", padding: "3px 6px", fontFamily: "'DM Sans', sans-serif", fontSize: 16, color: "#1A1208", minHeight: 24, maxHeight: 160, lineHeight: 1.5 }}
-        />
-        <AnimatePresence mode="wait" initial={false}>
-          {showVoiceBar ? (
-            <motion.div
+        {showVoiceBar ? (
+          <motion.div
               key="voice-bar"
               initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.14 }}
-              className="flex items-center gap-2.5 pt-1.5 px-1"
+              className="flex items-center gap-2.5 px-1"
             >
             <span className="sr-only" role="status" aria-live="polite">
               {transcribing ? "Transcribing audio" : requestingMic ? "Starting microphone" : recording ? "Recording audio" : "Audio clip ready"}
@@ -790,79 +756,127 @@ export function ChatComposer(props: ChatComposerProps) {
               </button>
             )}
             </motion.div>
-          ) : (
-            <motion.div
-              key="action-bar"
-              initial={{ opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.14 }}
-              className="flex items-center gap-1 pt-1"
-            >
-            <input
-              ref={fileRef}
-              type="file"
-              accept={isAndroid ? undefined : "image/*"}
-              multiple
-              className="sr-only"
-              tabIndex={-1}
-              onChange={(e) => {
-                const picked = e.target.files ? Array.from(e.target.files) : [];
-                e.target.value = "";
-                void addFiles(picked);
-              }}
-            />
-            <button
-              type="button"
-              onClick={openFilePicker}
-              aria-label="Attach up to 10 images"
-              title="Attach images (up to 10)"
-              className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
-              style={{ width: 44, height: 44, border: "none", background: "none", color: attachments.length > 0 ? "#C8522A" : "rgba(26,18,8,0.62)" }}
-            >
-              <ImagePlus size={19} />
-            </button>
-            <button
-              type="button"
-              onClick={() => void startRecording()}
-              aria-label="Record voice"
-              title="Voice note"
-              className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
-              style={{ width: 44, height: 44, border: "none", background: "none", color: "rgba(26,18,8,0.62)" }}
-            >
-              <Mic size={19} />
-            </button>
+        ) : (
+          <motion.div
+            key="action-bar"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.14 }}
+          >
+            <label htmlFor="chat-composer-input" className="sr-only">Message Kai</label>
+            <div className="flex items-end gap-1">
+              <input
+                ref={fileRef}
+                type="file"
+                accept={isAndroid ? undefined : "image/*"}
+                multiple
+                className="sr-only"
+                tabIndex={-1}
+                onChange={(e) => {
+                  const picked = e.target.files ? Array.from(e.target.files) : [];
+                  e.target.value = "";
+                  void addFiles(picked);
+                }}
+              />
+              <button
+                type="button"
+                onClick={openFilePicker}
+                aria-label="Attach up to 10 images"
+                title="Attach images (up to 10)"
+                className="cursor-pointer shrink-0 flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
+                style={{ width: 44, height: 44, border: "none", background: "none", color: attachments.length > 0 ? "#C8522A" : "rgba(26,18,8,0.62)" }}
+              >
+                <ImagePlus size={19} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void startRecording()}
+                aria-label="Record voice"
+                title="Voice note"
+                className="cursor-pointer shrink-0 flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
+                style={{ width: 44, height: 44, border: "none", background: "none", color: "rgba(26,18,8,0.62)" }}
+              >
+                <Mic size={19} />
+              </button>
+              <textarea
+                id="chat-composer-input"
+                ref={props.textareaRef}
+                value={draft}
+                onChange={(e) => updateDraft(e.target.value)}
+                onPaste={(e) => {
+                  const pastedFiles: File[] = [];
+                  const seen = new Set<string>();
+                  const pushUnique = (f: File | null) => {
+                    if (!f || !isLikelyImageFile(f)) return;
+                    const sig = `${f.name}:${f.size}:${f.type}`;
+                    if (seen.has(sig)) return;
+                    seen.add(sig);
+                    pastedFiles.push(f);
+                  };
+                  if (e.clipboardData?.files?.length) {
+                    for (let i = 0; i < e.clipboardData.files.length; i++) pushUnique(e.clipboardData.files[i]);
+                  }
+                  const items = e.clipboardData?.items;
+                  if (items) {
+                    for (let i = 0; i < items.length; i++) {
+                      if (items[i].type.startsWith("image/")) pushUnique(items[i].getAsFile());
+                    }
+                  }
+                  if (pastedFiles.length) {
+                    e.preventDefault();
+                    const text = e.clipboardData?.getData("text/plain");
+                    if (text) {
+                      const { selectionStart, selectionEnd } = e.currentTarget;
+                      updateDraft(draft.slice(0, selectionStart) + text + draft.slice(selectionEnd));
+                    }
+                    void addFiles(pastedFiles);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  const isDesktop = window.matchMedia("(pointer: fine)").matches;
+                  if (e.key === "Enter" && !e.shiftKey && isDesktop) {
+                    e.preventDefault();
+                    if (canSend) onSend();
+                  }
+                }}
+                placeholder={attachments.length > 0 ? "Add context or ask what to reply…" : "Message Kai…"}
+                rows={1}
+                className="border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0"
+                style={{ flex: 1, minWidth: 0, resize: "none", overflowY: "auto", background: "transparent", border: "none", outline: "none", boxShadow: "none", padding: "10px 6px", fontFamily: "'DM Sans', sans-serif", fontSize: 16, color: "#1A1208", minHeight: 44, maxHeight: 160, lineHeight: "24px" }}
+              />
+              {sending && props.onStop ? (
+                <button
+                  type="button"
+                  onClick={() => { haptics.light(); props.onStop?.(); }}
+                  aria-label="Stop generating"
+                  title="Stop generating"
+                  className="cursor-pointer shrink-0 flex items-center justify-center transition-all active:scale-95 hover:opacity-90"
+                  style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: "#1A1208", color: "#fff" }}
+                >
+                  <Square size={14} fill="#fff" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onSend}
+                  disabled={!canSend}
+                  aria-label="Send message"
+                  title="Send"
+                  className={`${canSend ? "cursor-pointer hover:opacity-95 active:scale-95" : "cursor-default"} shrink-0 flex items-center justify-center transition-all`}
+                  style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: canSend ? "#A8401C" : "#E8E0D4", color: "#fff", opacity: canSend ? 1 : 0.6 }}
+                >
+                  <Send size={17} />
+                </button>
+              )}
+            </div>
             {showCount && (
-              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: draft.length >= 11_800 ? "#A8401C" : "rgba(26,18,8,0.45)", marginLeft: 4 }}>{draft.length.toLocaleString()} / 12,000</span>
+              <div style={{ textAlign: "right", padding: "2px 4px 0" }}>
+                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: draft.length >= 11_800 ? "#A8401C" : "rgba(26,18,8,0.45)" }}>{draft.length.toLocaleString()} / 12,000</span>
+              </div>
             )}
-            <span className="flex-1" />
-            {sending && props.onStop ? (
-              <button
-                type="button"
-                onClick={() => { haptics.light(); props.onStop?.(); }}
-                aria-label="Stop generating"
-                title="Stop generating"
-                className="cursor-pointer flex items-center justify-center transition-all active:scale-95 hover:opacity-90"
-                style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: "#1A1208", color: "#fff" }}
-              >
-                <Square size={14} fill="#fff" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onSend}
-                disabled={!canSend}
-                aria-label="Send message"
-                title="Send"
-                className={canSend ? "cursor-pointer flex items-center justify-center transition-all active:scale-95 hover:opacity-95" : "cursor-default flex items-center justify-center transition-all"}
-                style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: canSend ? "#A8401C" : "#E8E0D4", color: "#fff", opacity: canSend ? 1 : 0.6 }}
-              >
-                <Send size={17} />
-              </button>
-            )}
-            </motion.div>
-          )}
-        </AnimatePresence>
+          </motion.div>
+        )}
         {optimizing && (
           <div role="status" className="flex items-center gap-2 px-1.5 pt-1.5">
             <span className="w-3.5 h-3.5 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />

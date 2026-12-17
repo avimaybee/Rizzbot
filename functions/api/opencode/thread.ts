@@ -938,7 +938,7 @@ export async function onRequest(context: any) {
             ELSE status
           END,
           assistant_text=?
-          WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status IN ('pending','drafting','failed','expired','draft_failed')`)
+          WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status IN ('pending','drafting','failed','expired','draft_failed','stopped')`)
           .bind(assistantText.slice(0, 8000), turnId, threadId, uid, attemptBase).run();
       } catch { /* ignore */ }
     };
