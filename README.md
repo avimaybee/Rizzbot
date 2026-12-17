@@ -15,7 +15,7 @@ Rizzbot helps users read conversations, talk through relationship dynamics, and 
 
 The frontend uses React 19, TypeScript, Vite, React Router, and Tailwind CSS. Cloudflare Pages Functions serve the API, D1 stores application data, and R2 stores screenshots. Firebase provides authentication.
 
-AI calls go through OpenCode Go on the server using a hybrid stack: Muse Ember 1.1 drives regular Chat turn-1 (`minimal`), deeper emotional/screenshot reads (`medium`/`max`), full 5-tab reply decks and Quick Mode (`max`, with a DeepSeek high fallback), plus auto-titles, memory extraction, and voice learning (`minimal`). DeepSeek V4.1 Flash 1214 (`high`) handles surgical reply-line tweaks/revisions and all incognito (ZDR-only) traffic. Groq provides primary voice transcription.
+AI calls go through OpenCode Go on the server using a hybrid stack: Muse Ember 1.1 drives regular Chat turn-1 (`minimal`), deeper emotional/screenshot reads (`medium`/`max`), full 5-tab reply decks and Quick Mode (`max`, with a DeepSeek high fallback), plus auto-titles, memory extraction, and voice learning (`minimal`). DeepSeek V4.1 Flash 1214 (`high`) handles surgical reply-line tweaks/revisions and all incognito (ZDR-only) traffic. Regular Chat also exposes a server-side `search_web` tool for live web lookups: set optional `TAVILY_API_KEY` to use Tavily first, otherwise it falls back to keyless DuckDuckGo results. Groq provides primary voice transcription.
 
 ## Local development
 

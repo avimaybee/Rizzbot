@@ -16,6 +16,7 @@ import {
   validateThinkDeeperArgs,
   summarizeCardForContext,
   DRAFT_REPLIES_TOOL,
+  SEARCH_WEB_TOOL,
   THINK_DEEPER_TOOL,
   UPDATE_LEDGER_TOOL,
 } from "./chatEngine";
@@ -24,6 +25,7 @@ import { onRequest as quickHandler, validateQuickV2Payload } from "../api/openco
 import { checkChatAllowlist } from "./chatStore";
 import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
 import { currentTimeContext, formatMessageTimestamp, stripTimestampLabels, withTimeContext } from "./timeContext";
+import { webSearch } from "./webSearch";
 
 const EMBER = "muse-ember-1.1";
 const DEEPSEEK = "deepseek-v4.1-flash";
@@ -1353,6 +1355,81 @@ test("saved threads strip copied timestamp labels from assistant bubbles", async
     const body = await response.json() as any;
     expect(body.turns[0].assistantText).toBe("bruh what\n\ni was just playing along");
   } finally {
+    db.sqlite.close();
+  }
+});
+
+
+test("web search parses DuckDuckGo results and supports Tavily when configured", async () => {
+  const originalFetch = globalThis.fetch;
+  const ddgHtml = '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fnews%3Fa%3D1&rut=x">Example &amp; News</a><a class="result__snippet" href="#">Today &amp; tomorrow</a>';
+  globalThis.fetch = (async (url: any) => {
+    expect(String(url)).toContain("html.duckduckgo.com");
+    return new Response(ddgHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+  }) as any;
+  try {
+    const results = await webSearch("latest news");
+    expect(results).toEqual([{ title: "Example & News", url: "https://example.com/news?a=1", snippet: "Today & tomorrow" }]);
+    let sent: any = null;
+    globalThis.fetch = (async (url: any, init: any) => {
+      expect(String(url)).toBe("https://api.tavily.com/search");
+      sent = JSON.parse(init.body);
+      return Response.json({ results: [{ title: "Tavily title", url: "https://tavily.example/story", content: "Tavily snippet" }] });
+    }) as any;
+    const tavily = await webSearch("latest news", { apiKey: "tvly-test" });
+    expect(sent.api_key).toBe("tvly-test");
+    expect(tavily).toEqual([{ title: "Tavily title", url: "https://tavily.example/story", snippet: "Tavily snippet" }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("search_web executes a live search and answers from the results", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('search-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const originalFetch = globalThis.fetch;
+  let modelCalls = 0;
+  const sampleHtml = '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fnews%3Fa%3D1">Example News</a><a class="result__snippet" href="#">Something happened today.</a>';
+  globalThis.fetch = (async (url: any, init: any) => {
+    const target = String(url);
+    if (target.includes("opencode.ai")) {
+      modelCalls++;
+      const body = JSON.parse(init.body);
+      expect(body.model).toBe(EMBER);
+      if (modelCalls === 1) {
+        expect(body.tools.some((tool: any) => (tool.name || tool.function?.name) === "search_web")).toBe(true);
+        return emberToolStream([{ name: "search_web", args: { query: "latest AI news" } }], "let me check");
+      }
+      const serialized = JSON.stringify(body.input);
+      expect(serialized).toContain("WEB SEARCH RESULTS");
+      expect(serialized).toContain("Example News");
+      expect(serialized).toContain("https://example.com/news?a=1");
+      expect(body.tools || []).toHaveLength(0);
+      return emberStream("According to Example News, the update is live (https://example.com/news?a=1).");
+    }
+    if (target.startsWith("https://html.duckduckgo.com/")) {
+      expect(target).toContain("latest%20AI%20news");
+      return new Response(sampleHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+    }
+    throw new Error(`unexpected fetch ${target}`);
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "search-thread", turnId: "search-turn", text: "search the latest AI news" }) }),
+    });
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const done = events.find((event) => event.type === "done");
+    expect(done?.turn.assistantText).toContain("Example News");
+    expect(done?.turn.assistantText).not.toContain("[Sent:");
+    expect(modelCalls).toBe(2);
+  } finally {
+    globalThis.fetch = originalFetch;
     db.sqlite.close();
   }
 });
