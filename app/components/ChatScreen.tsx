@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useBlocker, useNavigate, useParams } from "react-router";
-import { ArrowDown, Brain, Check, ChevronLeft, ChevronRight, Copy, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, SquarePen, Trash2, X } from "lucide-react";
+import { ArrowDown, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, SquarePen, Trash2, X } from "lucide-react";
 import { useAppContext } from "../app-context";
 import {
   abortTurn,
@@ -539,41 +539,68 @@ function renderInlineText(text: string): React.ReactNode {
   });
 }
 
-/** Server-returned source links for sourced search turns (never model-generated URLs). */
+/** Server-returned source links for sourced search turns (folded by default so they stay out of the reply flow). */
 function TurnSources({ sources }: { sources?: ChatSource[] }) {
+  const [open, setOpen] = useState(false);
   const valid = (sources || []).filter((source) => /^https?:\/\//i.test(source.url));
   if (!valid.length) return null;
+  const label = `${valid.length} source${valid.length === 1 ? "" : "s"}`;
   return (
-    <div aria-label="Sources" style={{ marginTop: 8, maxWidth: "min(85%, 520px)" }}>
-      <div style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, letterSpacing: "0.02em", color: "rgba(26,18,8,0.48)", marginBottom: 4, paddingLeft: 2 }}>
-        Sources
-      </div>
-      <div className="flex flex-wrap gap-1.5">
-        {valid.slice(0, 4).map((source, idx) => (
-          <a
-            key={`${source.url}-${idx}`}
-            href={source.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-xl transition-colors hover:bg-[#F5E8E0] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
-            style={{
-              minHeight: 44,
-              maxWidth: "100%",
-              padding: "8px 12px",
-              backgroundColor: "#FDFAF5",
-              border: "1px solid rgba(26,18,8,0.1)",
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 12.5,
-              fontWeight: 600,
-              color: "#9E3B1A",
-              textDecoration: "none",
-            }}
-          >
-            <span aria-hidden="true" style={{ fontSize: 11, color: "rgba(26,18,8,0.4)" }}>{idx + 1}</span>
-            <span className="truncate" style={{ maxWidth: 240 }}>{source.title || source.url}</span>
-          </a>
-        ))}
-      </div>
+    <div style={{ marginTop: 4, maxWidth: "min(85%, 520px)" }}>
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        aria-label={`${label}: ${open ? "hide" : "show"} sources`}
+        className="cursor-pointer inline-flex items-center gap-1 rounded-lg transition-colors hover:bg-[#EFE6DA] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
+        style={{
+          minHeight: 36,
+          padding: "4px 8px",
+          marginLeft: 2,
+          border: "none",
+          background: "none",
+          fontFamily: "'DM Sans', sans-serif",
+          fontSize: 12,
+          fontWeight: 600,
+          color: "rgba(26,18,8,0.48)",
+        }}
+      >
+        <span>Sources</span>
+        <span aria-hidden="true" style={{ color: "rgba(26,18,8,0.36)" }}>· {valid.length}</span>
+        <ChevronDown
+          size={13}
+          aria-hidden="true"
+          style={{ transform: open ? "rotate(180deg)" : "none", transition: "transform 140ms ease" }}
+        />
+      </button>
+      {open && (
+        <div aria-label="Sources" role="group" className="flex flex-wrap gap-1.5" style={{ marginTop: 2, paddingLeft: 2 }}>
+          {valid.slice(0, 4).map((source, idx) => (
+            <a
+              key={`${source.url}-${idx}`}
+              href={source.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl transition-colors hover:bg-[#F5E8E0] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
+              style={{
+                minHeight: 44,
+                maxWidth: "100%",
+                padding: "8px 12px",
+                backgroundColor: "#FDFAF5",
+                border: "1px solid rgba(26,18,8,0.1)",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: "#9E3B1A",
+                textDecoration: "none",
+              }}
+            >
+              <span aria-hidden="true" style={{ fontSize: 11, color: "rgba(26,18,8,0.4)" }}>{idx + 1}</span>
+              <span className="truncate" style={{ maxWidth: 240 }}>{source.title || source.url}</span>
+            </a>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
