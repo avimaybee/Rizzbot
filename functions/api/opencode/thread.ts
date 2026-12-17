@@ -4,6 +4,7 @@ import { telemetry } from "../../lib/telemetry";
 import { base64ToBytes, cleanJsonObject } from "../../lib/json";
 import { DEEPSEEK_MODEL_ID, EMBER_MODEL_ID, type ModelReasoningLevel } from "../../lib/chatModels";
 import { buildUserContent, requestModelRawText, streamModelReply } from "../../lib/modelApi";
+import { withTimeContext } from "../../lib/timeContext";
 import { CHAT_SI_V1 } from "../../lib/chatPrompts";
 import {
   DRAFT_REPLIES_TOOL,
@@ -867,7 +868,7 @@ export async function onRequest(context: any) {
         apiKey,
         sessionTag: sessionBase,
         candidates: chatCandidates,
-        system: CHAT_SI_V1,
+        system: withTimeContext(CHAT_SI_V1, request),
         messages: openAiMessages,
         tools: activeTools,
         signal: turnAbort.signal,
@@ -1013,7 +1014,7 @@ export async function onRequest(context: any) {
             apiKey,
             sessionTag: `${sessionBase}-deeper`,
             candidates: [thinkModelCandidate(tier)],
-            system: CHAT_SI_V1,
+            system: withTimeContext(CHAT_SI_V1, request),
             messages: assistantText.trim()
               ? [
                   ...openAiMessages,
@@ -1064,7 +1065,7 @@ export async function onRequest(context: any) {
             apiKey,
             sessionTag: `${sessionBase}-cont`,
             candidates: chatCandidates,
-            system: CHAT_SI_V1,
+            system: withTimeContext(CHAT_SI_V1, request),
             messages: contMessages,
             signal: turnAbort.signal,
             onText: async (t) => {
@@ -1239,7 +1240,7 @@ export async function onRequest(context: any) {
         ];
         const { json: raw, modelUsed } = await callDraftJson({
           apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
-          system: getSystemFor("revision"), userData, imageParts: args.imageParts, signal: args.signal, validate: validateRevisionCard,
+          system: withTimeContext(getSystemFor("revision"), request), userData, imageParts: args.imageParts, signal: args.signal, validate: validateRevisionCard,
         });
         validateRevisionCard(raw);
         const card = {
@@ -1267,7 +1268,7 @@ export async function onRequest(context: any) {
       const candidates = deckCandidates(args.models.draftFull);
       const { json: raw, modelUsed } = await callDraftJson({
         apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
-        system: getSystemFor("deck"), userData, imageParts: args.imageParts, signal: args.signal, validate: validateQuickV2Payload,
+        system: withTimeContext(getSystemFor("deck"), request), userData, imageParts: args.imageParts, signal: args.signal, validate: validateQuickV2Payload,
       });
       validateQuickV2Payload(raw as Record<string, unknown>);
       return { ok: true, card: { kind: "deck" as const, ...(raw as object) }, modelUsed };
@@ -1630,7 +1631,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         apiKey: key,
         sessionTag: `${incSessionTag}-draft`,
         candidates: [{ model: models.draftRev.id, effort: models.draftRev.effort }],
-        system: getSystemFor("revision"),
+        system: withTimeContext(getSystemFor("revision"), request),
         userData,
         imageParts: parts,
         signal: sig,
@@ -1688,7 +1689,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           }
           const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
           const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: priorUserExcerpts, styleHints, screenshotCount: parts.length });
-          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), request), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
@@ -1697,7 +1698,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         const conv = await callConversationalStream({
           apiKey: key, sessionTag: incSessionTag,
           candidates: [{ model: models.chat.id, effort: models.chat.effort }],
-          system: CHAT_SI_V1, messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
+          system: withTimeContext(CHAT_SI_V1, request), messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
         });
@@ -1729,7 +1730,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             styleHints,
             screenshotCount: parts.length,
           });
-          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), request), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
@@ -1741,7 +1742,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             apiKey: key,
             sessionTag: `${incSessionTag}-deeper`,
             candidates: [{ model: DEEPSEEK_MODEL_ID, effort: "high" }],
-            system: CHAT_SI_V1,
+            system: withTimeContext(CHAT_SI_V1, request),
             messages: full.trim()
               ? [
                   ...openAiMessages,

@@ -23,6 +23,7 @@ import { CHAT_SI_V1, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompt
 import { onRequest as quickHandler, validateQuickV2Payload } from "../api/opencode/quick";
 import { checkChatAllowlist } from "./chatStore";
 import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
+import { currentTimeContext, withTimeContext } from "./timeContext";
 
 const EMBER = "muse-ember-1.1";
 const DEEPSEEK = "deepseek-v4.1-flash";
@@ -114,6 +115,18 @@ test("pickModels wires the hybrid Ember/DeepSeek stack with incognito ZDR-only",
   expect(incognito.chat).toEqual({ id: DEEPSEEK, effort: "high" });
   expect(incognito.draftFull).toEqual({ id: DEEPSEEK, effort: "high" });
   expect(incognito.draftRev).toEqual({ id: DEEPSEEK, effort: "high" });
+});
+
+test("time context uses the request timezone and falls back to UTC", () => {
+  const ny = currentTimeContext({ cf: { timezone: "America/New_York" } }, new Date("2026-12-17T15:30:00Z"));
+  expect(ny).toContain("Thursday, December 17, 2026");
+  expect(ny).toContain("10:30 AM");
+  expect(ny).toContain("America/New_York");
+  expect(ny).toContain("today, tonight, tomorrow");
+  const utc = currentTimeContext({ cf: { timezone: "Not/AZone" } }, new Date("2026-12-17T15:30:00Z"));
+  expect(utc).toContain("3:30 PM");
+  expect(utc).toContain("UTC");
+  expect(withTimeContext("SYSTEM", undefined, new Date("2026-12-17T15:30:00Z"))).toContain("SYSTEM\n\nCurrent date and time:");
 });
 
 test("explicit memory requests are detected for the save safety net", () => {
@@ -507,6 +520,7 @@ test("real handler keeps old screenshots, persists a first turn, and replays ret
     expect(events.some((event) => event.type === "done")).toBe(true);
     expect(JSON.stringify(modelInput)).toContain("data:image/webp;base64,AQID");
     expect(JSON.stringify(modelInput)).toContain("message 13");
+    expect(String(modelInput.instructions)).toContain("Current date and time:");
     expect((await db.prepare("SELECT status FROM chat_turns WHERE id='turn-test'").first())?.status).toBe("complete");
     const replay = await threadHandler(context());
     expect(await replay.text()).toContain('"type":"done"');
@@ -1243,6 +1257,7 @@ test("Quick Mode uses Ember max and falls back to DeepSeek high when deck JSON i
     if (String(url).endsWith("/responses")) {
       expect(body.model).toBe(EMBER);
       expect(body.reasoning?.effort).toBe("max");
+      expect(String(body.instructions)).toContain("Current date and time:");
       return emberJson({ summary: "missing suggestions" });
     }
     expect(String(url)).toEndWith("/chat/completions");

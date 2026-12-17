@@ -1,6 +1,7 @@
 import { modelTimeoutMs } from "../../lib/chatTiming";
 import { EMBER_MODEL_ID, normalizeReasoningLevelForModel, type ModelReasoningLevel } from "../../lib/chatModels";
 import { buildUserContent, requestModelRawText } from "../../lib/modelApi";
+import { withTimeContext } from "../../lib/timeContext";
 import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
 import { cleanJsonObject } from "../../lib/json";
 import { corsHeadersFor } from "../../lib/cors";
@@ -60,7 +61,7 @@ export async function onRequest(context: any) {
       sessionTag: `rizzbot-generate-${uid}-${Date.now()}`,
       model: EMBER_MODEL_ID,
       effort,
-      system: body.systemInstruction,
+      system: withTimeContext(body.systemInstruction, request),
       userContent: buildUserContent(body.prompt, images),
       signal: AbortSignal.any([controller.signal, request.signal]),
       responseFormatJson: true,

@@ -2,6 +2,7 @@ import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
 import { modelTimeoutMs } from "../../lib/chatTiming";
 import { DEEPSEEK_MODEL_ID, EMBER_MODEL_ID, type ModelReasoningLevel } from "../../lib/chatModels";
 import { buildUserContent, requestModelRawText } from "../../lib/modelApi";
+import { withTimeContext } from "../../lib/timeContext";
 
 import { toDataUrl as buildDataUrl, cleanJsonObject } from "../../lib/json";
 import { corsHeadersFor } from "../../lib/cors";
@@ -146,6 +147,7 @@ async function callOpenCodeModel(
   uid: string,
   prompt: string,
   images: ImagePart[],
+  systemInstruction: string,
   signal?: AbortSignal,
   timeoutMs: number = spec.timeoutMs
 ): Promise<Record<string, unknown>> {
@@ -157,7 +159,7 @@ async function callOpenCodeModel(
       sessionTag: `rizzbot-quick-${uid}-${Date.now()}`,
       model: spec.model,
       effort: spec.effort,
-      system: QUICK_MODE_SI_V4_1,
+      system: systemInstruction,
       userContent: buildUserContent(prompt, images),
       signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
       responseFormatJson: true,
@@ -226,6 +228,7 @@ export async function onRequest(context: any) {
     (data?.user?.uid as string | undefined) ||
     (data?.uid as string | undefined) ||
     "anon";
+  const systemInstruction = withTimeContext(QUICK_MODE_SI_V4_1, request);
 
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
@@ -276,6 +279,7 @@ export async function onRequest(context: any) {
             uid,
             body.prompt,
             images,
+            systemInstruction,
             request.signal,
             attemptTimeoutMs
           );

@@ -1,6 +1,7 @@
 import { modelTimeoutMs } from "../../lib/chatTiming";
 import { EMBER_MODEL_ID } from "../../lib/chatModels";
 import { streamModelReply } from "../../lib/modelApi";
+import { withTimeContext } from "../../lib/timeContext";
 import { corsHeadersFor } from "../../lib/cors";
 import { telemetry } from "../../lib/telemetry";
 
@@ -111,7 +112,7 @@ export async function onRequest(context: any) {
         sessionTag: `rizzbot-stream-${uid}-${Date.now()}`,
         model: EMBER_MODEL_ID,
         effort: STREAM_EFFORT,
-        system: systemInstruction || "",
+        system: withTimeContext(systemInstruction || "", request),
         messages: messages.filter((message) => message.role !== "system"),
         tools: openAITools,
         signal: AbortSignal.any([controller.signal, request.signal]),
