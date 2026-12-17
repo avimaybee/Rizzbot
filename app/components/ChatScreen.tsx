@@ -1,3 +1,4 @@
+import { suggestsReplies } from "../utils/replyIntent";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -42,6 +43,7 @@ type UiTurn = ChatTurnWire & {
   failedMessage?: string;
   localImages?: ComposerAttachment[];
   draftStartedAt?: number;
+  previewCard?: unknown;
   pendingUpload?: ComposerAttachment[];
 };
 
@@ -517,11 +519,11 @@ function completeBubbleText(raw: string): string {
 }
 
 // Human-ish typing pause before each follow-up bubble lands (first bubble is never delayed).
-const BUBBLE_TYPING_MIN_MS = 480;
-const BUBBLE_TYPING_MAX_MS = 1500;
+const BUBBLE_TYPING_MIN_MS = 90;
+const BUBBLE_TYPING_MAX_MS = 240;
 function bubbleLandingDelayMs(text: string): number {
   const chars = text.replace(/\s+/g, " ").trim().length;
-  return Math.min(BUBBLE_TYPING_MAX_MS, Math.max(BUBBLE_TYPING_MIN_MS, 360 + chars * 12));
+  return Math.min(BUBBLE_TYPING_MAX_MS, Math.max(BUBBLE_TYPING_MIN_MS, 70 + chars * 2));
 }
 
 /** Lightweight safe inline emphasis (**bold**, *italic*) so markdown symbols don't leak raw. */
@@ -703,18 +705,18 @@ function AssistantBubbles({
   const ts = formatShortTime(createdAt);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 3, marginBottom: hasCard ? 10 : 0 }}>
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2.5, marginBottom: hasCard ? 6 : 0 }}>
       {visibleBubbles.map((chunk, i) => {
         const isFirst = i === 0;
         const isLast = i === bubbles.length - 1;
         const radius =
           bubbles.length === 1
-            ? "18px 18px 18px 5px"
+            ? "15px 15px 15px 4px"
             : isFirst
-              ? "18px 18px 18px 6px"
+              ? "15px 15px 15px 5px"
               : isLast
-                ? "6px 18px 18px 5px"
-                : "6px 18px 18px 6px";
+                ? "5px 15px 15px 4px"
+                : "5px 15px 15px 5px";
         const bubbleActions: MessageAction[] = actionsReady
           ? [
               {
@@ -740,18 +742,18 @@ function AssistantBubbles({
               actionsLabel="Message options"
               className="assistant-bubble"
               style={{
-                maxWidth: actionsReady ? "min(85%, calc(100% - 70px))" : "85%",
+                maxWidth: actionsReady ? "min(86%, calc(100% - 62px))" : "86%",
                 width: "fit-content",
                 backgroundColor: "#FDFAF5",
-                border: "1px solid rgba(26, 18, 8, 0.09)",
+                boxShadow: "0 0 0 1px rgba(26, 18, 8, 0.08)",
                 borderRadius: radius,
-                padding: "8.5px 13px",
+                padding: "7px 11px",
                 overflowWrap: "anywhere",
               }}
             >
               <p
                 ref={(el) => { bubbleTextRefs.current[i] = el; }}
-                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.46, letterSpacing: "-0.005em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0, userSelect: "text" }}
+                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, lineHeight: 1.44, letterSpacing: "-0.008em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0, userSelect: "text" }}
               >
                 {renderInlineText(chunk)}
               </p>
@@ -828,7 +830,7 @@ function AssistantBubbles({
         </motion.div>
       )}
       {actionsReady && !hasCard && ts && (
-        <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, color: "rgba(26,18,8,0.5)", marginTop: 1, marginLeft: 4 }}>
+        <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: "rgba(26,18,8,0.42)", marginTop: 1, marginLeft: 4 }}>
           {ts}
         </span>
       )}
@@ -1023,6 +1025,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setThreads((p) => p.map((th) => (th.id === tid ? { ...th, title: clean } : th)));
   }, []);
 
+  const pickerRef = useRef<HTMLInputElement>(null);
   const draftRunning = turns.some((turn) => turn.status === "drafting");
   const pendingTurnForStatus = pendingTurnId ? turns.find((turn) => turn.localKey === pendingTurnId || turn.id === pendingTurnId) : undefined;
   const pendingDisplayTextForStatus = pendingTurnForStatus ? (pendingText || pendingTurnForStatus.assistantText) : pendingText;
@@ -1432,6 +1435,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       await sendChatTurn(input, {
         ...callbacks,
         onAccepted: (id) => { if (ownsStream() && turnAbortRef.current === controller) callbacks.onAccepted?.(id); },
+        onDraftPreview: (previewCard) => {
+          if (!background || !ownsStream() || !visible()) return;
+          setTurns(previous => previous.map(t => t.localKey === localKey && t.status === "drafting" ? { ...t, previewCard } : t));
+        },
         onDraftStarted: (turn, reconnecting) => {
           if (!ownsStream()) return;
           notifyUnavailableAttachments(turn);
@@ -1450,7 +1457,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             streamedTextRef.current = "";
           }
           if (!visible()) return;
-          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, assistantText: text, status: "drafting", draftStartedAt: Date.now() } : existing));
+          setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, assistantText: text, status: "drafting", previewCard: undefined, draftStartedAt: Date.now() } : existing));
           setAnnounce("Options are generating. You can keep chatting.");
           if (input.mode === "regular") void loadThreads(null);
         },
@@ -1475,12 +1482,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           if (turn.memoryNotice) setMemoryNotice(turn.memoryNotice);
           if (visible()) {
             setTurns((previous) => previous.map((existing) => existing.localKey === localKey ? { ...existing, ...turn, assistantText: turn.assistantText || text || existing.assistantText, localKey, status: "complete", pendingUpload: undefined, failedCode: undefined, failedMessage: undefined } : existing));
-            setAnnounce("Your options are ready");
+            setAnnounce(turn.card ? "Your options are ready" : "Kai replied");
             haptics.success();
           } else {
             const tid = input.threadId || null;
             const noticeTitle = resolveThreadTitle(tid);
-            setBackgroundNotice({ threadId: tid, title: noticeTitle, text: "Your options are ready.", kind: "ready" });
+            setBackgroundNotice({ threadId: tid, title: noticeTitle, text: turn.card ? "Your options are ready." : "Kai replied.", kind: "ready" });
             setAnnounce(`${noticeTitle}: Your options are ready.`);
             haptics.success();
           }
@@ -1508,6 +1515,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     priorTurns?: UiTurn[];
     overrideTurnKey?: string;
     overrideRefine?: ChatRef;
+    retryAction?: "draft" | "refine";
     clearComposer?: boolean;
   }) => {
     if (sending || preparing || activeSendInfoRef.current || turns.some((turn) => turn.status === "pending") || loadingThread || threadError) return;
@@ -1517,6 +1525,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     const activeQuote = params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
     // Quote replies and refinements are mutually exclusive; never send both.
     const activeRefine = activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
+    const directDraft = !params && !activeQuote && !draftRunning && suggestsReplies(text, localAttachments.length, turns.length === 0);
+    const sendAction = activeRefine ? "refine" : directDraft ? "draft" : params?.retryAction;
     const clearComposer = params?.clearComposer ?? true;
 
     if (!text.trim() && localAttachments.length === 0 && preservedKeys.length === 0) return;
@@ -1569,7 +1579,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           attachments: localAttachments.map((a) => a.preview),
           localImages: localAttachments,
           ref: activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex } : undefined,
-          action: activeRefine ? "refine" : undefined,
+          action: sendAction,
           replyQuote: activeQuote || undefined,
           assistantText: "",
           status: "pending",
@@ -1602,7 +1612,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             sessionId: incognitoSession.current,
             replyQuote: activeQuote || undefined,
             ref: activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex, card: incHistory.find((turn) => turn.id === activeRefine.sourceTurnId)?.card } : undefined,
-            action: activeRefine ? "refine" : undefined,
+            action: sendAction,
           },
           {
             signal: ctrl.signal,
@@ -1658,7 +1668,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       activeSendInfoRef.current = { threadId, turnId, isIncognito: false };
 
       const refPayload = activeRefine ? { sourceTurnId: activeRefine.sourceTurnId, tone: activeRefine.tone, optionIndex: activeRefine.optionIndex, bubbleIndex: activeRefine.bubbleIndex } : undefined;
-      const actionPayload: "refine" | undefined = activeRefine ? "refine" : undefined;
+      const actionPayload = sendAction;
 
       const optimisticTurn: UiTurn = {
         id: turnId,
@@ -2133,7 +2143,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       }
     } else if (isIncognito && (turn.status === "draft_failed" || latestFailed?.localKey === turn.localKey)) {
       const priorTurns = turns.slice(0, turns.findIndex((existing) => existing.localKey === turn.localKey));
-      await executeSend({ overrideText: turn.userText, overrideTurnKey: turn.localKey, overrideRefine: turn.ref, priorTurns, clearComposer: false,
+      await executeSend({ overrideText: turn.userText, overrideTurnKey: turn.localKey, overrideRefine: turn.ref, retryAction: turn.action, priorTurns, clearComposer: false,
         overrideAttachments: turn.localImages || [],
         overrideQuote: turn.replyQuote || null });
     } else {
@@ -2262,6 +2272,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             setTurns((previous) => previous.map((turn) => (
               turn.localKey === localKey || turn.id === turnId ? { ...turn, sources } : turn
             )));
+          },
+          onDraftPreview: (previewCard) => {
+            if (!disposed) setTurns(previous => previous.map(t => t.localKey === localKey && t.status === "drafting" ? { ...t, previewCard } : t));
           },
           onDraftStarted: (draftTurn) => {
             if (disposed) return;
@@ -2414,12 +2427,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     return "New chat";
   }, [isIncognito, activeThread, threadError, loadingThread, routeThreadId, threadsLoading, threadsLoaded]);
 
-  // First visit: full intro. After that (or incognito): one short line. Never persisted.
-  const isFirstTimer = !isIncognito && threadsLoaded && !threadsLoading && !threadsError && threads.length === 0;
-  const introText = isFirstTimer
-    ? "hey, i'm kai.\n\nattach screenshots of a chat if you want a straight read, or just tell me what's going on. when you need something to send, i'll put together options you can actually use.\n\nwhat's on your mind?"
-    : "hey — attach a screenshot or tell me what's going on.";
-
   const openThreadNote = () => {
     const initial = activeThread?.context_note || "";
     setThreadNoteDraft(initial);
@@ -2452,6 +2459,22 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setThreadNoteBusy(false);
     }
   };
+
+  const handleMarkSentReply = useCallback(async (sentText: string) => {
+    const snippet = sentText.replace(/\s+/g, " ").trim().slice(0, 140);
+    if (!snippet) return;
+    toast("Saved what you sent for Kai", "success");
+    if (isIncognito || !activeThreadId) return;
+    const existing = (activeThread?.context_note || "").trim();
+    const stripped = existing.replace(/(?:^|\n)Last sent: ".*?"$/m, "").trim();
+    const nextNote = stripped ? `${stripped}\nLast sent: "${snippet}"` : `Last sent: "${snippet}"`;
+    if (nextNote.length > 500) return;
+    try {
+      const updated = await updateThreadNote(activeThreadId, nextNote);
+      setActiveThread(updated.thread);
+      setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
+    } catch { /* non-blocking */ }
+  }, [isIncognito, activeThreadId, activeThread?.context_note, toast]);
 
   const handleNewIncognito = () => {
     if (isIncognito) {
@@ -2575,36 +2598,36 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         )}
 
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
-          <header style={{ position: "relative", minHeight: 52, display: "flex", alignItems: "center", gap: 6, padding: "6px 16px", borderBottom: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <header style={{ position: "relative", height: 44, display: "flex", alignItems: "center", gap: 4, padding: "0 10px", boxShadow: "inset 0 -1px 0 rgba(26, 18, 8, 0.08)", backgroundColor: "rgba(245, 239, 230, 0.92)", backdropFilter: "blur(10px)", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {!isDesktop && (
-              <button type="button" onClick={() => setDrawerOpen(true)} aria-label="Open chats" className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#EFE6DA]" style={{ width: 42, height: 42, border: "none", background: "none", color: "#1A1208" }}>
-                <Menu size={20} />
+              <button type="button" onClick={() => setDrawerOpen(true)} aria-label="Open chats" className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#EFE6DA] active:scale-[0.94]" style={{ width: 34, height: 34, border: "none", background: "none", color: "#1A1208" }}>
+                <Menu size={18} strokeWidth={2} />
               </button>
             )}
             {isIncognito ? (
               <>
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full" style={{ backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4" }}>
-                  <Lock size={13} color="#A8401C" aria-hidden="true" />
-                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 700, color: "#1A1208" }} aria-describedby="incognito-desc">Incognito</span>
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md" style={{ backgroundColor: "#F5E8E0", boxShadow: "0 0 0 1px rgba(168,64,28,0.16)" }}>
+                  <Lock size={12} color="#A8401C" aria-hidden="true" />
+                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", letterSpacing: "-0.01em" }} aria-describedby="incognito-desc">Incognito</span>
                 </span>
                 <span className="flex-1" />
                 <span id="incognito-desc" className="sr-only">Uses saved memory. This chat won’t be saved.</span>
-                <button type="button" onClick={() => navigate("/chat")} aria-label="Close incognito chat" className="cursor-pointer transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, padding: "0 14px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
+                <button type="button" onClick={() => navigate("/chat")} aria-label="Close incognito chat" className="cursor-pointer transition-colors hover:bg-[#EFE6DA] active:scale-[0.96]" style={{ height: 30, padding: "0 10px", borderRadius: 8, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.1)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208" }}>
                   Close
                 </button>
               </>
             ) : (
               <>
-                <span className="truncate" title={title} style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>{title}</span>
+                <span className="truncate" title={title} style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, fontWeight: 600, letterSpacing: "-0.015em", color: "#1A1208", paddingLeft: isDesktop ? 4 : 2 }}>{title}</span>
                 {!isDesktop && activeThreadId && (
                   <button
                     type="button"
                     onClick={() => navigate("/chat")}
                     aria-label="New chat"
-                    className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#EFE6DA]"
-                    style={{ width: 42, height: 42, border: "none", background: "none", color: "#1A1208" }}
+                    className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#EFE6DA] active:scale-[0.94]"
+                    style={{ width: 34, height: 34, border: "none", background: "none", color: "#1A1208" }}
                   >
-                    <SquarePen size={18} />
+                    <SquarePen size={16.5} strokeWidth={1.9} />
                   </button>
                 )}
                 {activeThreadId && (
@@ -2632,23 +2655,23 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           </header>
 
           {!isIncognito && activeThread?.context_note?.trim() && (
-            <div style={{ borderBottom: "1px solid #EAE0D2", backgroundColor: "#FBF7F0", padding: "6px 16px" }}>
+            <div style={{ boxShadow: "inset 0 -1px 0 rgba(26,18,8,0.065)", backgroundColor: "#FBF7F0", padding: "4px 12px" }}>
               <button
                 type="button"
                 onClick={openThreadNote}
                 title="Edit thread note"
-                className="cursor-pointer w-full flex items-center gap-2 text-left max-w-[680px] mx-auto hover:opacity-80"
+                className="cursor-pointer w-full flex items-center gap-1.5 text-left max-w-[680px] mx-auto hover:opacity-80"
                 style={{ background: "none", border: "none", padding: 0 }}
               >
-                <NotebookPen size={13} color="#C8522A" className="shrink-0" />
-                <span className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.68)" }}>
-                  <strong style={{ fontWeight: 600, color: "#9E3B1A" }}>Note:</strong> {activeThread.context_note}
+                <NotebookPen size={12} color="#C8522A" className="shrink-0" />
+                <span className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.68)" }}>
+                  <strong style={{ fontWeight: 600, color: "#9E3B1A" }}>Context:</strong> {activeThread.context_note.replace(/\n/g, " · ")}
                 </span>
               </button>
             </div>
           )}
 
-          <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="Conversation" style={{ flex: 1, minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: isDesktop ? "18px 24px" : "14px 16px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="Conversation" style={{ flex: 1, minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: isDesktop ? "14px 20px" : "8px 12px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {threadError ? (
               <div style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid #E8E0D4", padding: 20, textAlign: "center" }}>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>{threadError}</p>
@@ -2663,20 +2686,13 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                 <div className="self-start h-16 w-64 rounded-2xl bg-[#FDFAF5] border border-[#E8E0D4] animate-pulse" />
               </div>
             ) : turns.length === 0 && !sending ? (
-              <div style={{ paddingTop: 44, paddingBottom: 24, maxWidth: 560, margin: "0 auto", width: "100%" }}>
-                {isIncognito || (threadsLoaded && !threadsLoading) ? (
-                  <>
-                    <AssistantBubbles text={introText} />
-                    {isIncognito && (
-                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)", marginTop: 10 }}>
-                        Off the record - nothing in this chat gets saved. Saved memory can still shape replies.
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <div aria-hidden="true" style={{ height: 44, width: "72%", borderRadius: 18, backgroundColor: "#EFE6DA", opacity: 0.7 }} />
-                )}
-              </div>
+              !attachments.length && !draft.trim() ? <div className="kai-welcome">
+                <h1>{isIncognito ? "Off the record" : "What’s going on?"}</h1>
+                <p>{isIncognito ? "This chat disappears when you leave. Saved memory can still shape replies." : "Send a screenshot for replies, or tell me the whole story."}</p>
+                <button type="button" onClick={() => pickerRef.current?.click()}>
+                  <ImagePlus size={18} /> Add screenshots
+                </button>
+              </div> : null
             ) : (
               <div>
                 {turnsCursor && (
@@ -2753,8 +2769,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       key={t.localKey}
                       initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                      style={{ marginBottom: 14 }}
+                      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                      style={{ marginBottom: 10 }}
                     >
                       {isEditingThis ? (
                         <motion.div
@@ -2875,26 +2891,26 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 actions={userActions}
                                 actionsLabel="Your message options"
                                 className="user-bubble"
-                                style={{ maxWidth: "calc(100% - 88px)", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", border: "1px solid rgba(200, 82, 42, 0.16)", borderRadius: "18px 18px 5px 18px", padding: t.userText || t.replyQuote ? "8.5px 13px" : "6px", overflowWrap: "anywhere" }}
+                                style={{ maxWidth: "calc(100% - 72px)", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", boxShadow: "0 0 0 1px rgba(168, 64, 28, 0.14)", borderRadius: "15px 15px 4px 15px", padding: t.userText || t.replyQuote ? "7px 11px" : "5px", overflowWrap: "anywhere" }}
                               >
                                 {t.replyQuote && (
                                   <div
-                                    className="mb-1.5 px-2.5 py-1.5 rounded-xl"
+                                    className="mb-1 px-2 py-1 rounded-lg"
                                     style={{
-                                      backgroundColor: "rgba(253, 250, 245, 0.72)",
-                                      borderLeft: "2.5px solid #C8522A",
+                                      backgroundColor: "rgba(253, 250, 245, 0.78)",
+                                      borderLeft: "2px solid #C8522A",
                                     }}
                                   >
-                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 700, color: "#9E3B1A", margin: 0 }}>
+                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 600, color: "#9E3B1A", margin: 0 }}>
                                       {t.replyQuote.author}
                                     </p>
-                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.7)", margin: 0 }}>
+                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.7)", margin: 0 }}>
                                       {t.replyQuote.text}
                                     </p>
                                   </div>
                                 )}
                                 {t.attachments.length > 0 && (
-                                  <div className="flex gap-1.5 flex-wrap" style={{ marginBottom: t.userText ? 6 : 0 }}>
+                                  <div className="flex gap-1.5 flex-wrap" style={{ marginBottom: t.userText ? 5 : 0 }}>
                                     {t.attachments.map((k, i) => (
                                       <ChatImage
                                         key={`${t.localKey}-${i}`}
@@ -2907,7 +2923,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                     ))}
                                   </div>
                                 )}
-                                {t.userText ? <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15.5, lineHeight: 1.45, color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>{t.userText}</p> : null}
+                                {t.userText ? <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, lineHeight: 1.42, letterSpacing: "-0.008em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>{t.userText}</p> : null}
                               </MessageSurface>
                             </div>
                           </div>
@@ -3038,18 +3054,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 )}
                               </motion.div>
                             )}
-                            {t.status === "drafting" && (
-                              <DraftProgress
-                                startedAt={t.draftStartedAt || (t.createdAt && Number.isFinite(Date.parse(t.createdAt)) ? Date.parse(t.createdAt) : undefined)}
-                                onCancel={() => void cancelDraft(t)}
-                                busy={draftCancelBusyKey === t.localKey}
-                                error={draftCancelError?.key === t.localKey ? draftCancelError.message : null}
-                              />
-                            )}
-                            {t.card ? (
+                            {t.card || (t.status === "drafting" && !!t.previewCard) ? (
                               <ChatReplyCard
                                 turnId={t.id}
-                                card={t.card}
+                                card={t.card || t.previewCard}
+                                preview={t.status === "drafting"}
+                                onMarkSent={(sentText) => void handleMarkSentReply(sentText)}
                                 onQuoteBubble={(q) => {
                                   applyQuoteReply(q);
                                   textareaRef.current?.focus();
@@ -3061,6 +3071,15 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 }}
                               />
                             ) : null}
+                            {t.status === "drafting" && (
+                              <DraftProgress
+                                hasPreview={!!t.previewCard}
+                                startedAt={t.draftStartedAt || (t.createdAt && Number.isFinite(Date.parse(t.createdAt)) ? Date.parse(t.createdAt) : undefined)}
+                                onCancel={() => void cancelDraft(t)}
+                                busy={draftCancelBusyKey === t.localKey}
+                                error={draftCancelError?.key === t.localKey ? draftCancelError.message : null}
+                              />
+                            )}
                             <TurnSources sources={t.sources} />
                           </div>
                         );
@@ -3205,8 +3224,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             </div>
           )}
 
-          <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "8px 24px" : "8px 16px", paddingBottom: (!isDesktop && !keyboardOpen) ? 8 : "calc(8px + env(safe-area-inset-bottom))" }}>
+          <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "6px 20px" : "4px 10px", paddingBottom: (!isDesktop && !keyboardOpen) ? 4 : "calc(6px + env(safe-area-inset-bottom))" }}>
             <ChatComposer key={composerKey}
+              pickerRef={pickerRef}
               draft={draft}
               onDraftChange={setDraft}
               attachments={attachments}
@@ -3284,32 +3304,65 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               onClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => { if (e.key === "Escape") closeThreadNote(); }}
-              style={{ width: "100%", maxWidth: 400, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}
+              style={{ width: "100%", maxWidth: 390, backgroundColor: "#FDFAF5", borderRadius: 16, padding: 16, boxShadow: "0 14px 40px rgba(26,18,8,0.2)" }}
             >
-              <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>Thread note</h3>
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.58)", marginTop: 4 }}>
-                Persistent background context just for this chat (e.g., who she is, your goal).
+              <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, letterSpacing: "-0.015em", color: "#1A1208", margin: 0 }}>Thread context</h3>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)", marginTop: 3 }}>
+                Background just for this chat — who it’s about, screenshot side corrections, or what you want.
               </p>
+              <div className="flex flex-wrap gap-1.5 mt-2.5">
+                {[
+                  "My texts are on the left",
+                  "My texts are on the right",
+                  "Snapchat: Me = me",
+                ].map((chip) => {
+                  const active = threadNoteDraft.includes(chip);
+                  return (
+                    <button
+                      key={chip}
+                      type="button"
+                      disabled={threadNoteBusy}
+                      onClick={() => {
+                        haptics.light();
+                        setThreadNoteDraft((cur) => {
+                          if (cur.includes(chip)) return cur.replace(chip, "").replace(/\s*\n\s*\n/g, "\n").trim();
+                          const next = cur.trim() ? `${cur.trim()}\n${chip}` : chip;
+                          return next.slice(0, 500);
+                        });
+                      }}
+                      className="cursor-pointer rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors"
+                      style={{
+                        border: "none",
+                        backgroundColor: active ? "#1A1208" : "#F5EFE6",
+                        color: active ? "#FDFAF5" : "rgba(26,18,8,0.72)",
+                        boxShadow: active ? "none" : "0 0 0 1px rgba(26,18,8,0.09)",
+                      }}
+                    >
+                      {chip}
+                    </button>
+                  );
+                })}
+              </div>
               <textarea
                 autoFocus
-                rows={4}
+                rows={3}
                 maxLength={500}
                 disabled={threadNoteBusy}
                 value={threadNoteDraft}
                 onChange={(e) => { setThreadNoteDraft(e.target.value); if (threadNoteError) setThreadNoteError(null); }}
-                placeholder="e.g., Met Maya on Hinge last Friday, she works nights as a nurse…"
-                style={{ width: "100%", marginTop: 12, borderRadius: 12, border: "1px solid #E8E0D4", padding: "10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", backgroundColor: "#fff", resize: "vertical" }}
+                placeholder="e.g., Maya from Hinge, met last Friday, keep it low-key…"
+                style={{ width: "100%", marginTop: 10, borderRadius: 10, border: "1px solid #E8E0D4", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", backgroundColor: "#fff", resize: "vertical" }}
               />
               {threadNoteError && (
-                <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C", marginTop: 6 }}>{threadNoteError}</p>
+                <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{threadNoteError}</p>
               )}
-              <div className="flex gap-2 mt-4">
-                <button type="button" disabled={threadNoteBusy} onClick={closeThreadNote} className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208", opacity: threadNoteBusy ? 0.5 : 1 }}>Cancel</button>
+              <div className="flex gap-2 mt-3">
+                <button type="button" disabled={threadNoteBusy} onClick={closeThreadNote} className="cursor-pointer flex-1" style={{ height: 36, borderRadius: 9, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", opacity: threadNoteBusy ? 0.5 : 1 }}>Cancel</button>
                 <button
                   type="button"
                   disabled={threadNoteBusy}
                   onClick={() => void saveThreadNote()}
-                  className="cursor-pointer flex-1" style={{ height: 44, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: threadNoteBusy ? 0.6 : 1 }}
+                  className="cursor-pointer flex-1" style={{ height: 36, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, opacity: threadNoteBusy ? 0.6 : 1 }}
                 >
                   {threadNoteBusy ? "Saving…" : "Save"}
                 </button>
@@ -3728,21 +3781,21 @@ function ThreadOverflowMenu({ onRename, onOpenNote, onDelete, currentTitle }: { 
         aria-label={open ? "Close chat options" : "Chat options"}
         aria-haspopup="menu"
         aria-expanded={open}
-        className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#EFE6DA]"
-        style={{ width: 42, height: 42, border: "none", background: "none", color: "#1A1208" }}
+        className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#EFE6DA] active:scale-[0.94]"
+        style={{ width: 34, height: 34, border: "none", background: "none", color: "#1A1208" }}
       >
-        <MoreHorizontal size={20} />
+        <MoreHorizontal size={18} />
       </button>
       {open && !renaming && !confirming && (
-        <div role="menu" style={{ position: "absolute", top: 46, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, minWidth: 165, boxShadow: "0 8px 24px rgba(26,18,8,0.12)" }}>
-          <button type="button" role="menuitem" onClick={() => { setValue(currentTitle); setRenameError(null); setRenaming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50 rounded-t-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
-            <Pencil size={15} /> Rename
+        <div role="menu" style={{ position: "absolute", top: 38, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 8px 24px rgba(26,18,8,0.14)", borderRadius: 11, minWidth: 156, padding: 4 }}>
+          <button type="button" role="menuitem" onClick={() => { setValue(currentTitle); setRenameError(null); setRenaming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/60 rounded-lg" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#1A1208" }}>
+            <Pencil size={14} /> Rename
           </button>
-          <button type="button" role="menuitem" onClick={() => { setOpen(false); onOpenNote(); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
-            <NotebookPen size={15} /> Thread note
+          <button type="button" role="menuitem" onClick={() => { setOpen(false); onOpenNote(); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/60 rounded-lg" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#1A1208" }}>
+            <NotebookPen size={14} /> Thread context
           </button>
-          <button type="button" role="menuitem" onClick={() => { setDeleteError(null); setConfirming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-b-xl" style={{ background: "none", border: "none", padding: "11px 14px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#A8401C" }}>
-            <Trash2 size={15} /> Delete
+          <button type="button" role="menuitem" onClick={() => { setDeleteError(null); setConfirming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-lg" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#A8401C" }}>
+            <Trash2 size={14} /> Delete
           </button>
         </div>
       )}
@@ -3800,7 +3853,7 @@ export function useSignOutClear() {
 void useSignOutClear;
 
 
-function DraftProgress({ startedAt, onCancel, error, busy }: { startedAt?: number; onCancel: () => void; error?: string | null; busy?: boolean }) {
+function DraftProgress({ startedAt, onCancel, error, busy, hasPreview }: { hasPreview: boolean; startedAt?: number; onCancel: () => void; error?: string | null; busy?: boolean }) {
   const fallbackStartRef = useRef(Date.now());
   const start = typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : fallbackStartRef.current;
   const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - start) / 1000)));
@@ -3811,21 +3864,23 @@ function DraftProgress({ startedAt, onCancel, error, busy }: { startedAt?: numbe
     return () => window.clearInterval(timer);
   }, [start]);
   return (
-    <div style={{ marginTop: 10, padding: "12px 14px", border: "1px solid #E8E0D4", borderRadius: 16, backgroundColor: "#FDFAF5" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+    <div style={{ marginTop: 6, padding: "7px 11px", boxShadow: "0 0 0 1px rgba(26,18,8,0.08)", borderRadius: 11, backgroundColor: "#FDFAF5" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <TypingDots label="Generating reply options" />
-        <span style={{ fontSize: 13, fontFamily: "'DM Sans', sans-serif" }}>Writing your options{elapsed >= 10 ? ` · ${elapsed}s` : "…"}</span>
+        <span style={{ fontSize: 12.5, fontFamily: "'DM Sans', sans-serif", color: "rgba(26,18,8,0.72)" }}>
+          {hasPreview ? "Writing more options" : "Writing replies"}{elapsed >= 10 ? ` · ${elapsed}s` : "…"}
+          {!hasPreview && <span style={{ color: "rgba(26,18,8,0.46)" }}> · you can keep chatting</span>}
+        </span>
         <button
           type="button"
           onClick={onCancel}
           disabled={busy}
-          style={{ marginLeft: "auto", border: "none", background: "transparent", padding: "8px 10px", cursor: busy ? "default" : "pointer", color: "#A8401C", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, opacity: busy ? 0.55 : 1 }}
+          style={{ marginLeft: "auto", border: "none", background: "transparent", padding: "4px 6px", cursor: busy ? "default" : "pointer", color: "#A8401C", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, opacity: busy ? 0.55 : 1 }}
         >
-          {busy ? "Stopping…" : "Cancel options"}
+          {busy ? "Stopping…" : "Cancel"}
         </button>
       </div>
-      {error && <p role="alert" style={{ marginTop: 6, fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C" }}>{error}</p>}
-      <p style={{ marginTop: 5, fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)" }}>You can keep chatting while these generate.</p>
+      {error && <p role="alert" style={{ marginTop: 4, fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginBottom: 0 }}>{error}</p>}
     </div>
   );
 }

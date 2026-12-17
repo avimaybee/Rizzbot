@@ -62,3 +62,40 @@ Execute `010` → `011` → `012` → `013` → `014` sequentially so every comm
 - [015 · Chat implementation](./015-rizzbot-chat-implementation.md) defines the API, data, build order, and release checks.
 - [015A · Chat UI and UX handoff](./015-chat-ui-ux-handoff.md) defines the screens, responsive layout, interactions, copy, and accessibility checks.
 - [015B · Chat system instructions](./015-chat-system-instructions.md) defines the exact prompts and what data each model call receives.
+
+## Phase 3: Trust, memory, evidence & generation controls (`017`–`022`)
+
+> **Anchor**: planned at commit `9d782d7` (2026-12-17). These plans extend the
+> live Chat implementation (durable turn runner, server-side `search_web`,
+> hybrid Ember/DeepSeek routing, timestamps, memory ledger, R2 screenshots,
+> settings). Execute in the order below so schema/API dependencies are in place
+> before UI consumers. Each plan contains its own drift check, scope, steps,
+> tests and STOP conditions.
+
+| # | Plan | Priority | Effort | Depends on | Status |
+|---|---|---|---|---|---|
+| [017](./017-turn-debug-search-diagnostics.md) | Persist per-turn debug events, structured web-search diagnostics and search retry API | P1 | M | — | PLANNED |
+| [018](./018-chat-activity-replay-ui.md) | Chat Activity sheet: replayable turn timeline, search diagnostics/retry UI and copyable debug JSON | P1 | M | 017 | PLANNED |
+| [019](./019-auditable-memory-store-timelines.md) | Auditable memory store: provenance, people, dated per-person timelines, audit log/restore and Memory UI | P1 | L | — | PLANNED |
+| [020](./020-whatsapp-instagram-import.md) | WhatsApp `.txt` and Instagram `.json` import into per-person dated memory timelines (preview/approve, no raw transcript stored) | P2 | L | 019 | PLANNED |
+| [021](./021-screenshot-evidence-pinning.md) | Screenshot evidence sidecar (OCR confidence, senders, quotes, timestamps, delivery states), pinning and flagged uncertainty UI | P1 | L | — | PLANNED |
+| [022](./022-generation-dials-fast-rewrites-sent-vibe.md) | Style dials (directness/warmth/profanity/Hinglish), fast draft & single-line rewrite actions, sent-vibe learning | P1 | L | — | PLANNED |
+
+### Recommended execution order for `017`–`022`
+
+```text
+017 (turn event persistence + search diagnostics API + retry endpoint)
+ └──► 018 (Activity sheet: replay timeline, search diagnostics, retry UI)
+
+019 (auditable memory store + people/timelines + audit UI)
+ └──► 020 (WhatsApp/Instagram import into memory timelines)
+
+021 (screenshot evidence sidecar + pinning + uncertainty UI)   [independent]
+022 (style dials + fast draft/line rewrite + sent-vibe)      [independent; 021 evidence arg optional]
+```
+
+Recommended sequence: `017` → `018` → `019` → `020` → `021` → `022`. Every
+plan is written to leave `npm run typecheck`, `bun test` and `npm run build`
+green at its own commit; `021` and `022` can run in parallel with `017`/`018`
+or `019`/`020` when file ownership does not overlap (`chatEngine.ts` is touched
+by `019`, `021`, and `022`, so merge those sequentially or coordinate edits).

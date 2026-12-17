@@ -215,14 +215,14 @@ const toDataUrl = async (file: File): Promise<string> => (await optimizeImageFil
 
 const cardStyle: CSSProperties = {
   backgroundColor: "#FDFAF5",
-  borderRadius: 16,
-  border: "1px solid rgba(26,18,8,0.09)",
-  padding: 14,
+  borderRadius: 12,
+  boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 1px 2px rgba(26,18,8,0.03)",
+  padding: "10px 12px",
 };
 
 const cardTitleStyle: CSSProperties = {
   fontFamily: "'DM Sans', sans-serif",
-  fontSize: 13,
+  fontSize: 12.5,
   fontWeight: 600,
   color: "#1A1208",
 };
@@ -230,12 +230,12 @@ const cardTitleStyle: CSSProperties = {
 const cardSubStyle: CSSProperties = {
   fontFamily: "'DM Sans', sans-serif",
   fontSize: 12,
-  lineHeight: 1.45,
-  color: "rgba(26,18,8,0.52)",
+  lineHeight: 1.4,
+  color: "#6B5E52",
 };
 
 const selectClassName =
-  "h-11 w-full min-w-0 rounded-xl border border-[#E8E0D4] bg-white px-2.5 text-[13px] text-[#1A1208] outline-none transition-all duration-200 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15";
+  "h-9 w-full min-w-0 rounded-[9px] border border-[rgba(26,18,8,0.12)] bg-white px-2 text-[12.5px] text-[#1A1208] outline-none transition-all duration-150 focus:border-[#A8401C] focus:ring-[2px] focus:ring-[#A8401C]/15";
 
 export function MyVoiceScreen() {
   const navigate = useNavigate();
@@ -914,7 +914,7 @@ export function MyVoiceScreen() {
                 )}
 
                 {dictatedText && (
-                  <p className="mt-1 text-center" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.55)" }}>
+                  <p className="mt-1 text-center" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "#6B5E52" }}>
                     "{dictatedText}"
                   </p>
                 )}
@@ -997,7 +997,7 @@ export function MyVoiceScreen() {
                       minHeight: 44,
                       border: "none",
                       background: "none",
-                      color: "rgba(26,18,8,0.55)",
+                      color: "#6B5E52",
                       fontFamily: "'DM Sans', sans-serif",
                       fontSize: 13,
                       fontWeight: 500,
@@ -1170,29 +1170,36 @@ export function MyVoiceScreen() {
   return (
     <div
       className="relative min-h-screen"
-      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(84px + env(safe-area-inset-bottom))" }}
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
     >
       <GrainOverlay />
       <div
-        className="relative z-10 px-5 max-w-[430px] mx-auto"
-        style={{ paddingTop: "max(16px, env(safe-area-inset-top))" }}
+        className="relative z-10 px-3 max-w-[440px] mx-auto"
+        style={{ paddingTop: "max(10px, env(safe-area-inset-top))" }}
       >
-        <header className="flex items-center gap-3">
+        <header className="flex items-center gap-2.5">
           <button
             type="button"
             onClick={requestBack}
             className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
-            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: 17,
+              backgroundColor: "#FDFAF5",
+              border: "none",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
+            }}
             aria-label="Back"
             title="Back"
           >
-            <ChevronLeft size={20} color="#1A1208" />
+            <ChevronLeft size={18} color="#1A1208" />
           </button>
           <div className="flex-1 min-w-0">
             <h1
               style={{
                 fontFamily: "'Cormorant Garamond', Georgia, serif",
-                fontSize: 30,
+                fontSize: 25,
                 fontWeight: 700,
                 lineHeight: 1.05,
                 color: "#1A1208",
@@ -1201,22 +1208,20 @@ export function MyVoiceScreen() {
             >
               My Voice
             </h1>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", marginTop: 1 }}>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52", marginTop: 1 }}>
               Your texting style
             </p>
           </div>
           <button
             type="button"
             onClick={requestRetake}
-            className="shrink-0 cursor-pointer fade-press"
+            className="shrink-0 cursor-pointer px-2 h-8 rounded-lg hover:bg-black/5"
             style={{
-              minHeight: 44,
-              padding: "0 4px",
               border: "none",
               background: "none",
-              color: "rgba(26,18,8,0.58)",
+              color: "#6B5E52",
               fontFamily: "'DM Sans', sans-serif",
-              fontSize: 12.5,
+              fontSize: 12,
               fontWeight: 600,
             }}
           >
@@ -1224,36 +1229,37 @@ export function MyVoiceScreen() {
           </button>
         </header>
 
-        <div
-          className="mt-4"
+        {computedProfile.aiSummary && <div
+          className="mt-3"
           style={{
             backgroundColor: "#F5E8E0",
-            borderRadius: 16,
-            padding: "16px 16px",
-            border: "1px solid rgba(200,82,42,0.1)",
+            borderRadius: 12,
+            padding: "11px 13px",
+            boxShadow: "0 0 0 1px rgba(168,64,28,0.12)",
           }}
         >
           <p
             className="text-center"
             style={{
               fontFamily: "'Cormorant Garamond', Georgia, serif",
-              fontSize: 18,
+              fontSize: 16.5,
               fontStyle: "italic",
               color: "#1A1208",
-              lineHeight: 1.5,
+              lineHeight: 1.42,
+              margin: 0,
             }}
           >
-            "{computedProfile.aiSummary || "Your voice profile is ready."}"
+            {computedProfile.aiSummary}
           </p>
           {analysisResult && typeof analysisResult.confidence === "number" && Number.isFinite(analysisResult.confidence) && (
-            <div className="mt-3 flex items-center justify-center gap-1.5">
-              <Sparkles size={13} color="#C8522A" />
-              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#A8401C" }}>
+            <div className="mt-2 flex items-center justify-center gap-1.5">
+              <Sparkles size={12} color="#A8401C" />
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, color: "#A8401C" }}>
                 AI confidence {Math.round(analysisResult.confidence)}%
               </span>
             </div>
           )}
-        </div>
+        </div>}
 
         <div className="mt-3" style={cardStyle}>
           <div className="flex items-start justify-between gap-2">
@@ -1466,7 +1472,7 @@ export function MyVoiceScreen() {
           <div className="mt-4">
             <div className="flex items-baseline justify-between gap-2 mb-2">
               <p style={{ ...cardTitleStyle, fontSize: 12.5 }}>Chat screenshots</p>
-              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.45)" }}>
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#6B5E52" }}>
                 {screenshots.length}/{MAX_SCREENSHOTS}
               </span>
             </div>
@@ -1575,24 +1581,24 @@ export function MyVoiceScreen() {
             disabled={!canAnalyze || isAnalyzing}
             style={{
               width: "100%",
-              marginTop: 12,
-              height: 46,
-              borderRadius: 100,
+              marginTop: 10,
+              height: 40,
+              borderRadius: 10,
               border: "none",
               backgroundColor: !canAnalyze ? "#E8E0D4" : "#1A1208",
               color: !canAnalyze ? "rgba(26,18,8,0.35)" : "#FFFFFF",
               fontFamily: "'DM Sans', sans-serif",
-              fontSize: 14,
+              fontSize: 13.5,
               fontWeight: 600,
               cursor: !canAnalyze || isAnalyzing ? "not-allowed" : "pointer",
               opacity: isAnalyzing ? 0.8 : 1,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              gap: 8,
+              gap: 7,
             }}
           >
-            {isAnalyzing && <Loader2 size={16} color="#FFFFFF" className="animate-spin" />}
+            {isAnalyzing && <Loader2 size={15} color="#FFFFFF" className="animate-spin" />}
             {isAnalyzing ? "Analyzing your texts…" : "Analyze my real texts"}
           </button>
           {isAnalyzing && (
@@ -1603,12 +1609,12 @@ export function MyVoiceScreen() {
               style={{
                 width: "100%",
                 marginTop: 4,
-                minHeight: 44,
+                height: 36,
                 border: "none",
                 background: "none",
-                color: "rgba(26,18,8,0.55)",
+                color: "#6B5E52",
                 fontFamily: "'DM Sans', sans-serif",
-                fontSize: 13,
+                fontSize: 12.5,
                 fontWeight: 500,
               }}
             >
@@ -1618,28 +1624,29 @@ export function MyVoiceScreen() {
         </div>
 
         <div
-          className="mt-4 flex items-center justify-between gap-3"
+          className="mt-3 flex items-center justify-between gap-2.5"
           style={{
             backgroundColor: "#FDFAF5",
-            borderRadius: 16,
-            border: "1px solid rgba(26,18,8,0.09)",
-            padding: "8px 8px 8px 14px",
+            borderRadius: 12,
+            boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 1px 2px rgba(26,18,8,0.03)",
+            padding: "7px 8px 7px 12px",
           }}
         >
           <div className="min-w-0">
             <p
               style={{
                 fontFamily: "'DM Sans', sans-serif",
-                fontSize: 12.5,
+                fontSize: 12,
                 fontWeight: 600,
                 color: hasUnsavedWork ? "#A8401C" : "rgba(26,18,8,0.5)",
                 lineHeight: 1.35,
+                margin: 0,
               }}
             >
               {saveStatus}
             </p>
             {saveHint && (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.48)", lineHeight: 1.35, marginTop: 1 }}>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B5E52", lineHeight: 1.35, marginTop: 1 }}>
                 {saveHint}
               </p>
             )}
@@ -1648,16 +1655,16 @@ export function MyVoiceScreen() {
             type="button"
             onClick={() => void handleSave()}
             disabled={saving || !hasUnsavedEdits}
-            className="shrink-0 fade-press"
+            className="shrink-0 active:scale-[0.98]"
             style={{
-              minHeight: 44,
-              padding: "0 22px",
-              borderRadius: 100,
+              height: 36,
+              padding: "0 18px",
+              borderRadius: 10,
               border: "none",
-              backgroundColor: hasUnsavedEdits ? "#C8522A" : "#E8E0D4",
+              backgroundColor: hasUnsavedEdits ? "#A8401C" : "#E8E0D4",
               color: hasUnsavedEdits ? "#FFFFFF" : "rgba(26,18,8,0.35)",
               fontFamily: "'DM Sans', sans-serif",
-              fontSize: 14,
+              fontSize: 13.5,
               fontWeight: 600,
               cursor: saving ? "default" : hasUnsavedEdits ? "pointer" : "not-allowed",
               opacity: saving ? 0.75 : 1,
@@ -1744,7 +1751,7 @@ export function MyVoiceScreen() {
                 >
                   <ChevronLeft size={18} />
                 </button>
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#6B5E52" }}>
                   Screenshot {previewShot + 1} of {screenshots.length}
                 </span>
                 <button

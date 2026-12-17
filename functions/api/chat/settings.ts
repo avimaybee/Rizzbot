@@ -27,17 +27,19 @@ function sanitizeSettings(row: any): AppSettingsWire {
   };
 }
 
+async function readSettings(db: any, uid: string): Promise<AppSettingsWire> {
+  const row = await db
+    .prepare(`SELECT vibe, auto_learn_voice, auto_save_memory, haptics_enabled FROM user_settings WHERE uid=?`)
+    .bind(uid)
+    .first();
+  return row ? sanitizeSettings(row) : DEFAULT_SETTINGS;
+}
+
+// A missing row is a new user. A failed read is not permission to learn.
 export async function loadUserSettings(db: any, uid: string): Promise<AppSettingsWire> {
-  if (!db || !uid) return DEFAULT_SETTINGS;
-  try {
-    const row = await db
-      .prepare(`SELECT vibe, auto_learn_voice, auto_save_memory, haptics_enabled FROM user_settings WHERE uid=?`)
-      .bind(uid)
-      .first();
-    return row ? sanitizeSettings(row) : DEFAULT_SETTINGS;
-  } catch {
-    return DEFAULT_SETTINGS;
-  }
+  const unavailable = { ...DEFAULT_SETTINGS, autoLearnVoice: false, autoSaveMemory: false };
+  if (!db || !uid) return unavailable;
+  return readSettings(db, uid).catch(() => unavailable);
 }
 
 async function loadSettingsStats(db: any, uid: string): Promise<{ memoryCount: number; memoryCap: number; threadCount: number }> {
@@ -70,8 +72,8 @@ export async function onRequest(context: any) {
   await ensureChatSchema(db);
 
   if (request.method === "GET") {
-    const settings = await loadUserSettings(db, uid);
-    const stats = await loadSettingsStats(db, uid);
+    const [settings, stats] = await Promise.all([readSettings(db, uid).catch(() => null), loadSettingsStats(db, uid)]);
+    if (!settings) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
     return new Response(JSON.stringify({ ...settings, ...stats }), {
       status: 200,
       headers: cors,
@@ -83,7 +85,8 @@ export async function onRequest(context: any) {
     try { body = await request.json(); } catch {
       return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
     }
-    const cur = await loadUserSettings(db, uid);
+    // On conflict the SQL preserves every unspecified column.
+    const cur = DEFAULT_SETTINGS;
     const next: AppSettingsWire = {
       vibe: body?.vibe === "balanced" || body?.vibe === "gentle" || body?.vibe === "unfiltered" ? body.vibe : cur.vibe,
       autoLearnVoice: typeof body?.autoLearnVoice === "boolean" ? body.autoLearnVoice : cur.autoLearnVoice,
@@ -108,8 +111,9 @@ export async function onRequest(context: any) {
         typeof body?.autoSaveMemory === "boolean" ? 1 : 0,
         typeof body?.hapticsEnabled === "boolean" ? 1 : 0)
       .run();
-    const stats = await loadSettingsStats(db, uid);
-    return new Response(JSON.stringify({ ...await loadUserSettings(db, uid), ...stats }), { status: 200, headers: cors });
+    const [settings, stats] = await Promise.all([readSettings(db, uid).catch(() => null), loadSettingsStats(db, uid)]);
+    if (!settings) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
+    return new Response(JSON.stringify({ ...settings, ...stats }), { status: 200, headers: cors });
   }
 
   if (request.method === "DELETE") {

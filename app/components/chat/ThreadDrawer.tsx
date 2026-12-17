@@ -209,20 +209,20 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
               display: "flex", flexDirection: "column",
             }}
           >
-            <div className="flex items-center justify-between gap-2" style={{ padding: "calc(10px + env(safe-area-inset-top, 0px)) 12px 6px 16px" }}>
-              <h2 style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 28, fontWeight: 700, fontStyle: "italic", color: "#1A1208", lineHeight: 1.1 }}>
+            <div className="flex items-center justify-between gap-2" style={{ padding: "calc(8px + env(safe-area-inset-top, 0px)) 10px 6px 14px" }}>
+              <h2 style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 24, fontWeight: 700, fontStyle: "italic", color: "#1A1208", lineHeight: 1.05, letterSpacing: "-0.02em" }}>
                 Chats
               </h2>
-              <button ref={closeBtnRef} type="button" onClick={props.onClose} aria-label="Close chats" className="cursor-pointer flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/70" style={{ width: 44, height: 44, border: "none", background: "none", color: "rgba(26,18,8,0.6)" }}>
-                <X size={19} />
+              <button ref={closeBtnRef} type="button" onClick={props.onClose} aria-label="Close chats" className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#F5E8E0]/70 active:scale-[0.94]" style={{ width: 34, height: 34, border: "none", background: "none", color: "rgba(26,18,8,0.6)" }}>
+                <X size={17} />
               </button>
             </div>
-            <div style={{ padding: "0 12px 8px" }} className="flex flex-col gap-1.5">
-              <button type="button" onClick={props.onNewChat} className="cursor-pointer flex items-center gap-2 w-full text-left rounded-xl transition-colors hover:bg-[#2A2015]" style={{ height: 44, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, padding: "0 13px" }}>
-                <MessageSquarePlus size={17} /> New chat
+            <div style={{ padding: "0 10px 8px" }} className="grid grid-cols-2 gap-1.5">
+              <button type="button" onClick={props.onNewChat} className="cursor-pointer flex items-center justify-center gap-1.5 rounded-[9px] transition-all hover:bg-[#2A2015] active:scale-[0.98]" style={{ height: 34, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, padding: "0 10px" }}>
+                <MessageSquarePlus size={14} /> New chat
               </button>
-              <button type="button" onClick={props.onNewIncognito} className="cursor-pointer flex items-center gap-2 w-full text-left rounded-xl transition-colors hover:bg-[#F5E8E0]/50" style={{ height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", color: "#1A1208", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, padding: "0 13px" }}>
-                <Lock size={15} color="#C8522A" /> {isIncognito ? "New incognito chat" : "Incognito chat"}
+              <button type="button" onClick={props.onNewIncognito} className="cursor-pointer flex items-center justify-center gap-1.5 rounded-[9px] transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.98]" style={{ height: 34, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.1)", background: "transparent", color: "#1A1208", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, padding: "0 10px" }}>
+                <Lock size={13} color="#C8522A" /> {isIncognito ? "New private" : "Incognito"}
               </button>
             </div>
 
@@ -234,20 +234,20 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: 600, color: "#1A1208", lineHeight: 1.4, margin: 0 }}>
                   Saved chats are hidden in incognito.
                 </p>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.55)", lineHeight: 1.45, marginTop: 4 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#6B5E52", lineHeight: 1.45, marginTop: 4 }}>
                   This chat won’t be saved.
                 </p>
               </div>
             ) : (
               <>
-                <div style={{ padding: "0 12px 8px" }}>
-                  <div className="relative flex items-center gap-2 h-11 rounded-xl border border-[#E8E0D4] bg-[#FBF7F0] px-3 transition-all focus-within:border-[#C8522A] focus-within:bg-[#FDFAF5] focus-within:ring-[3px] focus-within:ring-[#C8522A]/20">
-                    <Search size={15} strokeWidth={1.8} color="rgba(26,18,8,0.42)" className="shrink-0" />
+                <div style={{ padding: "0 10px 6px" }}>
+                  <div className="relative flex items-center gap-2 h-9 rounded-[9px] bg-[#F5EFE6] px-2.5 transition-all focus-within:bg-[#FFFFFF]" style={{ boxShadow: "0 0 0 1px rgba(26,18,8,0.08)" }}>
+                    <Search size={14} strokeWidth={1.8} color="rgba(26,18,8,0.42)" className="shrink-0" />
                     <input
                       type="search"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search loaded chats…"
+                      placeholder="Search chats…"
                       aria-label="Search loaded chats"
                       className="flex-1 min-w-0 h-full bg-transparent outline-none text-[13px] text-[#1A1208] placeholder:text-[#7D6F61] [&::-webkit-search-cancel-button]:hidden"
                       style={{ fontFamily: "'DM Sans', sans-serif", border: "none" }}
@@ -257,10 +257,10 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
                         type="button"
                         onClick={() => setSearchQuery("")}
                         aria-label="Clear search"
-                        className="cursor-pointer shrink-0 flex items-center justify-center rounded-full transition-colors hover:bg-black/5"
-                        style={{ width: 28, height: 28, marginRight: -6, border: "none", background: "none", color: "rgba(26,18,8,0.5)", padding: 0 }}
+                        className="cursor-pointer shrink-0 flex items-center justify-center rounded-md transition-colors hover:bg-black/5"
+                        style={{ width: 24, height: 24, marginRight: -4, border: "none", background: "none", color: "#6B5E52", padding: 0 }}
                       >
-                        <X size={14} />
+                        <X size={13} />
                       </button>
                     )}
                   </div>
@@ -278,7 +278,7 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
                     </button>
                   )}
                   {props.loading && props.threads.length === 0 ? (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px 8px" }}>Loading chats…</p>
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#6B5E52", padding: "8px 8px" }}>Loading chats…</p>
                   ) : props.error && props.threads.length === 0 ? (
                     <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px 8px" }}>
                       <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#A8401C" }}>{props.error}</span>
@@ -289,22 +289,22 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
                       )}
                     </div>
                   ) : filtered.length === 0 ? (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px 8px" }}>
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#6B5E52", padding: "8px 8px" }}>
                       {q ? (props.hasMore ? "No matches in loaded chats yet." : "No matching chats") : "No saved chats yet"}
                     </p>
                   ) : filtered.map((t) => (
                     <div key={t.id}>
-                      <div className="transition-colors hover:bg-[#F5E8E0]/60" style={{ display: "flex", alignItems: "center", gap: 2, borderRadius: 12, backgroundColor: props.activeId === t.id ? "#F5E8E0" : "transparent", opacity: props.deletingId === t.id ? 0.6 : 1 }}>
+                      <div className="transition-colors hover:bg-[#F5E8E0]/60" style={{ display: "flex", alignItems: "center", gap: 2, borderRadius: 9, backgroundColor: props.activeId === t.id ? "#F5E8E0" : "transparent", opacity: props.deletingId === t.id ? 0.6 : 1 }}>
                         <button
                           type="button"
                           onClick={() => { setMenu(null); props.onOpenThread(t.id); }}
                           aria-label={`Open chat ${t.title}`}
                           className="cursor-pointer flex-1 text-left"
-                          style={{ background: "none", border: "none", padding: "10px 4px 10px 12px", minWidth: 0 }}
+                          style={{ background: "none", border: "none", padding: "7px 4px 7px 10px", minWidth: 0 }}
                         >
-                          <span className="block truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208", lineHeight: 1.3 }}>{t.title}</span>
-                          <span className="flex items-center gap-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.45)", marginTop: 2, lineHeight: 1.2 }}>
-                            <Clock size={11} /> {timeAgo(t.updated_at)}
+                          <span className="block truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: props.activeId === t.id ? 600 : 500, color: "#1A1208", lineHeight: 1.28, letterSpacing: "-0.01em" }}>{t.title}</span>
+                          <span className="flex items-center gap-1" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, color: "rgba(26,18,8,0.48)", marginTop: 1.5, lineHeight: 1.2 }}>
+                            <Clock size={10} /> {timeAgo(t.updated_at)}
                           </span>
                         </button>
                         <button
@@ -314,10 +314,10 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
                           aria-haspopup="menu"
                           aria-expanded={menu?.id === t.id}
                           aria-controls={menu?.id === t.id ? menuId : undefined}
-                          className="cursor-pointer flex items-center justify-center shrink-0 rounded-lg transition-colors hover:bg-black/5"
-                          style={{ width: 40, height: 40, marginRight: 2, border: "none", background: menu?.id === t.id ? "rgba(26,18,8,0.05)" : "none", color: "rgba(26,18,8,0.5)" }}
+                          className="cursor-pointer flex items-center justify-center shrink-0 rounded-md transition-colors hover:bg-black/5"
+                          style={{ width: 32, height: 32, marginRight: 2, border: "none", background: menu?.id === t.id ? "rgba(26,18,8,0.06)" : "none", color: "#6B5E52" }}
                         >
-                          <MoreHorizontal size={18} />
+                          <MoreHorizontal size={16} />
                         </button>
                       </div>
                     </div>
@@ -341,11 +341,11 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
               </>
             )}
 
-            <div style={{ borderTop: "1px solid #E8E0D4", padding: "10px 10px calc(10px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px))" }}>
-              <div className="grid grid-cols-2 gap-1.5">
+            <div style={{ borderTop: "1px solid rgba(26,18,8,0.08)", padding: "8px 8px calc(8px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px))" }}>
+              <div className="grid grid-cols-2 gap-1">
                 {FOOTER_LINKS.map(({ label, to, Icon }) => (
-                  <button key={to} type="button" onClick={() => navigate(to)} className="cursor-pointer flex items-center gap-2 text-left rounded-xl transition-colors hover:bg-[#F5E8E0]/60" style={{ height: 44, border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: 500, color: "rgba(26,18,8,0.78)", padding: "0 10px", minWidth: 0 }}>
-                    <Icon size={16} strokeWidth={1.9} color="#C8522A" className="shrink-0" />
+                  <button key={to} type="button" onClick={() => navigate(to)} className="cursor-pointer flex items-center gap-2 text-left rounded-lg transition-colors hover:bg-[#F5E8E0]/60 active:scale-[0.98]" style={{ height: 34, border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.78)", padding: "0 9px", minWidth: 0 }}>
+                    <Icon size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />
                     <span className="truncate">{label}</span>
                   </button>
                 ))}
@@ -398,7 +398,7 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
             <div style={{ position: "fixed", inset: 0, zIndex: 80, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: "20px 20px calc(20px + env(safe-area-inset-bottom, 0px))" }} onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }}>
               <div role="dialog" aria-modal="true" aria-label="Rename chat" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 380, maxHeight: "calc(100dvh - 40px)", overflowY: "auto", backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20, boxShadow: "0 18px 48px rgba(26,18,8,0.22)" }}>
                 <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 17, fontWeight: 700, color: "#1A1208", margin: 0 }}>Rename chat</h3>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)", marginTop: 4 }}>Give this conversation a short, recognizable title.</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#6B5E52", marginTop: 4 }}>Give this conversation a short, recognizable title.</p>
                 <label htmlFor="rename-input" className="sr-only">Chat title</label>
                 <input
                   id="rename-input" autoFocus value={renaming.title} disabled={renameBusy} maxLength={56}

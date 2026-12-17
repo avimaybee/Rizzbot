@@ -5,12 +5,10 @@ import { motion, useReducedMotion } from "motion/react";
 import {
   Camera,
   ChevronLeft,
-  ChevronRight,
   Clock,
   Mic,
   Pencil,
   Square,
-  Tag,
   X,
 } from "lucide-react";
 import { TabBar } from "./TabBar";
@@ -670,7 +668,7 @@ export function QuickModeScreen() {
     haptics.light();
   };
 
-  const situationFade = useScrollFade();
+
   const toneFade = useScrollFade();
   const personaFade = useScrollFade();
   const screenshotsFade = useScrollFade();
@@ -915,8 +913,8 @@ export function QuickModeScreen() {
   const dictationErrorText = dictationError || recorderError;
   const analyzeBarBottom =
     keyboardInset > 0
-      ? `calc(${keyboardInset}px + 8px)`
-      : "calc(76px + env(safe-area-inset-bottom, 0px))";
+      ? `calc(${keyboardInset}px + 6px)`
+      : "calc(54px + env(safe-area-inset-bottom, 0px))";
   const isAndroid = typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
   const isCoarsePointer =
     typeof window !== "undefined" &&
@@ -925,48 +923,72 @@ export function QuickModeScreen() {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 15 }}
+      initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0 }}
-      transition={{ duration: 0.3, ease: "easeOut" }}
-      className="relative min-h-screen pb-[72px]"
+      transition={{ duration: 0.22, ease: "easeOut" }}
+      className="relative min-h-screen pb-[64px]"
       style={{ backgroundColor: "#F5EFE6" }}
     >
       <GrainOverlay />
-      <div className="relative z-10 max-w-[430px] mx-auto">
-        <div className="flex items-center justify-between px-5 pt-4 pb-2 relative">
-          <button onClick={() => navigate("/chat")} className="cursor-pointer flex items-center justify-center fade-press relative z-10" style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}>
-            <ChevronLeft size={22} strokeWidth={1.8} color="#1A1208" />
+      <div className="relative z-10 max-w-[440px] mx-auto">
+        <div
+          className="flex items-center justify-between px-3 relative"
+          style={{ height: 44, paddingTop: "env(safe-area-inset-top, 0px)" }}
+        >
+          <button
+            aria-label="Back to chat"
+            onClick={() => navigate("/chat")}
+            className="cursor-pointer flex items-center justify-center transition-transform active:scale-95 relative z-10"
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: 17,
+              backgroundColor: "#FDFAF5",
+              border: "none",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
+            }}
+          >
+            <ChevronLeft size={18} strokeWidth={2} color="#1A1208" />
           </button>
-          <p className="absolute left-1/2 -translate-x-1/2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 600, color: "#1A1208", paddingBottom: 2 }}>
+          <p
+            className="absolute left-1/2 -translate-x-1/2"
+            style={{
+              fontFamily: "'DM Sans', sans-serif",
+              fontSize: 14.5,
+              fontWeight: 600,
+              letterSpacing: "-0.015em",
+              color: "#1A1208",
+            }}
+          >
             Quick Mode
           </p>
-          <div className="relative z-10 flex items-center justify-end gap-2" style={{ minWidth: 96 }}>
+          <div className="relative z-10 flex items-center justify-end gap-1" style={{ minWidth: 84 }}>
             {showResults && (
               <>
                 <button
                   onClick={() => setConfirmAction("edit")}
-                  className="cursor-pointer flex items-center gap-1"
+                  className="cursor-pointer inline-flex items-center gap-1 px-2 h-8 rounded-lg hover:bg-black/5"
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13,
+                    fontSize: 12.5,
                     fontWeight: 500,
-                    color: "rgba(26,18,8,0.55)",
+                    color: "#6B5E52",
                     background: "none",
                     border: "none",
                   }}
                 >
-                  <Pencil size={13} strokeWidth={2} />
+                  <Pencil size={12} strokeWidth={2} />
                   Edit
                 </button>
                 <button
                   onClick={() => setConfirmAction("redo")}
-                  className="cursor-pointer"
+                  className="cursor-pointer px-2 h-8 rounded-lg hover:bg-[#F5E8E0]"
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 14,
-                    fontWeight: 500,
-                    color: "#C8522A",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    color: "#A8401C",
                     background: "none",
                     border: "none",
                   }}
@@ -979,19 +1001,38 @@ export function QuickModeScreen() {
         </div>
 
         {!showResults && !isLoading ? (
-          <div className="px-5 pb-[140px]">
-            <div className="mt-4">
-              <h2 style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 30, fontWeight: 700, fontStyle: "italic", color: "#1A1208", lineHeight: 1.2 }}>
-                Drop their message.
+          <div className="px-3 pb-6">
+            <div className="mt-1.5 flex items-baseline justify-between gap-2">
+              <h2
+                style={{
+                  fontFamily: "'Cormorant Garamond', Georgia, serif",
+                  fontSize: 25,
+                  fontWeight: 700,
+                  fontStyle: "italic",
+                  letterSpacing: "-0.02em",
+                  color: "#1A1208",
+                  lineHeight: 1.1,
+                  margin: 0,
+                }}
+              >
+                What did they say?
               </h2>
               {result && (
                 <button
                   type="button"
                   onClick={() => setShowResults(true)}
-                  className="mt-1.5 cursor-pointer inline-flex items-center gap-1 fade-press"
-                  style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#C8522A", background: "none", border: "none", padding: 0 }}
+                  className="cursor-pointer inline-flex items-center gap-0.5 shrink-0"
+                  style={{
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    color: "#A8401C",
+                    background: "none",
+                    border: "none",
+                    padding: "4px 2px",
+                  }}
                 >
-                  <ChevronLeft size={14} strokeWidth={2} /> Back to results
+                  <ChevronLeft size={13} strokeWidth={2.2} /> Results
                 </button>
               )}
             </div>
@@ -999,10 +1040,14 @@ export function QuickModeScreen() {
             {analysisError && (
               <div
                 role="alert"
-                className="mt-3 flex items-center gap-3 px-4 py-3"
-                style={{ backgroundColor: "#F5E8E0", borderRadius: 14 }}
+                className="mt-2.5 flex items-center gap-2.5 px-3 py-2"
+                style={{
+                  backgroundColor: "#F5E8E0",
+                  borderRadius: 11,
+                  boxShadow: "0 0 0 1px rgba(168,64,28,0.18)",
+                }}
               >
-                <p className="flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#A8401C", lineHeight: 1.45 }}>
+                <p className="flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C", lineHeight: 1.4, margin: 0 }}>
                   {analysisError}
                 </p>
                 <button
@@ -1010,14 +1055,14 @@ export function QuickModeScreen() {
                   onClick={() => void handleAnalyze()}
                   className="shrink-0 cursor-pointer"
                   style={{
-                    minHeight: 44,
-                    padding: "0 14px",
-                    borderRadius: 22,
-                    border: "1px solid #D8A08C",
+                    height: 30,
+                    padding: "0 11px",
+                    borderRadius: 8,
+                    border: "1px solid rgba(168,64,28,0.28)",
                     backgroundColor: "#FDFAF5",
                     color: "#A8401C",
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13,
+                    fontSize: 12,
                     fontWeight: 600,
                   }}
                 >
@@ -1044,46 +1089,53 @@ export function QuickModeScreen() {
                 if (screenshots.length >= MAX_QUICK_SCREENSHOTS || processingImages) return;
                 fileInputRef.current?.click();
               }}
-              className={`mt-5 w-full flex flex-col items-center justify-center ${
+              className={`mt-2.5 w-full flex items-center gap-2.5 px-3.5 text-left transition-transform ${
                 screenshots.length >= MAX_QUICK_SCREENSHOTS || processingImages
                   ? "cursor-not-allowed opacity-70"
-                  : "cursor-pointer hover-scale fade-press"
+                  : "cursor-pointer active:scale-[0.99]"
               }`}
               style={{
-                height: 140,
-                border: "2px dashed #B8AFA6",
+                height: screenshots.length ? 42 : 50,
+                border: "1px dashed rgba(26,18,8,0.22)",
                 backgroundColor: "#FDFAF5",
-                borderRadius: 20,
-                boxShadow: "inset 0 2px 8px rgba(26,18,8,0.03)",
+                borderRadius: 12,
               }}
             >
-              <Camera size={26} strokeWidth={1.8} color="#C8522A" />
-              <p className="mt-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>
-                {processingImages
-                  ? "Processing screenshots…"
-                  : screenshots.length >= MAX_QUICK_SCREENSHOTS
-                  ? `${screenshots.length}/${MAX_QUICK_SCREENSHOTS} screenshots attached`
-                  : screenshots.length > 0
-                  ? `${screenshots.length} screenshot(s) attached`
-                  : "Upload screenshot(s)"}
-              </p>
-              <p className="mt-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>
-                {processingImages
-                  ? "Reading images…"
-                  : screenshots.length >= MAX_QUICK_SCREENSHOTS
-                  ? "Remove one to add another"
-                  : screenshots.length > 0
-                  ? "Tap to add more"
-                  : isCoarsePointer
-                  ? "1–10 images supported • tap to pick from photos"
-                  : "1–10 images supported • paste works too"}
-              </p>
+              <span
+                className="flex items-center justify-center shrink-0"
+                style={{ width: 30, height: 30, borderRadius: 8, backgroundColor: "#F5E8E0" }}
+              >
+                <Camera size={16} strokeWidth={1.9} color="#A8401C" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: 600, color: "#1A1208", lineHeight: 1.25 }}>
+                  {processingImages
+                    ? "Processing screenshots…"
+                    : screenshots.length >= MAX_QUICK_SCREENSHOTS
+                    ? `${screenshots.length}/${MAX_QUICK_SCREENSHOTS} screenshots attached`
+                    : screenshots.length > 0
+                    ? `${screenshots.length} screenshot${screenshots.length === 1 ? "" : "s"} attached`
+                    : "Add screenshots"}
+                </span>
+                {!screenshots.length && (
+                  <span className="block truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", lineHeight: 1.25 }}>
+                    {processingImages
+                      ? "Reading images…"
+                      : isCoarsePointer
+                      ? "Choose up to 10 from your photos"
+                      : "Choose or paste up to 10 images"}
+                  </span>
+                )}
+              </span>
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#6B5E52", flexShrink: 0 }}>
+                {screenshots.length > 0 ? `${screenshots.length}/${MAX_QUICK_SCREENSHOTS}` : "+"}
+              </span>
             </button>
 
             {screenshots.length > 0 && (
               <div
                 ref={screenshotsFade.ref}
-                className="flex gap-3 w-full -mt-1 pt-5 pl-1 pr-5 overflow-x-auto pb-4 no-scrollbar"
+                className="flex gap-2 w-full pt-2.5 pl-0.5 pr-4 overflow-x-auto pb-1 no-scrollbar"
                 style={screenshotsFade.style}
               >
                 {screenshots.map((src, i) => (
@@ -1094,43 +1146,42 @@ export function QuickModeScreen() {
                       loading="lazy"
                       decoding="async"
                       style={{
-                        width: 120,
-                        height: 160,
-                        borderRadius: 20,
+                        width: 72,
+                        height: 96,
+                        borderRadius: 10,
                         objectFit: "cover",
-                        border: "1px solid #E8E0D4",
-                        boxShadow: "0 4px 12px rgba(26, 18, 8, 0.08)"
+                        boxShadow: "0 0 0 1px rgba(26,18,8,0.1), 0 2px 6px rgba(26,18,8,0.06)",
                       }}
                     />
                     <button
                       type="button"
                       onClick={() => setScreenshots((prev) => prev.filter((_, idx) => idx !== i))}
                       aria-label={`Remove screenshot ${i + 1}`}
-                      className="absolute flex items-center justify-center cursor-pointer fade-press"
+                      className="absolute flex items-start justify-end cursor-pointer"
                       style={{
-                        top: -18,
-                        right: -18,
-                        width: 44,
-                        height: 44,
-                        borderRadius: 22,
+                        top: -6,
+                        right: -6,
+                        width: 28,
+                        height: 28,
                         background: "none",
                         border: "none",
                         padding: 0,
-                        zIndex: 20
+                        zIndex: 20,
                       }}
                     >
                       <span
                         aria-hidden="true"
-                        className="flex items-center justify-center shadow-lg"
+                        className="flex items-center justify-center"
                         style={{
-                          width: 28,
-                          height: 28,
+                          width: 20,
+                          height: 20,
                           borderRadius: "50%",
-                          backgroundColor: "#C8522A",
-                          border: "2px solid #FDFAF5",
+                          backgroundColor: "#1A1208",
+                          border: "1.5px solid #F5EFE6",
+                          boxShadow: "0 1px 3px rgba(0,0,0,0.2)",
                         }}
                       >
-                        <X size={14} strokeWidth={2.5} color="#FFFFFF" />
+                        <X size={11} strokeWidth={2.5} color="#FFFFFF" />
                       </span>
                     </button>
                   </div>
@@ -1138,17 +1189,35 @@ export function QuickModeScreen() {
               </div>
             )}
 
-            <div className="flex items-center gap-3 mt-4">
-              <div className="flex-1" style={{ height: 1, backgroundColor: '#E8E0D4' }} />
-              <span className="shrink-0 text-center" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, letterSpacing: '0.15em', color: 'rgba(26,18,8,0.55)', textTransform: 'uppercase' }}>
-                OR TYPE IT OUT
-              </span>
-              <div className="flex-1" style={{ height: 1, backgroundColor: '#E8E0D4' }} />
-            </div>
-
-            <div className="mt-4 relative">
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label htmlFor="quick-their-message" className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>Their message / context</label>
+            <div className="mt-2.5 relative">
+              <label
+                htmlFor="quick-their-message"
+                className="block mb-1 px-0.5"
+                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#56483C" }}
+              >
+                {screenshots.length ? "Extra context (optional)" : "Or paste their message"}
+              </label>
+              <div className="relative">
+                <textarea
+                  id="quick-their-message"
+                  ref={theirMessageRef}
+                  value={theirMessage}
+                  onFocus={() => {
+                    lastFocusedFieldRef.current = "theirMessage";
+                  }}
+                  onChange={(e) => {
+                    setTheirMessage(e.target.value);
+                    resizeQuickTextarea(e.currentTarget);
+                  }}
+                  placeholder={screenshots.length ? "Anything missing from the chat?" : "What they sent or what happened…"}
+                  className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[12px] py-2.5 pl-3 pr-11 text-[14.5px] leading-[1.42] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.38)] transition-[box-shadow] duration-150 focus:shadow-[0_0_0_1.5px_rgba(168,64,28,0.45)]"
+                  style={{
+                    minHeight: 72,
+                    maxHeight: MAX_TEXTAREA_HEIGHT,
+                    fontFamily: "'DM Sans', sans-serif",
+                    boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 1px 2px rgba(26,18,8,0.03)",
+                  }}
+                />
                 <button
                   type="button"
                   onClick={() => void handleMicPress("theirMessage")}
@@ -1161,64 +1230,45 @@ export function QuickModeScreen() {
                       : "Dictate their message"
                   }
                   aria-pressed={dictationRecording && dictationTarget === "theirMessage"}
-                  className="cursor-pointer shrink-0 flex items-center justify-center transition-colors fade-press"
+                  className="cursor-pointer absolute right-1.5 bottom-2 flex items-center justify-center transition-colors active:scale-95"
                   style={{
-                    width: 44,
-                    height: 44,
-                    borderRadius: 22,
-                    border: dictationRecording && dictationTarget === "theirMessage" ? "1px solid #C8522A" : "1px solid #E8E0D4",
-                    backgroundColor: dictationRecording && dictationTarget === "theirMessage" ? "#F5E8E0" : "#FDFAF5",
-                    color: dictationRecording && dictationTarget === "theirMessage" ? "#C8522A" : "rgba(26,18,8,0.55)",
+                    width: 32,
+                    height: 32,
+                    borderRadius: 9,
+                    border: "none",
+                    backgroundColor: dictationRecording && dictationTarget === "theirMessage" ? "#F5E8E0" : "transparent",
+                    color: dictationRecording && dictationTarget === "theirMessage" ? "#A8401C" : "rgba(26,18,8,0.48)",
                     opacity: dictationBusy && dictationTarget !== "theirMessage" ? 0.35 : 1,
                   }}
                 >
                   {dictationRecording && dictationTarget === "theirMessage" ? (
-                    <Square size={14} fill="#C8522A" color="#C8522A" />
+                    <Square size={12} fill="#A8401C" color="#A8401C" />
                   ) : dictationTranscribing && dictationTarget === "theirMessage" ? (
-                    <span className="w-4 h-4 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                    <span className="w-3.5 h-3.5 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
                   ) : (
-                    <Mic size={18} strokeWidth={1.8} />
+                    <Mic size={16} strokeWidth={1.9} />
                   )}
                 </button>
               </div>
-              <textarea
-                id="quick-their-message"
-                ref={theirMessageRef}
-                value={theirMessage}
-                onFocus={() => {
-                  lastFocusedFieldRef.current = "theirMessage";
-                }}
-                onChange={(e) => {
-                  setTheirMessage(e.target.value);
-                  resizeQuickTextarea(e.currentTarget);
-                }}
-                placeholder="Paste what they sent, or describe the situation..."
-                className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[14px] border border-[#E8E0D4] p-3 text-[15px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
-                style={{
-                  minHeight: 80,
-                  maxHeight: MAX_TEXTAREA_HEIGHT,
-                  fontFamily: "'DM Sans', sans-serif",
-                }}
-              />
               {dictationTarget === "theirMessage" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
                 <div
-                  className="mt-2 flex items-center justify-between gap-2"
+                  className="mt-1.5 flex items-center justify-between gap-2 px-0.5"
                   role={dictationErrorText ? "alert" : "status"}
                   aria-live="polite"
                 >
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
                     {dictationErrorText
                       ? dictationErrorText
                       : dictationTranscribing
                       ? "Transcribing…"
-                      : `Recording… ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
+                      : `Recording ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
                   </p>
                   {dictationErrorText ? (
                     <button
                       type="button"
                       onClick={dismissDictationError}
                       className="cursor-pointer shrink-0"
-                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}
                     >
                       Dismiss
                     </button>
@@ -1227,7 +1277,7 @@ export function QuickModeScreen() {
                       type="button"
                       onClick={cancelDictation}
                       className="cursor-pointer shrink-0"
-                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}
                     >
                       Cancel
                     </button>
@@ -1237,11 +1287,35 @@ export function QuickModeScreen() {
             </div>
 
             {screenshots.length > 0 && (
-              <div className="mt-3 relative">
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <label htmlFor="quick-goal" className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
-                    Your goal / direction (optional)
-                  </label>
+              <div className="mt-2.5 relative">
+                <label
+                  htmlFor="quick-goal"
+                  className="block mb-1 px-0.5"
+                  style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#56483C" }}
+                >
+                  Direction (optional)
+                </label>
+                <div className="relative">
+                  <textarea
+                    id="quick-goal"
+                    ref={goalRef}
+                    value={goal}
+                    onFocus={() => {
+                      lastFocusedFieldRef.current = "goal";
+                    }}
+                    onChange={(e) => {
+                      setGoal(e.target.value);
+                      resizeQuickTextarea(e.currentTarget);
+                    }}
+                    placeholder="e.g., keep it casual, tease lightly, pivot to drinks…"
+                    className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[12px] py-2 pl-3 pr-11 text-[14px] leading-[1.42] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.38)] transition-[box-shadow] duration-150 focus:shadow-[0_0_0_1.5px_rgba(168,64,28,0.45)]"
+                    style={{
+                      minHeight: 54,
+                      maxHeight: MAX_TEXTAREA_HEIGHT,
+                      fontFamily: "'DM Sans', sans-serif",
+                      boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 1px 2px rgba(26,18,8,0.03)",
+                    }}
+                  />
                   <button
                     type="button"
                     onClick={() => void handleMicPress("goal")}
@@ -1254,67 +1328,45 @@ export function QuickModeScreen() {
                         : "Dictate your goal"
                     }
                     aria-pressed={dictationRecording && dictationTarget === "goal"}
-                    className="cursor-pointer shrink-0 flex items-center justify-center transition-colors fade-press"
+                    className="cursor-pointer absolute right-1.5 bottom-2 flex items-center justify-center transition-colors active:scale-95"
                     style={{
-                      width: 44,
-                      height: 44,
-                      borderRadius: 22,
-                      border: dictationRecording && dictationTarget === "goal" ? "1px solid #C8522A" : "1px solid #E8E0D4",
-                      backgroundColor: dictationRecording && dictationTarget === "goal" ? "#F5E8E0" : "#FDFAF5",
-                      color: dictationRecording && dictationTarget === "goal" ? "#C8522A" : "rgba(26,18,8,0.55)",
+                      width: 32,
+                      height: 32,
+                      borderRadius: 9,
+                      border: "none",
+                      backgroundColor: dictationRecording && dictationTarget === "goal" ? "#F5E8E0" : "transparent",
+                      color: dictationRecording && dictationTarget === "goal" ? "#A8401C" : "rgba(26,18,8,0.48)",
                       opacity: dictationBusy && dictationTarget !== "goal" ? 0.35 : 1,
                     }}
                   >
                     {dictationRecording && dictationTarget === "goal" ? (
-                      <Square size={14} fill="#C8522A" color="#C8522A" />
+                      <Square size={12} fill="#A8401C" color="#A8401C" />
                     ) : dictationTranscribing && dictationTarget === "goal" ? (
-                      <span className="w-4 h-4 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                      <span className="w-3.5 h-3.5 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
                     ) : (
-                      <Mic size={18} strokeWidth={1.8} />
+                      <Mic size={16} strokeWidth={1.9} />
                     )}
                   </button>
                 </div>
-                <p className="mb-2" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>
-                  Extra context for Quick Mode — won&apos;t be echoed in replies
-                </p>
-                <textarea
-                  id="quick-goal"
-                  ref={goalRef}
-                  value={goal}
-                  onFocus={() => {
-                    lastFocusedFieldRef.current = "goal";
-                  }}
-                  onChange={(e) => {
-                    setGoal(e.target.value);
-                    resizeQuickTextarea(e.currentTarget);
-                  }}
-                  placeholder="e.g., match her energy, tease her about taking 3 days, pivot toward drinks this week..."
-                  className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[14px] border border-[#E8E0D4] p-3 text-[15px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
-                  style={{
-                    minHeight: 80,
-                    maxHeight: MAX_TEXTAREA_HEIGHT,
-                    fontFamily: "'DM Sans', sans-serif",
-                  }}
-                />
                 {dictationTarget === "goal" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
                   <div
-                    className="mt-2 flex items-center justify-between gap-2"
+                    className="mt-1.5 flex items-center justify-between gap-2 px-0.5"
                     role={dictationErrorText ? "alert" : "status"}
                     aria-live="polite"
                   >
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
                       {dictationErrorText
                         ? dictationErrorText
                         : dictationTranscribing
                         ? "Transcribing…"
-                        : `Recording… ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
+                        : `Recording ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
                     </p>
                     {dictationErrorText ? (
                       <button
                         type="button"
                         onClick={dismissDictationError}
                         className="cursor-pointer shrink-0"
-                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}
                       >
                         Dismiss
                       </button>
@@ -1323,7 +1375,7 @@ export function QuickModeScreen() {
                         type="button"
                         onClick={cancelDictation}
                         className="cursor-pointer shrink-0"
-                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}
                       >
                         Cancel
                       </button>
@@ -1333,274 +1385,278 @@ export function QuickModeScreen() {
               </div>
             )}
 
-            <div className="mt-3 relative">
-              {!showDraftInput && !yourDraft.trim() ? (
-                <button
-                  onClick={() => setShowDraftInput(true)}
-                  className="cursor-pointer"
-                  style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#C8522A", background: "none", border: "none", padding: 0 }}
-                >
-                  + Test a draft you&apos;re thinking of sending
-                </button>
-              ) : (
-                <>
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <label htmlFor="quick-your-draft" className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
-                  Your tentative draft <span style={{ color: "rgba(26,18,8,0.35)", textTransform: "lowercase", letterSpacing: "normal" }}>(we&apos;ll critique it honestly in The Read)</span>
-                </label>
-                <button
-                  type="button"
-                  onClick={() => void handleMicPress("yourDraft")}
-                  disabled={dictationBusy && dictationTarget !== "yourDraft"}
-                  aria-label={
-                    dictationRecording && dictationTarget === "yourDraft"
-                      ? "Stop recording and transcribe"
-                      : dictationTranscribing && dictationTarget === "yourDraft"
-                      ? "Transcribing audio"
-                      : "Dictate your draft"
-                  }
-                  aria-pressed={dictationRecording && dictationTarget === "yourDraft"}
-                  className="cursor-pointer shrink-0 flex items-center justify-center transition-colors fade-press"
-                  style={{
-                    width: 44,
-                    height: 44,
-                    borderRadius: 22,
-                    border: dictationRecording && dictationTarget === "yourDraft" ? "1px solid #C8522A" : "1px solid #E8E0D4",
-                    backgroundColor: dictationRecording && dictationTarget === "yourDraft" ? "#F5E8E0" : "#FDFAF5",
-                    color: dictationRecording && dictationTarget === "yourDraft" ? "#C8522A" : "rgba(26,18,8,0.55)",
-                    opacity: dictationBusy && dictationTarget !== "yourDraft" ? 0.35 : 1,
-                  }}
-                >
-                  {dictationRecording && dictationTarget === "yourDraft" ? (
-                    <Square size={14} fill="#C8522A" color="#C8522A" />
-                  ) : dictationTranscribing && dictationTarget === "yourDraft" ? (
-                    <span className="w-4 h-4 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
-                  ) : (
-                    <Mic size={18} strokeWidth={1.8} />
-                  )}
-                </button>
-              </div>
-              <textarea
-                id="quick-your-draft"
-                ref={yourDraftRef}
-                value={yourDraft}
-                onFocus={() => {
-                  lastFocusedFieldRef.current = "yourDraft";
-                }}
-                onChange={(e) => {
-                  setYourDraft(e.target.value);
-                  resizeQuickTextarea(e.currentTarget);
-                }}
-                placeholder="What are you thinking of saying?"
-                className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[14px] border border-[#E8E0D4] p-3 text-[15px] text-[#1A1208] transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
-                style={{
-                  minHeight: 80,
-                  maxHeight: MAX_TEXTAREA_HEIGHT,
-                  fontFamily: "'DM Sans', sans-serif",
-                }}
-              />
-              {dictationTarget === "yourDraft" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
-                <div
-                  className="mt-2 flex items-center justify-between gap-2"
-                  role={dictationErrorText ? "alert" : "status"}
-                  aria-live="polite"
-                >
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
-                    {dictationErrorText
-                      ? dictationErrorText
-                      : dictationTranscribing
-                      ? "Transcribing…"
-                      : `Recording… ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
-                  </p>
-                  {dictationErrorText ? (
+            {(showDraftInput || yourDraft.trim()) && (
+              <div className="mt-2.5 relative">
+                <div className="flex items-center justify-between mb-1 px-0.5">
+                  <label
+                    htmlFor="quick-your-draft"
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#56483C" }}
+                  >
+                    Your draft to check
+                  </label>
+                  {!yourDraft.trim() && (
                     <button
                       type="button"
-                      onClick={dismissDictationError}
-                      className="cursor-pointer shrink-0"
-                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
+                      onClick={() => setShowDraftInput(false)}
+                      className="cursor-pointer text-[11.5px] font-medium text-[#6B5E52]"
+                      style={{ background: "none", border: "none", padding: 0 }}
                     >
-                      Dismiss
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={cancelDictation}
-                      className="cursor-pointer shrink-0"
-                      style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}
-                    >
-                      Cancel
+                      Hide
                     </button>
                   )}
                 </div>
-              )}
-                </>
-              )}
-            </div>
-
-            <div className="mt-4">
-              <label className="block mb-2 flex items-center gap-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
-                <Tag size={14} color="#C8522A" />
-                Situation
-              </label>
-              <div
-                ref={situationFade.ref}
-                className="flex gap-2 w-full overflow-x-auto pb-2 no-scrollbar"
-                style={situationFade.style}
-              >
-                {contextOptions.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    aria-pressed={context === opt.value}
-                    onClick={() => {
-                      setContext(opt.value);
-                      haptics.light();
+                <div className="relative">
+                  <textarea
+                    id="quick-your-draft"
+                    ref={yourDraftRef}
+                    value={yourDraft}
+                    onFocus={() => {
+                      lastFocusedFieldRef.current = "yourDraft";
                     }}
-                    className="cursor-pointer transition-colors"
+                    onChange={(e) => {
+                      setYourDraft(e.target.value);
+                      resizeQuickTextarea(e.currentTarget);
+                    }}
+                    placeholder="What are you thinking of saying?"
+                    className="w-full resize-none outline-none overflow-hidden bg-[#FDFAF5] rounded-[12px] py-2 pl-3 pr-11 text-[14px] leading-[1.42] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.38)] transition-[box-shadow] duration-150 focus:shadow-[0_0_0_1.5px_rgba(168,64,28,0.45)]"
                     style={{
-                      height: 44,
-                      borderRadius: 12,
-                      padding: "0 14px",
-                      backgroundColor: context === opt.value ? "#1A1208" : "transparent",
-                      color: context === opt.value ? "#FFFFFF" : "rgba(26, 18, 8, 0.55)",
-                      border: context === opt.value ? "1px solid #1A1208" : "1px solid #E8E0D4",
+                      minHeight: 54,
+                      maxHeight: MAX_TEXTAREA_HEIGHT,
                       fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 10,
-                      fontWeight: 600,
-                      letterSpacing: "0.05em",
-                      textTransform: "uppercase",
+                      boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 1px 2px rgba(26,18,8,0.03)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleMicPress("yourDraft")}
+                    disabled={dictationBusy && dictationTarget !== "yourDraft"}
+                    aria-label={
+                      dictationRecording && dictationTarget === "yourDraft"
+                        ? "Stop recording and transcribe"
+                        : dictationTranscribing && dictationTarget === "yourDraft"
+                        ? "Transcribing audio"
+                        : "Dictate your draft"
+                    }
+                    aria-pressed={dictationRecording && dictationTarget === "yourDraft"}
+                    className="cursor-pointer absolute right-1.5 bottom-2 flex items-center justify-center transition-colors active:scale-95"
+                    style={{
+                      width: 32,
+                      height: 32,
+                      borderRadius: 9,
+                      border: "none",
+                      backgroundColor: dictationRecording && dictationTarget === "yourDraft" ? "#F5E8E0" : "transparent",
+                      color: dictationRecording && dictationTarget === "yourDraft" ? "#A8401C" : "rgba(26,18,8,0.48)",
+                      opacity: dictationBusy && dictationTarget !== "yourDraft" ? 0.35 : 1,
                     }}
                   >
-                    {opt.label}
+                    {dictationRecording && dictationTarget === "yourDraft" ? (
+                      <Square size={12} fill="#A8401C" color="#A8401C" />
+                    ) : dictationTranscribing && dictationTarget === "yourDraft" ? (
+                      <span className="w-3.5 h-3.5 rounded-full animate-spin" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
+                    ) : (
+                      <Mic size={16} strokeWidth={1.9} />
+                    )}
                   </button>
-                ))}
+                </div>
+                {dictationTarget === "yourDraft" && (dictationRecording || dictationTranscribing || dictationErrorText) && (
+                  <div
+                    className="mt-1.5 flex items-center justify-between gap-2 px-0.5"
+                    role={dictationErrorText ? "alert" : "status"}
+                    aria-live="polite"
+                  >
+                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: dictationErrorText ? "#A8401C" : "rgba(26,18,8,0.6)", margin: 0 }}>
+                      {dictationErrorText
+                        ? dictationErrorText
+                        : dictationTranscribing
+                        ? "Transcribing…"
+                        : `Recording ${Math.floor(dictationSeconds / 60)}:${String(dictationSeconds % 60).padStart(2, "0")} · tap mic to stop`}
+                    </p>
+                    {dictationErrorText ? (
+                      <button
+                        type="button"
+                        onClick={dismissDictationError}
+                        className="cursor-pointer shrink-0"
+                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}
+                      >
+                        Dismiss
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={cancelDictation}
+                        className="cursor-pointer shrink-0"
+                        style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
+            )}
+
+            <div className="mt-2.5 flex items-center gap-2">
+              <label
+                className="flex-1 flex items-center justify-between gap-2 rounded-[10px] bg-[#FDFAF5] px-3"
+                style={{ height: 38, boxShadow: "0 0 0 1px rgba(26,18,8,0.09)" }}
+              >
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 500, color: "#56483C" }}>
+                  Relationship
+                </span>
+                <select
+                  className="h-full cursor-pointer text-right bg-transparent outline-none"
+                  style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}
+                  value={context}
+                  onChange={event => { setContext(event.target.value as ContextOption); haptics.light(); }}
+                >
+                  {contextOptions.map(opt => <option value={opt.value} key={opt.value}>
+                    {opt.value === "complicated" ? "Complicated" : opt.label[0] + opt.label.slice(1).toLowerCase()}
+                  </option>)}
+                </select>
+              </label>
+              {!showDraftInput && !yourDraft.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setShowDraftInput(true)}
+                  className="cursor-pointer shrink-0 px-3 rounded-[10px] transition-colors hover:bg-[#F5E8E0] active:scale-[0.98]"
+                  style={{
+                    height: 38,
+                    backgroundColor: "#FDFAF5",
+                    border: "none",
+                    boxShadow: "0 0 0 1px rgba(168,64,28,0.22)",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 12.5,
+                    fontWeight: 600,
+                    color: "#9E3B1A",
+                  }}
+                >
+                  + Check draft
+                </button>
+              )}
             </div>
 
             <div
-              className="sticky z-30 px-5 mt-6"
-              style={{
-                bottom: analyzeBarBottom,
-                background: "linear-gradient(to top, #F5EFE6 70%, rgba(245,239,230,0))",
-                paddingTop: 12,
-                paddingBottom: 8,
-                marginLeft: -20,
-                marginRight: -20,
-                paddingLeft: 20,
-                paddingRight: 20,
-              }}
+              className={canAnalyze && !keyboardInset ? "sticky z-30 mt-3 bg-[#F5EFE6] py-1.5" : "mt-3 py-1.5"}
+              style={{ bottom: analyzeBarBottom }}
             >
-              <div className="max-w-[430px] mx-auto">
+              <div className="max-w-[440px] mx-auto">
                 {showPromptCount && (
                   <p
                     role="status"
                     style={{
                       fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 12,
+                      fontSize: 11.5,
                       color: promptTooLong ? "#A8401C" : "rgba(26,18,8,0.45)",
                       textAlign: "right",
-                      marginBottom: 6,
+                      marginBottom: 4,
                     }}
                   >
                     {promptChars.toLocaleString()} / {QUICK_PROMPT_LIMIT.toLocaleString()}
-                    {promptTooLong ? " — shorten it a little" : " characters"}
+                    {promptTooLong ? " — shorten it a little" : " chars"}
                   </p>
                 )}
                 <button
                   onClick={() => void handleAnalyze()}
                   disabled={!canAnalyze}
-                  className="w-full transition-colors fade-press"
+                  className="w-full transition-all active:scale-[0.99]"
                   style={{
-                    height: 52,
-                    borderRadius: 100,
-                    backgroundColor: !canAnalyze ? "#E8E0D4" : "#C8522A",
-                    color: !canAnalyze ? "rgba(26,18,8,0.35)" : "#FFFFFF",
+                    height: 42,
+                    borderRadius: 11,
+                    backgroundColor: !canAnalyze ? "#E8E0D4" : "#A8401C",
+                    color: !canAnalyze ? "#716456" : "#FFFFFF",
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 15,
+                    fontSize: 14,
                     fontWeight: 600,
                     border: "none",
                     cursor: !canAnalyze ? "not-allowed" : "pointer",
-                    boxShadow: !canAnalyze ? "none" : "0 4px 16px rgba(200, 82, 42, 0.3)",
-                    opacity: 1,
-                    transition: "all 0.2s ease",
+                    boxShadow: !canAnalyze ? "none" : "0 2px 10px rgba(168,64,28,0.24)",
                   }}
                 >
-                  Analyze →
+                  Get replies
                 </button>
               </div>
             </div>
           </div>
         ) : isLoading ? (
-          <div className="px-5 mt-6 pb-[160px]">
-            <div role="status" aria-live="polite">
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.45)", letterSpacing: "0.12em", textTransform: "uppercase" }}>
-                {loadingLineForElapsed(loadingLines, loadingElapsed)}
-              </p>
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.35)", marginTop: 6 }}>
-                {modelStatus && modelStatus.attempt > 1
-                  ? `trying another angle · ${loadingElapsed}s`
-                  : `${modelStatus?.effort === "max" ? "deep thinking" : "thinking"} · ${loadingElapsed}s`}
-              </p>
+          <div className="px-3 mt-4 pb-[120px]">
+            <div role="status" aria-live="polite" className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#56483C", margin: 0 }}>
+                  {loadingLineForElapsed(loadingLines, loadingElapsed)}
+                </p>
+                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.42)", marginTop: 2 }}>
+                  {modelStatus && modelStatus.attempt > 1
+                    ? `retrying · ${loadingElapsed}s`
+                    : `${modelStatus?.effort === "max" ? "deep read" : "thinking"} · ${loadingElapsed}s`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelAnalysis}
+                className="cursor-pointer shrink-0"
+                style={{
+                  height: 32,
+                  padding: "0 12px",
+                  border: "1px solid rgba(26,18,8,0.14)",
+                  borderRadius: 9,
+                  backgroundColor: "#FDFAF5",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: "#56483C",
+                }}
+              >
+                Cancel
+              </button>
             </div>
-            <button type="button" onClick={handleCancelAnalysis} style={{ marginTop: 16, padding: "10px 18px", border: "1px solid #D8CCBC", borderRadius: 20 }}>Cancel analysis</button>
-            <div className="flex gap-2 mt-4 overflow-hidden">
-              <Skeleton className="h-10 w-24" style={{ borderRadius: 100 }} />
-              <Skeleton className="h-10 w-16" style={{ borderRadius: 100 }} />
-              <Skeleton className="h-10 w-20" style={{ borderRadius: 100 }} />
+            <div className="flex gap-1.5 mt-4 overflow-hidden">
+              <Skeleton className="h-7 w-20" style={{ borderRadius: 8 }} />
+              <Skeleton className="h-7 w-16" style={{ borderRadius: 8 }} />
+              <Skeleton className="h-7 w-18" style={{ borderRadius: 8 }} />
             </div>
-            <div className="mt-4">
-              <Skeleton className="h-2.5 w-40 mb-3" />
+            <div className="mt-3">
+              <Skeleton className="h-2.5 w-32 mb-2.5" />
               <div className="flex justify-end">
-                <Skeleton className="h-9 w-3/4 mb-2" style={{ borderRadius: 12 }} />
+                <Skeleton className="h-8 w-3/4 mb-1.5" style={{ borderRadius: 11 }} />
               </div>
               <div className="flex justify-end">
-                <Skeleton className="h-9 w-2/3" style={{ borderRadius: 12 }} />
+                <Skeleton className="h-8 w-2/3" style={{ borderRadius: 11 }} />
               </div>
-            </div>
-            <div className="flex gap-2 mt-4 overflow-hidden">
-              <Skeleton className="h-8 w-24" style={{ borderRadius: 8 }} />
-              <Skeleton className="h-8 w-20" style={{ borderRadius: 8 }} />
-              <Skeleton className="h-8 w-32" style={{ borderRadius: 8 }} />
             </div>
           </div>
         ) : (
-          <div className="px-5 pb-24" ref={resultsTopRef}>
+          <div className="px-3 pb-20" ref={resultsTopRef}>
             {showWaitBanner && (
               <motion.div
-                initial={{ opacity: 0, y: 6 }}
+                initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.2, ease: "easeOut" }}
-                className="mt-4 relative flex items-start gap-3 px-4 py-3"
-                style={{ backgroundColor: "#FEF3E2", borderRadius: 16, border: "1px solid rgba(212,168,83,0.25)" }}
+                transition={{ duration: 0.16, ease: "easeOut" }}
+                className="mt-2 relative flex items-start gap-2.5 px-3 py-2.5"
+                style={{ backgroundColor: "#FEF3E2", borderRadius: 12, boxShadow: "0 0 0 1px rgba(212,168,83,0.28)" }}
               >
-                <Clock size={18} strokeWidth={1.8} color="#B8860B" style={{ marginTop: 2, flexShrink: 0 }} />
+                <Clock size={15} strokeWidth={1.9} color="#B8860B" style={{ marginTop: 2, flexShrink: 0 }} />
                 <div className="flex-1 pr-6">
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, letterSpacing: "0.12em", color: "#7A5400", textTransform: "uppercase" }}>
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 700, letterSpacing: "0.08em", color: "#7A5400", textTransform: "uppercase", margin: 0 }}>
                     Don't reply yet
                   </p>
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5, marginTop: 3 }}>
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.74)", lineHeight: 1.45, marginTop: 2 }}>
                     {waitMessage || "Give it a beat before sending — read below first."}
                   </p>
-                  {waitMessage && (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.5)", lineHeight: 1.4, marginTop: 3 }}>
-                      Your replies are ready below — give it a beat, then send.
-                    </p>
-                  )}
                 </div>
                 <button
                   onClick={() => setWaitDismissed(true)}
                   aria-label="Dismiss this reminder"
                   className="cursor-pointer absolute top-1 right-1"
-                  style={{ width: 44, height: 44, borderRadius: 22, background: "none", border: "none", display: "flex", alignItems: "center", justifyContent: "center", color: "rgba(122,90,8,0.8)" }}
+                  style={{ width: 32, height: 32, borderRadius: 8, background: "none", border: "none", display: "flex", alignItems: "center", justifyContent: "center", color: "rgba(122,90,8,0.8)" }}
                 >
-                  <X size={15} strokeWidth={2.2} />
+                  <X size={14} strokeWidth={2.2} />
                 </button>
               </motion.div>
             )}
 
             {isDegraded && (
-              <div className="mt-3 px-4 py-3 flex items-center justify-between gap-3" style={{ backgroundColor: "#F5E8E0", borderRadius: 16 }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", lineHeight: 1.5, margin: 0 }}>
+              <div className="mt-2 px-3 py-2 flex items-center justify-between gap-2.5" style={{ backgroundColor: "#F5E8E0", borderRadius: 11 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", lineHeight: 1.4, margin: 0 }}>
                   The read came back thin — take these with salt, or try again.
                 </p>
                 <button
@@ -1611,9 +1667,9 @@ export function QuickModeScreen() {
                   }}
                   className="cursor-pointer shrink-0"
                   style={{
-                    height: 36,
-                    padding: "0 12px",
-                    borderRadius: 999,
+                    height: 30,
+                    padding: "0 10px",
+                    borderRadius: 8,
                     border: "1px solid rgba(168,64,28,0.25)",
                     backgroundColor: "#FDFAF5",
                     color: "#A8401C",
@@ -1622,55 +1678,49 @@ export function QuickModeScreen() {
                     fontWeight: 600,
                   }}
                 >
-                  Try again
+                  Retry
                 </button>
               </div>
             )}
 
             {saveState && (
               <div
-                className="mt-3 flex items-center justify-between gap-3 px-4 py-2.5"
+                className="mt-1.5 flex items-center justify-between gap-2 px-1"
                 role={saveState.status === "failed" ? "alert" : "status"}
                 aria-live="polite"
-                style={{
-                  backgroundColor: saveState.status === "failed" ? "#F5E8E0" : "#FDFAF5",
-                  borderRadius: 14,
-                  border: "1px solid #E8E0D4",
-                }}
               >
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: saveState.status === "failed" ? "#A8401C" : "rgba(26,18,8,0.55)", lineHeight: 1.45, margin: 0 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: saveState.status === "failed" ? "#A8401C" : "#6B5E52", lineHeight: 1.35, margin: 0 }}>
                   {saveState.status === "saving"
                     ? "Saving to History…"
                     : saveState.status === "saved"
                     ? saveState.note || "Saved to History"
                     : saveState.status === "queued"
-                    ? saveState.note || "Couldn’t reach History — saved locally and will sync when online."
+                    ? saveState.note || "Saved locally · will sync when online"
                     : saveState.note}
                 </p>
                 {authUser?.uid && saveState.status === "saved" && (
                   <button
                     type="button"
                     onClick={() => navigate("/history")}
-                    className="shrink-0 cursor-pointer fade-press"
+                    className="shrink-0 cursor-pointer"
                     style={{
-                      minHeight: 44,
-                      padding: "0 4px",
+                      padding: "2px 4px",
                       fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 12,
+                      fontSize: 11.5,
                       fontWeight: 600,
-                      color: "#C8522A",
+                      color: "#A8401C",
                       background: "none",
                       border: "none",
                     }}
                   >
-                    History
+                    History ↗
                   </button>
                 )}
               </div>
             )}
 
             {readSummary && (
-              <div className="mt-3">
+              <div className="mt-2">
                 <FriendSummaryCard
                   summary={readSummary}
                   shouldWait={Boolean(result?.shouldWait)}
@@ -1680,7 +1730,7 @@ export function QuickModeScreen() {
             )}
 
             <div
-              className="sticky z-20 -mx-5 px-5 pt-1 pb-1"
+              className="sticky z-20 -mx-3 px-3 pt-1 pb-0.5"
               style={{ top: "env(safe-area-inset-top, 0px)", backgroundColor: "#F5EFE6" }}
             >
               <ToneRail
@@ -1720,66 +1770,6 @@ export function QuickModeScreen() {
               }}
             />
 
-            {selectedOptions.length > 1 && (
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  aria-label="Previous variation"
-                  onClick={() => {
-                    haptics.light();
-                    setCursor((prev) => ({
-                      ...prev,
-                      [activeTone]: (prev[activeTone] - 1 + selectedOptions.length) % selectedOptions.length,
-                    }));
-                  }}
-                  className="cursor-pointer inline-flex items-center gap-1"
-                  style={{
-                    height: 44,
-                    padding: "0 14px",
-                    borderRadius: 12,
-                    border: "1px solid #E8E0D4",
-                    backgroundColor: "transparent",
-                    color: "rgba(26,18,8,0.6)",
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13,
-                    fontWeight: 500,
-                  }}
-                >
-                  <ChevronLeft size={15} />
-                  Prev
-                </button>
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)" }}>
-                  Variation {(cursor[activeTone] % selectedOptions.length) + 1} of {selectedOptions.length}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Next variation"
-                  onClick={() => {
-                    haptics.light();
-                    setCursor((prev) => ({
-                      ...prev,
-                      [activeTone]: (prev[activeTone] + 1) % selectedOptions.length,
-                    }));
-                  }}
-                  className="cursor-pointer inline-flex items-center gap-1"
-                  style={{
-                    height: 44,
-                    padding: "0 14px",
-                    borderRadius: 12,
-                    border: "1px solid #E8E0D4",
-                    backgroundColor: "transparent",
-                    color: "rgba(26,18,8,0.6)",
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13,
-                    fontWeight: 500,
-                  }}
-                >
-                  Next
-                  <ChevronRight size={15} />
-                </button>
-              </div>
-            )}
-
             <PickedTray
               items={pickedItems}
               copied={pickedCopied}
@@ -1798,39 +1788,41 @@ export function QuickModeScreen() {
               }}
             />
 
-            <div className="mt-4 flex gap-2">
+            <div className="mt-3 flex gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmAction("edit")}
-                className="cursor-pointer inline-flex items-center justify-center gap-1.5"
+                className="cursor-pointer inline-flex items-center justify-center gap-1.5 active:scale-[0.98]"
                 style={{
                   flex: 1,
-                  height: 44,
-                  borderRadius: 12,
-                  border: "1px solid #E8E0D4",
+                  height: 36,
+                  borderRadius: 10,
+                  border: "none",
+                  boxShadow: "0 0 0 1px rgba(26,18,8,0.1)",
                   backgroundColor: "#FDFAF5",
-                  color: "rgba(26,18,8,0.65)",
+                  color: "rgba(26,18,8,0.72)",
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 13,
+                  fontSize: 12.5,
                   fontWeight: 600,
                 }}
               >
-                <Pencil size={13} strokeWidth={2} />
+                <Pencil size={12} strokeWidth={2} />
                 Edit input
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmAction("redo")}
-                className="cursor-pointer"
+                className="cursor-pointer active:scale-[0.98]"
                 style={{
                   flex: 1,
-                  height: 44,
-                  borderRadius: 12,
-                  border: "1px solid rgba(200,82,42,0.25)",
+                  height: 36,
+                  borderRadius: 10,
+                  border: "none",
+                  boxShadow: "0 0 0 1px rgba(168,64,28,0.24)",
                   backgroundColor: "#FDFAF5",
-                  color: "#C8522A",
+                  color: "#A8401C",
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 13,
+                  fontSize: 12.5,
                   fontWeight: 600,
                 }}
               >
@@ -1843,76 +1835,78 @@ export function QuickModeScreen() {
 
         {confirmAction && (
           <div
-            className="fixed inset-0 z-[80] flex items-center justify-center px-5"
+            className="fixed inset-0 z-[80] flex items-center justify-center px-4"
             style={{ backgroundColor: "rgba(26,18,8,0.45)" }}
             onClick={() => setConfirmAction(null)}
           >
             <div
-              className="w-full max-w-[390px]"
+              className="w-full max-w-[360px]"
               style={{
                 backgroundColor: "#FDFAF5",
-                borderRadius: 24,
-                padding: 24,
-                boxShadow: "0 20px 60px rgba(26,18,8,0.2)",
+                borderRadius: 16,
+                padding: 18,
+                boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 16px 48px rgba(26,18,8,0.2)",
               }}
               onClick={(e) => e.stopPropagation()}
             >
               <p
                 style={{
-                  fontFamily: "'Cormorant Garamond', serif",
-                  fontSize: 28,
+                  fontFamily: "'Cormorant Garamond', Georgia, serif",
+                  fontSize: 24,
+                  fontWeight: 700,
                   fontStyle: "italic",
                   color: "#1A1208",
                   lineHeight: 1.15,
+                  margin: 0,
                 }}
               >
                 {confirmAction === "redo" ? "Start over?" : "Back to input?"}
               </p>
               <p
                 style={{
-                  marginTop: 10,
+                  marginTop: 6,
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 14,
-                  color: "rgba(26,18,8,0.6)",
-                  lineHeight: 1.6,
+                  fontSize: 13.5,
+                  color: "rgba(26,18,8,0.62)",
+                  lineHeight: 1.48,
                 }}
               >
                 {confirmAction === "redo"
-                  ? "This clears your message, goal, draft and screenshots. Anything saved in History stays put."
-                  : "Your replies stay open while you edit — use Back to results to return."}
+                  ? "This clears your message, direction, draft and screenshots. Anything saved in History stays put."
+                  : "Your replies stay open while you edit — tap Results to return."}
               </p>
-              <div className="mt-5 flex flex-col gap-2">
+              <div className="mt-4 flex gap-2">
+                <button
+                  onClick={() => setConfirmAction(null)}
+                  className="flex-1 cursor-pointer"
+                  style={{
+                    height: 38,
+                    borderRadius: 10,
+                    border: "1px solid rgba(26,18,8,0.12)",
+                    backgroundColor: "transparent",
+                    color: "rgba(26,18,8,0.7)",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 13,
+                    fontWeight: 500,
+                  }}
+                >
+                  Keep replies
+                </button>
                 <button
                   onClick={handleConfirmAction}
+                  className="flex-1 cursor-pointer"
                   style={{
-                    height: 48,
-                    borderRadius: 999,
+                    height: 38,
+                    borderRadius: 10,
                     border: "none",
-                    backgroundColor: "#C8522A",
+                    backgroundColor: "#A8401C",
                     color: "#FFFFFF",
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 14,
+                    fontSize: 13,
                     fontWeight: 600,
-                    cursor: "pointer",
                   }}
                 >
                   {confirmAction === "redo" ? "Start over" : "Back to input"}
-                </button>
-                <button
-                  onClick={() => setConfirmAction(null)}
-                  style={{
-                    height: 48,
-                    borderRadius: 999,
-                    border: "1px solid #E8E0D4",
-                    backgroundColor: "transparent",
-                    color: "rgba(26,18,8,0.65)",
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 14,
-                    fontWeight: 500,
-                    cursor: "pointer",
-                  }}
-                >
-                  Keep my replies
                 </button>
               </div>
             </div>

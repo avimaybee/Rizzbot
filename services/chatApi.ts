@@ -1,3 +1,4 @@
+import { cacheAfterUpload } from "./mediaService";
 import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from "./authHeaders";
 
@@ -42,6 +43,7 @@ export interface ChatTurnWire {
   sources?: ChatSource[];
   assistantText: string;
   card?: any;
+  previewCard?: any;
   status: string;
   attempt?: number;
   createdAt?: string;
@@ -189,6 +191,7 @@ export async function deleteThread(threadId: string): Promise<void> {
 }
 
 export async function uploadChatImages(threadId: string, turnId: string, images: Array<{ id?: string; data: string; mimeType: string }>): Promise<string[]> {
+  const cache = cacheAfterUpload(images);
   const res = await authed(`/api/chat/threads/${encodeURIComponent(threadId)}/media`, {
     method: "POST",
     body: JSON.stringify({ turnId, images }),
@@ -199,10 +202,25 @@ export async function uploadChatImages(threadId: string, turnId: string, images:
     throw new Error(err?.error || "unavailable");
   }
   const data = (await res.json()) as { keys?: string[] };
-  return data.keys || [];
+  if (!Array.isArray(data.keys) || data.keys.length !== images.length) throw new Error("incomplete_upload");
+  cache(data.keys);
+  return data.keys;
 }
 
-export interface LedgerEntry { id: string; text: string; label?: string; source: "user" | "agent" }
+export type LedgerKind = "self" | "person" | "preference" | "event";
+
+export interface LedgerEntry {
+  id: string;
+  text: string;
+  label?: string;
+  person?: string;
+  kind?: LedgerKind;
+  source: "user" | "agent";
+  createdAt?: string;
+  updatedAt?: string;
+  sourceThreadId?: string;
+  sourceTurnId?: string;
+}
 
 export async function getLedger(): Promise<{ entries: LedgerEntry[]; revision: number; cap: number }> {
   const res = await authed(`/api/chat/ledger`);
@@ -211,7 +229,15 @@ export async function getLedger(): Promise<{ entries: LedgerEntry[]; revision: n
   return res.json();
 }
 
-export async function patchLedger(body: { revision: number; op: "add" | "edit" | "delete" | "clear"; id?: string; text?: string; label?: string }): Promise<{ entries: LedgerEntry[]; revision: number }> {
+export async function patchLedger(body: {
+  revision: number;
+  op: "add" | "edit" | "delete" | "clear";
+  id?: string;
+  text?: string;
+  label?: string;
+  person?: string;
+  kind?: LedgerKind | "";
+}): Promise<{ entries: LedgerEntry[]; revision: number }> {
   const res = await authed(`/api/chat/ledger`, { method: "PATCH", body: JSON.stringify(body) });
   if (!res.ok) {
     const data: any = await res.json().catch(() => ({}));

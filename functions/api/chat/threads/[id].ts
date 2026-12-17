@@ -215,6 +215,13 @@ function serializeTurn(row: any) {
       }
     } catch { sources = undefined; }
   }
+  let previewCard: any = undefined;
+  if (row.status === "drafting" && typeof row.draft_request === "string" && row.draft_request.trim()) {
+    try {
+      const parsedDraft = JSON.parse(row.draft_request);
+      if (parsedDraft?.preview?.suggestions) previewCard = parsedDraft.preview;
+    } catch { previewCard = undefined; }
+  }
   return {
     id: row.id,
     threadId: row.thread_id,
@@ -231,6 +238,7 @@ function serializeTurn(row: any) {
     } : undefined,
     assistantText: stripTimestampLabels(row.assistant_text || ""),
     card: row.card_json ? safeParseCard(row.card_json) : undefined,
+    ...(previewCard ? { previewCard } : {}),
     status: row.status,
     attempt: row.attempt,
     createdAt: row.created_at,

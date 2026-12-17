@@ -160,7 +160,7 @@ export function OnboardingScreen() {
                 fontSize: 11,
                 fontWeight: 500,
                 letterSpacing: "0.15em",
-                color: "rgba(26,18,8,0.45)",
+                color: "#6B5E52",
                 textTransform: "uppercase",
                 marginBottom: 8,
               }}
@@ -206,7 +206,7 @@ export function OnboardingScreen() {
                   fontFamily: "'DM Sans', sans-serif",
                   fontSize: 12.5,
                   fontWeight: 400,
-                  color: "rgba(26, 18, 8, 0.55)",
+                  color: "#6B5E52",
                   lineHeight: 1.5,
                   maxWidth: 300,
                 }}
@@ -245,16 +245,17 @@ export function OnboardingScreen() {
 
         <button
           onClick={handleNext}
-          className="w-full cursor-pointer"
+          className="w-full cursor-pointer transition-transform active:scale-[0.99]"
           style={{
-            height: 52,
-            borderRadius: 100,
-            backgroundColor: "#C8522A",
+            height: 44,
+            borderRadius: 11,
+            backgroundColor: "#A8401C",
             color: "#FFFFFF",
             fontFamily: "'DM Sans', sans-serif",
-            fontSize: 15,
+            fontSize: 14.5,
             fontWeight: 600,
             border: "none",
+            boxShadow: "0 2px 10px rgba(168,64,28,0.22)",
           }}
         >
           {slide.cta}

@@ -78,7 +78,7 @@ export function ToneRail({
       >
         <div
           ref={scrollFade.ref}
-          className="flex gap-2 mt-3 overflow-x-auto pb-1 no-scrollbar"
+          className="flex gap-1.5 mt-1.5 overflow-x-auto pb-1 no-scrollbar"
           style={scrollFade.style}
         >
           {toneOptions.map(({ key, help }) => {
@@ -89,7 +89,7 @@ export function ToneRail({
               <div
                 key={key}
                 className="relative shrink-0 flex items-center"
-                style={{ height: 44, opacity: available ? 1 : 0.4, transition: "opacity 0.2s ease" }}
+                style={{ height: 30, opacity: available ? 1 : 0.4, transition: "opacity 0.16s ease" }}
               >
                 <button
                   type="button"
@@ -103,19 +103,21 @@ export function ToneRail({
                   aria-pressed={isActive}
                   title={!available ? unavailableReason(key) : undefined}
                   aria-describedby={!available && unavailableNote ? noteId : undefined}
-                  className={`flex items-center gap-1.5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C] ${
+                  className={`flex items-center gap-1 transition-all active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C] ${
                     available ? "cursor-pointer" : "cursor-not-allowed"
                   }`}
                   style={{
-                    height: 40,
-                    borderRadius: 100,
-                    padding: help ? "0 44px 0 16px" : "0 16px",
-                    backgroundColor: isActive ? "#1A1208" : "transparent",
-                    color: isActive ? "#FFFFFF" : "rgba(26, 18, 8, 0.55)",
-                    border: isActive ? "1px solid #1A1208" : "1px solid #E8E0D4",
+                    height: 28,
+                    borderRadius: 8,
+                    padding: help ? "0 28px 0 10px" : "0 10px",
+                    backgroundColor: isActive ? "#1A1208" : "#FDFAF5",
+                    color: isActive ? "#FFFFFF" : "rgba(26, 18, 8, 0.62)",
+                    border: "none",
+                    boxShadow: isActive ? "0 0 0 1px #1A1208" : "0 0 0 1px rgba(26, 18, 8, 0.09)",
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13,
-                    fontWeight: 500,
+                    fontSize: 12.5,
+                    fontWeight: isActive ? 600 : 500,
+                    letterSpacing: "-0.01em",
                   }}
                 >
                   {key}
@@ -127,10 +129,10 @@ export function ToneRail({
                     aria-expanded={isTipOpen}
                     aria-controls={tooltipId}
                     onClick={() => onToggleStyleTooltip(key)}
-                    className="cursor-pointer absolute right-0 top-0 flex items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
-                    style={{ width: 44, height: 44, border: "none", background: "transparent", padding: 0 }}
+                    className="cursor-pointer absolute right-0 top-0 flex items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
+                    style={{ width: 28, height: 30, border: "none", background: "transparent", padding: 0 }}
                   >
-                    <Info size={12} strokeWidth={2} color={isActive ? "rgba(255,255,255,0.6)" : "rgba(26,18,8,0.35)"} />
+                    <Info size={11.5} strokeWidth={2} color={isActive ? "rgba(255,255,255,0.68)" : "rgba(26,18,8,0.42)"} />
                   </button>
                 )}
               </div>

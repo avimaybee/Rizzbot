@@ -65,8 +65,8 @@ const QUICK_SCREENSHOT_PLACEHOLDER = "Analyze the conversation screenshot";
 
 const SURFACE_CARD: React.CSSProperties = {
   backgroundColor: "#FDFAF5",
-  borderRadius: 16,
-  border: "1px solid rgba(26,18,8,0.09)",
+  borderRadius: 12,
+  boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 1px 2px rgba(26,18,8,0.03)",
 };
 
 const DIVIDER_STYLE: React.CSSProperties = {
@@ -94,7 +94,7 @@ const SECTION_LABEL_STYLE: React.CSSProperties = {
   fontSize: 11.5,
   fontWeight: 600,
   letterSpacing: "0.02em",
-  color: "rgba(26,18,8,0.52)",
+  color: "#6B5E52",
 };
 
 const getSessionKey = (session: Session): string => {
@@ -541,7 +541,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             </h1>
             <p
               className="truncate"
-              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", marginTop: 2 }}
+              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#6B5E52", marginTop: 2 }}
             >
               {savedLabel}
             </p>
@@ -594,7 +594,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     </span>
                   )}
                   {session.persona_name && (
-                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.58)" }}>
+                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52" }}>
                       Persona: {session.persona_name}
                     </span>
                   )}
@@ -640,19 +640,19 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     <div className="space-y-1.5">
                       {therapy?.emotionalState && (
                         <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
-                          <span style={{ color: "rgba(26,18,8,0.5)" }}>Emotional state: </span>
+                          <span style={{ color: "#6B5E52" }}>Emotional state: </span>
                           {therapy.emotionalState}
                         </p>
                       )}
                       {therapy?.relationshipDynamic && (
                         <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
-                          <span style={{ color: "rgba(26,18,8,0.5)" }}>Dynamic: </span>
+                          <span style={{ color: "#6B5E52" }}>Dynamic: </span>
                           {therapy.relationshipDynamic}
                         </p>
                       )}
                       {therapy?.attachmentStyle && therapy.attachmentStyle !== "unknown" && (
                         <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
-                          <span style={{ color: "rgba(26,18,8,0.5)" }}>Attachment style: </span>
+                          <span style={{ color: "#6B5E52" }}>Attachment style: </span>
                           {therapy.attachmentStyle}
                         </p>
                       )}
@@ -692,7 +692,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                               fontFamily: "'DM Sans', sans-serif",
                               fontSize: 10.5,
                               fontWeight: 600,
-                              color: "rgba(26,18,8,0.5)",
+                              color: "#6B5E52",
                               marginBottom: 3,
                             }}
                           >
@@ -711,7 +711,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
 
             {!therapyHasDetails && (
               <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "rgba(26,18,8,0.58)" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "#6B5E52" }}>
                   No messages or notes were saved for this therapy session.
                 </p>
               </section>
@@ -724,7 +724,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             <div className="flex items-center gap-2 mb-3">
               <Image size={14} color="#C8522A" />
               <p style={SECTION_LABEL_STYLE}>Uploaded screenshots</p>
-              <span style={{ marginLeft: "auto", fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.52)" }}>
+              <span style={{ marginLeft: "auto", fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#6B5E52" }}>
                 {screenshots.length}
               </span>
             </div>
@@ -811,7 +811,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     {a.label}
                   </span>
                   {typeof interestSignal === "number" && (
-                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.58)" }}>
+                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52" }}>
                       Interest: {interestSignal}/100
                     </span>
                   )}
@@ -926,7 +926,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             {typeof draftAnalysis.confidenceScore === "number" && (
               <div className="mb-3">
                 <div className="flex items-center justify-between mb-1.5">
-                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.58)" }}>Confidence</span>
+                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52" }}>Confidence</span>
                   <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: "#1A1208" }}>{draftAnalysis.confidenceScore}/100</span>
                 </div>
                 <div className="w-full overflow-hidden" style={{ height: 6, borderRadius: 100, backgroundColor: "#E8E0D4" }}>
@@ -966,13 +966,13 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 10 }}>Vibe check</p>
             <div className="grid grid-cols-2">
               <div style={{ paddingRight: 12 }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Energy</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", marginBottom: 2 }}>Energy</p>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, fontWeight: 500, color: "#1A1208", textTransform: "capitalize" }}>
                   {vibeCheck.theirEnergy || "N/A"}
                 </p>
               </div>
               <div style={{ paddingLeft: 12, borderLeft: "1px solid rgba(26,18,8,0.08)" }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Interest</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", marginBottom: 2 }}>Interest</p>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, fontWeight: 500, color: "#1A1208" }}>
                   {vibeCheck.interestLevel ?? "N/A"}%
                 </p>
@@ -1012,7 +1012,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
               <p style={SECTION_LABEL_STYLE}>Suggested replies</p>
             </div>
             {(((response as any)?.modelUsed || (response as any)?.siVersion)) && (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.48)", marginBottom: 8 }}>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "#6B5E52", marginBottom: 8 }}>
                 {[friendlyModelName((response as any)?.modelUsed), (response as any)?.siVersion ? `SI ${(response as any).siVersion}` : null].filter(Boolean).join(" · ")}
               </p>
             )}
@@ -1067,7 +1067,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                         {replyItem.originalMessage ? (
                           <div className="flex items-start gap-1.5 mb-2">
                             <CornerDownRight size={13} strokeWidth={2} color="rgba(26,18,8,0.35)" style={{ marginTop: 3, flexShrink: 0 }} />
-                            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.58)", lineHeight: 1.4 }}>
+                            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "#6B5E52", lineHeight: 1.4 }}>
                               &ldquo;{replyItem.originalMessage}&rdquo;
                             </span>
                           </div>
@@ -1108,14 +1108,14 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                 )}
               </>
             ) : (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", marginTop: 12 }}>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#6B5E52", marginTop: 12 }}>
                 No replies saved for this style.
               </p>
             )}
 
             {activeOptions.length > 1 && (
               <div className="flex items-center justify-between mt-4 pt-3" style={{ borderTop: "1px solid rgba(26,18,8,0.08)" }}>
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 500, color: "rgba(26,18,8,0.58)" }}>
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 500, color: "#6B5E52" }}>
                   Variation {(cursor % activeOptions.length) + 1} of {activeOptions.length}
                 </span>
                 <div className="flex gap-2">
@@ -1238,19 +1238,19 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 10 }}>Session analysis</p>
             <div className="grid grid-cols-3">
               <div style={{ paddingRight: 10 }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Ghost risk</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", marginBottom: 2 }}>Ghost risk</p>
                 <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14.5, fontWeight: 500, color: "#A8401C" }}>
                   {analysis.ghostRisk ?? "N/A"}%
                 </p>
               </div>
               <div style={{ paddingLeft: 10, paddingRight: 10, borderLeft: "1px solid rgba(26,18,8,0.08)" }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Vibe match</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", marginBottom: 2 }}>Vibe match</p>
                 <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14.5, fontWeight: 500, color: "#58745A" }}>
                   {analysis.vibeMatch ?? "N/A"}%
                 </p>
               </div>
               <div style={{ paddingLeft: 10, borderLeft: "1px solid rgba(26,18,8,0.08)" }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Effort</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", marginBottom: 2 }}>Effort</p>
                 <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14.5, fontWeight: 500, color: "#8A6418" }}>
                   {analysis.effortBalance ?? "N/A"}%
                 </p>
@@ -1825,7 +1825,7 @@ export function HistoryScreen() {
               style={{
                 fontFamily: "'DM Sans', sans-serif",
                 fontSize: 13.5,
-                color: "rgba(26,18,8,0.55)",
+                color: "#6B5E52",
                 lineHeight: 1.5,
                 marginTop: 6,
                 maxWidth: 280,
@@ -1863,28 +1863,35 @@ export function HistoryScreen() {
   return (
     <div
       className="relative min-h-screen"
-      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(72px + env(safe-area-inset-bottom))" }}
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
     >
       <GrainOverlay />
       <div
-        className="relative z-10 max-w-[430px] mx-auto"
-        style={{ padding: "calc(16px + env(safe-area-inset-top)) clamp(16px, 5vw, 20px) 0" }}
+        className="relative z-10 max-w-[440px] mx-auto"
+        style={{ padding: "calc(10px + env(safe-area-inset-top)) 12px 0" }}
       >
-        <header className="flex items-center gap-3 mb-3">
+        <header className="flex items-center gap-2.5 mb-2.5">
           <button
             type="button"
             onClick={goBack}
             aria-label="Back to Chat"
             className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
-            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: 17,
+              backgroundColor: "#FDFAF5",
+              border: "none",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
+            }}
           >
-            <ChevronLeft size={20} color="#1A1208" />
+            <ChevronLeft size={18} color="#1A1208" />
           </button>
           <div className="min-w-0 flex-1">
             <h1
               style={{
                 fontFamily: "'Cormorant Garamond', Georgia, serif",
-                fontSize: 30,
+                fontSize: 25,
                 fontWeight: 700,
                 lineHeight: 1.05,
                 color: "#1A1208",
@@ -1895,12 +1902,12 @@ export function HistoryScreen() {
             </h1>
             <p
               className="truncate"
-              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", marginTop: 1 }}
+              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52", marginTop: 1 }}
             >
-              Saved chats and sessions
+              Quick results and past sessions
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -1911,16 +1918,17 @@ export function HistoryScreen() {
               aria-label={loading || refreshing ? "Refreshing history" : "Refresh history"}
               className="cursor-pointer flex items-center justify-center shrink-0 transition-colors active:scale-95"
               style={{
-                width: 40,
-                height: 40,
-                borderRadius: 20,
+                width: 34,
+                height: 34,
+                borderRadius: 17,
                 backgroundColor: "#FDFAF5",
-                border: "1px solid #E8E0D4",
+                border: "none",
+                boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
                 opacity: loading || refreshing ? 0.65 : 1,
               }}
             >
               <RefreshCw
-                size={17}
+                size={15}
                 strokeWidth={1.9}
                 color="#1A1208"
                 className={loading || refreshing ? "animate-spin" : undefined}
@@ -1936,15 +1944,16 @@ export function HistoryScreen() {
                 aria-controls="history-filter-panel"
                 className="relative cursor-pointer flex items-center justify-center shrink-0 transition-colors active:scale-95"
                 style={{
-                  width: 40,
-                  height: 40,
-                  borderRadius: 20,
+                  width: 34,
+                  height: 34,
+                  borderRadius: 17,
                   backgroundColor: activeFilter !== "All" || showFilter ? "#F5E8E0" : "#FDFAF5",
-                  border: activeFilter !== "All" || showFilter ? "1px solid rgba(200,82,42,0.35)" : "1px solid #E8E0D4",
+                  border: "none",
+                  boxShadow: activeFilter !== "All" || showFilter ? "0 0 0 1px rgba(168,64,28,0.3)" : "0 0 0 1px rgba(26,18,8,0.09)",
                 }}
               >
                 <SlidersHorizontal
-                  size={17}
+                  size={15}
                   strokeWidth={1.9}
                   color={activeFilter !== "All" || showFilter ? "#A8401C" : "#1A1208"}
                 />
@@ -1953,8 +1962,8 @@ export function HistoryScreen() {
                     aria-hidden="true"
                     style={{
                       position: "absolute",
-                      top: 8,
-                      right: 8,
+                      top: 6,
+                      right: 6,
                       width: 6,
                       height: 6,
                       borderRadius: "50%",
@@ -1969,10 +1978,10 @@ export function HistoryScreen() {
 
         {sessions.length > 0 && (
           <div
-            className="flex items-center gap-2 px-3.5 bg-[#FDFAF5] border border-[#E8E0D4] focus-within:border-[#C8522A] transition-colors"
-            style={{ height: 44, borderRadius: 14 }}
+            className="flex items-center gap-2 px-3 bg-[#FDFAF5] transition-[box-shadow] focus-within:shadow-[0_0_0_1.5px_rgba(168,64,28,0.45)]"
+            style={{ height: 36, borderRadius: 10, boxShadow: "0 0 0 1px rgba(26,18,8,0.09)" }}
           >
-            <Search size={16} strokeWidth={1.9} color="rgba(26,18,8,0.45)" className="shrink-0" />
+            <Search size={14} strokeWidth={1.9} color="rgba(26,18,8,0.45)" className="shrink-0" />
             <input
               ref={searchInputRef}
               type="text"
@@ -1980,7 +1989,7 @@ export function HistoryScreen() {
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search loaded sessions…"
               aria-label="Search loaded sessions"
-              className="flex-1 min-w-0 outline-none bg-transparent text-[14px] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.42)]"
+              className="flex-1 min-w-0 outline-none bg-transparent text-[13.5px] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.42)]"
               style={{ fontFamily: "'DM Sans', sans-serif" }}
             />
             {query && (
@@ -1992,9 +2001,9 @@ export function HistoryScreen() {
                 }}
                 aria-label="Clear search"
                 className="cursor-pointer shrink-0 flex items-center justify-center rounded-full"
-                style={{ width: 30, height: 30, border: "none", backgroundColor: "rgba(26,18,8,0.06)", color: "rgba(26,18,8,0.55)" }}
+                style={{ width: 24, height: 24, border: "none", backgroundColor: "rgba(26,18,8,0.06)", color: "#6B5E52" }}
               >
-                <X size={14} strokeWidth={2.2} />
+                <X size={12} strokeWidth={2.2} />
               </button>
             )}
           </div>
@@ -2047,7 +2056,7 @@ export function HistoryScreen() {
                   fontFamily: "'DM Sans', sans-serif",
                   fontSize: 11.5,
                   fontWeight: 600,
-                  color: "rgba(26,18,8,0.52)",
+                  color: "#6B5E52",
                   marginBottom: 10,
                 }}
               >
@@ -2088,11 +2097,11 @@ export function HistoryScreen() {
 
         {!loading && sessions.length > 0 && (
           <div className="mt-2.5 flex flex-col items-end gap-0.5">
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", margin: 0 }}>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#6B5E52", margin: 0 }}>
               {sessionCountLabel}
             </p>
             {showScopeHint && (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.45)", margin: 0 }}>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#6B5E52", margin: 0 }}>
                 Search and filters cover loaded sessions only.
               </p>
             )}
@@ -2268,13 +2277,13 @@ export function HistoryScreen() {
                     ? hasMore
                       ? "No matches in loaded sessions"
                       : "No matching sessions"
-                    : "Your story starts here."}
+                    : "No saved results yet"}
                 </p>
                 <p
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
                     fontSize: 13.5,
-                    color: "rgba(26,18,8,0.55)",
+                    color: "#6B5E52",
                     textAlign: "center",
                     marginBottom: hasActiveSearchOrFilter ? 0 : 16,
                     lineHeight: 1.5,
@@ -2284,7 +2293,7 @@ export function HistoryScreen() {
                     ? hasMore
                       ? "Older sessions aren’t loaded yet. Load more to keep looking."
                       : "Try a different search or filter."
-                    : "Analyze a screenshot or type out a message to get started."}
+                    : "Your Quick replies will appear here. Find conversations in the Chat menu."}
                 </p>
                 {!hasActiveSearchOrFilter && (
                   <button
@@ -2306,7 +2315,7 @@ export function HistoryScreen() {
                       boxShadow: "0 4px 12px rgba(200,82,42,0.18)",
                     }}
                   >
-                    Start your first session →
+                    Open Quick
                   </button>
                 )}
               </div>
@@ -2422,7 +2431,7 @@ export function HistoryScreen() {
                             </span>
                           )}
                           {screenshots.length > 0 && (
-                            <span className="inline-flex items-center gap-1" style={{ color: "rgba(26,18,8,0.55)" }}>
+                            <span className="inline-flex items-center gap-1" style={{ color: "#6B5E52" }}>
                               <Image size={12} strokeWidth={2} />
                               <span style={{ fontSize: 11.5, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
                                 {screenshots.length}

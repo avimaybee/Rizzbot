@@ -9,8 +9,10 @@ import {
   formatContinuationStart,
   getSystemFor,
   hasLedgerPatchChanges,
+  isToolNarrationPreamble,
   resolveRevisionSource,
   sanitizeRelationshipStage,
+  truncateAtWord,
   validateLedgerPatchArgs,
   validateRevisionCard,
   validateThinkDeeperArgs,
@@ -166,6 +168,9 @@ test("explicit memory requests are detected for the save safety net", () => {
   for (const t of yes) expect(EXPLICIT_MEMORY_RE.test(t)).toBe(true);
   const no = [
     "what did i tell you before?",
+    "do you remember her?",
+    "remember when i said that?",
+    "he told me to forget about it",
     "what is the memory thing in this app?",
     "that backend is a mess",
     "tell me about yourself",
@@ -1353,6 +1358,250 @@ test("saved threads strip copied timestamp labels from assistant bubbles", async
     expect(response.status).toBe(200);
     const body = await response.json() as any;
     expect(body.turns[0].assistantText).toBe("bruh what\n\ni was just playing along");
+  } finally {
+    db.sqlite.close();
+  }
+});
+
+
+test("a single screenshot can be copied before the full deck, with stable deduplicated choices after completion", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('pictures','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  let finish!: () => void;
+  const full = new Promise<void>(resolve => { finish = resolve; });
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    calls.push(body.reasoning.effort);
+    if (body.stream) {
+      expect(JSON.stringify(body.input)).toContain("how was the set?");
+      return emberStream("how was it?");
+    }
+    if (body.reasoning.effort === "high") return emberJson({ real: ["who opened?", "how was the set?"] });
+    await full;
+    return emberJson({ real: ["Who opened?", "you made the train!"], smooth: ["you made the train!"], playful: ["lol"], bold: ["worth it?"], yourStyle: [[{ text: "wait", replyTo: "the gig" }, "tell me more"]] });
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", RIZZBOT_MEDIA: { get: async () => ({ arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }) } },
+      data: { user: { uid: "test" } }, waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({
+        threadId: "pictures", turnId: "first", action: "draft", text: "", attachmentKeys: ["chat/test/pictures/first/1.webp"],
+      }) }),
+    });
+    const events: any[] = [];
+    for await (const bytes of response.body as any) {
+      const event = JSON.parse(new TextDecoder().decode(bytes));
+      events.push(event);
+      if (event.type === "draft_preview") {
+        expect(event.card.suggestions.real[0].bubbles[0].text).toBe("who opened?");
+        expect((await db.prepare("SELECT card_json FROM chat_turns WHERE id='first'").first() as any).card_json).toBeNull();
+        const followup = await threadHandler({
+          env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+          data: { user: { uid: "test" } }, waitUntil: () => {},
+          request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({
+            threadId: "pictures", turnId: "next", text: "shorten the second one",
+          }) }),
+        });
+        expect(await followup.text()).toContain("how was it?");
+        finish();
+      }
+    }
+    expect(calls.sort()).toEqual(["high", "max", "minimal"]);
+    const deck = events.find(e => e.type === "done").turn.card;
+    expect(deck.suggestions.real.map((o: any) => o.bubbles[0].text)).toEqual(["who opened?", "how was the set?", "you made the train!"]);
+    expect(deck.suggestions.yourStyle[0].bubbles[0].replyTo).toBe("the gig");
+  } finally { finish(); globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("corrupt memory cannot be mistaken for an empty account or overwritten", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  await db.prepare("INSERT INTO chat_ledgers VALUES ('test',?,0,?)").bind("broken", new Date().toISOString()).run();
+  try {
+    for (const method of ["GET", "PATCH"]) {
+      const response = await ledgerHandler({ env: { RIZZBOT_DATA: db }, data: { user: { uid: "test" } },
+        request: new Request("https://test/api/chat/ledger", { method, body: method === "PATCH" ? JSON.stringify({ revision: 0, op: "add", text: "new" }) : undefined }) });
+      expect(response.status).toBe(503);
+    }
+    expect((await db.prepare("SELECT entries_json FROM chat_ledgers").first() as any).entries_json).toBe("broken");
+  } finally { db.sqlite.close(); }
+});
+
+test("settings read failures disable automatic learning without changing new-user defaults", async () => {
+  const { loadUserSettings } = await import("../api/chat/settings");
+  const db = sqliteD1();
+  try {
+    const unavailable = await loadUserSettings(db, "test");
+    expect(unavailable.autoLearnVoice).toBe(false);
+    expect(unavailable.autoSaveMemory).toBe(false);
+    await ensureAppSchema(db);
+    const defaults = await loadUserSettings(db, "test");
+    expect(defaults.autoLearnVoice).toBe(true);
+    expect(defaults.autoSaveMemory).toBe(true);
+  } finally { db.sqlite.close(); }
+});
+
+test("isToolNarrationPreamble catches filler preambles and preserves substantive observations", () => {
+  expect(isToolNarrationPreamble("gimme a sec to look closer")).toBe(true);
+  expect(isToolNarrationPreamble("let me look closer")).toBe(true);
+  expect(isToolNarrationPreamble("aight bet, running it myself right now")).toBe(true);
+  expect(isToolNarrationPreamble("let me line up a few replies")).toBe(true);
+  expect(isToolNarrationPreamble("hold on checking that")).toBe(true);
+  expect(isToolNarrationPreamble("that's a weird shift after tuesday")).toBe(false);
+  expect(isToolNarrationPreamble("she's just matching your pace, nothing looks off")).toBe(false);
+});
+
+test("truncateAtWord avoids mid-word truncation", () => {
+  const text = "He later clarified that she actually meant next Friday after exams finish";
+  const cut = truncateAtWord(text, 24);
+  expect(cut.length).toBeLessThanOrEqual(24);
+  expect(cut).toBe("He later clarified that");
+  expect(truncateAtWord("short text", 24)).toBe("short text");
+});
+
+test("structured person-aware dated memories round-trip via ledger API and render into context", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  try {
+    const addRes = await ledgerHandler({
+      env: { RIZZBOT_DATA: db },
+      data: { user: { uid: "test" } },
+      request: new Request("https://test/api/chat/ledger", {
+        method: "PATCH",
+        body: JSON.stringify({
+          revision: 0,
+          op: "add",
+          text: "Moving to Bangalore in May for a new design job",
+          person: "Maya",
+          kind: "person",
+          label: "life update",
+        }),
+      }),
+    });
+    expect(addRes.status).toBe(200);
+    const added = await addRes.json() as any;
+    expect(added.entries).toHaveLength(1);
+    expect(added.entries[0].person).toBe("Maya");
+    expect(added.entries[0].kind).toBe("person");
+    expect(typeof added.entries[0].createdAt).toBe("string");
+
+    const msgs = buildConversationalMessages({
+      vibe: "balanced",
+      ledger: added.entries,
+      threadNote: "",
+      history: [],
+      currentText: "hey",
+    });
+    const ctx = msgs[0].content;
+    expect(ctx).toContain("person:Maya");
+    expect(ctx).toContain("Moving to Bangalore in May");
+    expect(ctx).toContain("never project one person's facts onto someone else");
+
+    const stamped = applyLedgerPatch(
+      [],
+      { upserts: [{ text: "Prefers short dry replies", kind: "preference" }], deletes: [] },
+      { now: "2026-12-10T10:00:00.000Z", threadId: "thr-1", turnId: "turn-1" },
+    );
+    expect(stamped.entries[0].kind).toBe("preference");
+    expect(stamped.entries[0].createdAt).toBe("2026-12-10T10:00:00.000Z");
+    expect(stamped.entries[0].sourceThreadId).toBe("thr-1");
+    expect(stamped.entries[0].sourceTurnId).toBe("turn-1");
+  } finally {
+    db.sqlite.close();
+  }
+});
+
+test("think_deeper suppresses tool-narration preamble and avoids emitting filler before the deep read", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('suppress-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (_url: any, init: any) => {
+    calls++;
+    const body = JSON.parse(init.body);
+    if (calls === 1) {
+      return emberToolStream([{ name: "think_deeper", args: { tier: "max", reason: "nuance" } }], "gimme a sec, let me look closer");
+    }
+    // Turn 2 should not receive the dropped filler or a fake assistant placeholder
+    const inputJson = JSON.stringify(body.input);
+    expect(inputJson).not.toContain("thinking it through");
+    expect(inputJson).not.toContain("gimme a sec");
+    return emberStream("she's just busy, don't spiral over two hours");
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", {
+        method: "POST",
+        body: JSON.stringify({ threadId: "suppress-thread", turnId: "suppress-turn", text: "she took 2 hours am i cooked" }),
+      }),
+    });
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const done = events.find((e) => e.type === "done");
+    expect(done?.turn.assistantText).toBe("she's just busy, don't spiral over two hours");
+    const deltas = events.filter((e) => e.type === "delta").map((e) => e.text).join("");
+    expect(deltas).not.toContain("gimme a sec");
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.sqlite.close();
+  }
+});
+
+test("finalizeRevisionVariations recovers single-bubble edit even if model echoes untouched sibling lines", () => {
+  const source = [
+    { text: "first line", replyTo: null },
+    { text: "second line", replyTo: "her question" },
+    { text: "third line", replyTo: null },
+  ];
+  const finalized = finalizeRevisionVariations(
+    [
+      {
+        bubbles: [
+          { text: "first line", replyTo: null },
+          { text: "drier second line", replyTo: null },
+          { text: "third line", replyTo: null },
+        ],
+      },
+    ],
+    { bubbles: source },
+    1,
+  );
+  expect(finalized).toHaveLength(1);
+  expect(finalized[0].bubbles).toEqual([
+    { text: "first line", replyTo: null },
+    { text: "drier second line", replyTo: "her question" },
+    { text: "third line", replyTo: null },
+  ]);
+});
+
+test("saved thread preserves previewCard while a turn is still drafting", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  const preview = { suggestions: { real: [{ bubbles: [{ text: "quick preview line", replyTo: null }] }] } };
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('preview-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO chat_turns (id,thread_id,uid,user_text,attachments,assistant_text,status,draft_request,attempt,started_at,created_at) VALUES ('preview-turn','preview-thread','test','','[]','','drafting',?,1,?,?)")
+    .bind(JSON.stringify({ kind: "full", preview }), now, now).run();
+  try {
+    const response = await savedThreadHandler({
+      env: { RIZZBOT_DATA: db },
+      data: { user: { uid: "test" } },
+      request: new Request("https://test/api/chat/threads/preview-thread"),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as any;
+    expect(body.turns[0].status).toBe("drafting");
+    expect(body.turns[0].previewCard?.suggestions?.real?.[0]?.bubbles?.[0]?.text).toBe("quick preview line");
   } finally {
     db.sqlite.close();
   }

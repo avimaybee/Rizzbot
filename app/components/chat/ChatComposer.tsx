@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { CornerDownRight, ImagePlus, Mic, Plus, Send, Square, Trash2, X } from "lucide-react";
+import { CornerDownRight, ImagePlus, Mic, Send, Square, Trash2, X } from "lucide-react";
 import { MAX_QUICK_SCREENSHOTS, optimizeImageFile } from "../../utils/imageOptimize";
 import { getSupportedMimeType } from "../../hooks/useVoiceRecorder";
 import { transcribeAudio } from "../../../services/voiceService";
@@ -23,6 +23,7 @@ interface ChatComposerProps {
   onAttachmentsChange: (v: ComposerAttachment[]) => void;
   sending: boolean;
   preparing: boolean;
+  pickerRef: React.RefObject<HTMLInputElement | null>;
   onSend: () => void;
   onStop?: () => void;
   quoteReply?: ReplyQuote | null;
@@ -68,7 +69,7 @@ function formatVoiceTime(totalSeconds: number): string {
 
 export function ChatComposer(props: ChatComposerProps) {
   const { draft, onDraftChange, attachments, onAttachmentsChange, sending, preparing, onSend } = props;
-  const fileRef = useRef<HTMLInputElement | null>(null);
+  const fileRef = props.pickerRef;
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [recording, setRecording] = useState(false);
   const [requestingMic, setRequestingMic] = useState(false);
@@ -272,6 +273,23 @@ export function ChatComposer(props: ChatComposerProps) {
       setOptimizing(false);
     }
   };
+
+  // Native paste belongs to the focused editor. On an empty page, forward an
+  // explicit image paste to the composer as if the user had tapped it first.
+  useEffect(() => {
+    const paste = (event: ClipboardEvent) => {
+      const input = props.textareaRef.current;
+      if (!input || event.defaultPrevented || !event.clipboardData || input.disabled ||
+          document.querySelector('dialog[open], [aria-modal="true"]') ||
+          (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable]'))) return;
+      if (!Array.from(event.clipboardData.items).some(item => item.type.startsWith("image/"))) return;
+      event.preventDefault();
+      input.focus({ preventScroll: true });
+      input.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: event.clipboardData }));
+    };
+    document.addEventListener("paste", paste);
+    return () => document.removeEventListener("paste", paste);
+  }, [props.textareaRef]);
 
   const runTranscribeBlob = async (blob: Blob) => {
     if (!blob || blob.size < 64) {
@@ -547,22 +565,13 @@ export function ChatComposer(props: ChatComposerProps) {
             style={{ overflow: "hidden" }}
             className="mb-1.5"
           >
-          <div className="flex items-center justify-between gap-2 px-0.5 mb-1.5">
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.55)" }}>
-              {attachments.length} / {MAX_QUICK_SCREENSHOTS} image{attachments.length > 1 ? "s" : ""} attached
-            </span>
-            {attachments.length > 1 && (
-              <button
-                type="button"
-                onClick={() => onAttachmentsChange([])}
-                className="cursor-pointer shrink-0 inline-flex items-center rounded-full transition-colors hover:bg-[#EFE6DA]"
-                style={{ height: 26, padding: "0 10px", border: "none", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.68)" }}
-              >
-                Clear all
-              </button>
-            )}
-          </div>
-          <div className="flex gap-2 overflow-x-auto pb-1.5 pt-1.5" role="list" aria-label="Attached images">
+          {attachments.length > 1 && (
+            <div className="flex items-center justify-between px-1 text-[11.5px] text-[#66594e]">
+              <span style={{ fontFamily: "'JetBrains Mono', monospace" }}>{attachments.length}/{MAX_QUICK_SCREENSHOTS} images</span>
+              <button type="button" className="h-7 px-2 rounded-md font-medium cursor-pointer hover:bg-[#EFE6DA]" onClick={() => onAttachmentsChange([])}>Clear all</button>
+            </div>
+          )}
+          <div className="flex gap-1.5 overflow-x-auto pb-1 pt-1.5" role="list" aria-label="Attached images">
             {attachments.map((a, i) => (
               <div key={a.id} role="listitem" className="relative shrink-0">
                 <button
@@ -573,39 +582,26 @@ export function ChatComposer(props: ChatComposerProps) {
                   className="cursor-pointer block"
                   style={{ background: "none", border: "none", padding: 0 }}
                 >
-                  <img src={a.preview} alt={`Attached image ${i + 1}`} style={{ width: 60, height: 60, borderRadius: 12, objectFit: "cover", border: "1px solid #E8E0D4" }} />
+                  <img src={a.preview} alt={`Attached image ${i + 1}`} style={{ width: 56, height: 68, borderRadius: 10, objectFit: "cover", objectPosition: "bottom", boxShadow: "0 0 0 1px rgba(26,18,8,0.1)" }} />
                 </button>
-                <span aria-hidden="true" style={{ position: "absolute", left: 4, bottom: 4, backgroundColor: "rgba(26,18,8,0.68)", color: "#fff", fontSize: 10, fontWeight: 600, borderRadius: 6, padding: "1px 5px", fontFamily: "'DM Sans', sans-serif" }}>{i + 1}</span>
+                {attachments.length > 1 && <span aria-hidden="true" style={{ pointerEvents: "none", position: "absolute", left: 3, bottom: 3, backgroundColor: "rgba(26,18,8,0.72)", color: "#fff", fontSize: 9.5, fontWeight: 600, borderRadius: 5, padding: "0.5px 4px", fontFamily: "'JetBrains Mono', monospace" }}>{i + 1}</span>}
                 <button
                   type="button"
                   onClick={() => removeAttachmentAt(i)}
                   aria-label={`Remove image ${i + 1} of ${attachments.length}`}
                   className="cursor-pointer group"
-                  style={{ position: "absolute", top: -6, right: -6, width: 44, height: 44, background: "transparent", border: "none", padding: 0, display: "flex", alignItems: "flex-start", justifyContent: "flex-end" }}
+                  style={{ position: "absolute", top: -5, right: -5, width: 28, height: 28, background: "transparent", border: "none", padding: 0, display: "flex", alignItems: "flex-start", justifyContent: "flex-end" }}
                 >
                   <span
                     aria-hidden="true"
-                    className="transition-transform group-hover:scale-105 group-active:scale-95"
-                    style={{ width: 22, height: 22, borderRadius: "50%", backgroundColor: "#1A1208", border: "2px solid #F5EFE6", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 1px 4px rgba(0,0,0,0.2)" }}
+                    className="transition-transform group-hover:scale-105 group-active:scale-90"
+                    style={{ width: 18, height: 18, borderRadius: "50%", backgroundColor: "#1A1208", border: "1.5px solid #F5EFE6", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 1px 3px rgba(0,0,0,0.2)" }}
                   >
-                    <X size={11} strokeWidth={2.5} />
+                    <X size={10} strokeWidth={2.5} />
                   </span>
                 </button>
               </div>
             ))}
-            {attachments.length < MAX_QUICK_SCREENSHOTS && (
-              <button
-                type="button"
-                onClick={openFilePicker}
-                aria-label="Add more images"
-                title="Add more images"
-                className="cursor-pointer shrink-0 flex flex-col items-center justify-center gap-0.5 transition-colors hover:bg-[#F5E8E0]/60"
-                style={{ width: 60, height: 60, borderRadius: 12, border: "1.5px dashed #D6CBBF", backgroundColor: "#FDFAF5", color: "rgba(26,18,8,0.55)" }}
-              >
-                <Plus size={18} strokeWidth={2} />
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, fontWeight: 600 }}>Add</span>
-              </button>
-            )}
           </div>
         </motion.div>
         )}
@@ -629,28 +625,28 @@ export function ChatComposer(props: ChatComposerProps) {
           if (target?.closest("button, input, textarea, select, a, label, [role='button'], [contenteditable='true']")) return;
           props.textareaRef.current?.focus();
         }}
-        className="transition-colors duration-150 border border-[#E4D9CB] focus-within:border-[#C8522A]/45"
-        style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: "6px 8px" }}
+        className="transition-[box-shadow,background-color] duration-150 focus-within:shadow-[0_0_0_1.5px_rgba(168,64,28,0.45),0_2px_8px_rgba(26,18,8,0.05)]"
+        style={{ backgroundColor: "#FDFAF5", borderRadius: 15, padding: "3px 4px", boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 1px 2px rgba(26,18,8,0.04)" }}
       >
         <AnimatePresence initial={false}>
           {props.refineLabel && (
             <motion.div
               key="refine-strip"
               initial={{ opacity: 0, height: 0, marginBottom: 0 }}
-              animate={{ opacity: 1, height: "auto", marginBottom: 6 }}
+              animate={{ opacity: 1, height: "auto", marginBottom: 3 }}
               exit={{ opacity: 0, height: 0, marginBottom: 0 }}
-              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
               style={{ overflow: "hidden" }}
             >
               <div
-                className="flex items-center gap-2 pl-2.5 pr-0 rounded-xl"
+                className="flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-[10px]"
                 style={{
                   backgroundColor: "#F5EFE6",
-                  borderLeft: "2.5px solid #C8522A",
+                  borderLeft: "2px solid #C8522A",
                 }}
               >
-                <CornerDownRight size={13} strokeWidth={2.2} color="#C8522A" className="shrink-0" />
-                <span className="truncate flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#1A1208" }}>
+                <CornerDownRight size={12} strokeWidth={2.2} color="#C8522A" className="shrink-0" />
+                <span className="truncate flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#1A1208" }}>
                   {props.refineLabel}
                 </span>
                 {props.onClearRefine && (
@@ -658,10 +654,10 @@ export function ChatComposer(props: ChatComposerProps) {
                     type="button"
                     onClick={props.onClearRefine}
                     aria-label="Clear refinement reference"
-                    className="cursor-pointer shrink-0 rounded-full hover:bg-black/5 flex items-center justify-center"
-                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", width: 44, height: 44, padding: 0 }}
+                    className="cursor-pointer shrink-0 rounded-md hover:bg-black/5 flex items-center justify-center"
+                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", width: 26, height: 26, padding: 0 }}
                   >
-                    <X size={13} />
+                    <X size={12} />
                   </button>
                 )}
               </div>
@@ -671,28 +667,28 @@ export function ChatComposer(props: ChatComposerProps) {
             <motion.div
               key="quote-strip"
               initial={{ opacity: 0, height: 0, marginBottom: 0 }}
-              animate={{ opacity: 1, height: "auto", marginBottom: 6 }}
+              animate={{ opacity: 1, height: "auto", marginBottom: 3 }}
               exit={{ opacity: 0, height: 0, marginBottom: 0 }}
-              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
               style={{ overflow: "hidden" }}
             >
               <div
-                className="flex items-center gap-2 pl-2.5 pr-0 rounded-xl"
+                className="flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-[10px]"
                 style={{
                   backgroundColor: "#F5EFE6",
-                  borderLeft: "2.5px solid #C8522A",
+                  borderLeft: "2px solid #C8522A",
                 }}
               >
                 <div className="min-w-0 flex-1">
                   <p
                     className="truncate"
-                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#9E3B1A", margin: 0, lineHeight: 1.25 }}
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 600, color: "#9E3B1A", margin: 0, lineHeight: 1.2 }}
                   >
                     {props.quoteReply.author}
                   </p>
                   <p
                     className="truncate"
-                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.66)", margin: 0, lineHeight: 1.3 }}
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.66)", margin: 0, lineHeight: 1.28 }}
                   >
                     {props.quoteReply.text}
                   </p>
@@ -702,10 +698,10 @@ export function ChatComposer(props: ChatComposerProps) {
                     type="button"
                     onClick={props.onClearQuote}
                     aria-label="Clear quoted reply"
-                    className="cursor-pointer shrink-0 rounded-full hover:bg-black/5 flex items-center justify-center"
-                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", width: 44, height: 44, padding: 0 }}
+                    className="cursor-pointer shrink-0 rounded-md hover:bg-black/5 flex items-center justify-center"
+                    style={{ background: "none", border: "none", color: "rgba(26,18,8,0.45)", width: 26, height: 26, padding: 0 }}
                   >
-                    <X size={13} />
+                    <X size={12} />
                   </button>
                 )}
               </div>
@@ -778,12 +774,12 @@ export function ChatComposer(props: ChatComposerProps) {
                 </span>
               </>
             )}
-            <button type="button" onClick={cancelRecording} className="cursor-pointer shrink-0 transition-colors hover:bg-[#F5EFE6] px-3 @max-[300px]:px-2.5" style={{ height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
+            <button type="button" onClick={cancelRecording} className="cursor-pointer shrink-0 transition-colors hover:bg-[#F5EFE6] px-2.5" style={{ height: 34, borderRadius: 9, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
               {transcribing || requestingMic ? "Cancel" : "Discard"}
             </button>
             {!transcribing && !requestingMic && (
-              <button type="button" onClick={transcribeRecording} className="cursor-pointer shrink-0 flex items-center gap-1.5 px-3 @max-[300px]:px-2.5 transition-transform active:scale-95" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>
-                {recording && <Square size={11} fill="#fff" className="hidden @[300px]:block" />}
+              <button type="button" onClick={transcribeRecording} className="cursor-pointer shrink-0 flex items-center gap-1.5 px-3 transition-transform active:scale-95" style={{ height: 34, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600 }}>
+                {recording && <Square size={10} fill="#fff" className="hidden @[300px]:block" />}
                 Transcribe
               </button>
             )}
@@ -796,7 +792,7 @@ export function ChatComposer(props: ChatComposerProps) {
             transition={{ duration: 0.14 }}
           >
             <label htmlFor="chat-composer-input" className="sr-only">Message Kai</label>
-            <div className="flex items-end gap-1">
+            <div className="flex items-end gap-0.5">
               <input
                 ref={fileRef}
                 type="file"
@@ -815,20 +811,20 @@ export function ChatComposer(props: ChatComposerProps) {
                 onClick={openFilePicker}
                 aria-label="Attach up to 10 images"
                 title="Attach images (up to 10)"
-                className="cursor-pointer shrink-0 flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
-                style={{ width: 44, height: 44, border: "none", background: "none", color: attachments.length > 0 ? "#C8522A" : "rgba(26,18,8,0.62)" }}
+                className="cursor-pointer shrink-0 flex items-center justify-center rounded-lg transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.93]"
+                style={{ width: 34, height: 34, border: "none", background: "none", color: attachments.length > 0 ? "#C8522A" : "rgba(26,18,8,0.58)" }}
               >
-                <ImagePlus size={19} />
+                <ImagePlus size={17} strokeWidth={1.9} />
               </button>
               <button
                 type="button"
                 onClick={() => void startRecording()}
                 aria-label="Record voice"
                 title="Voice note"
-                className="cursor-pointer shrink-0 flex items-center justify-center rounded-xl transition-colors hover:bg-[#F5E8E0]/60"
-                style={{ width: 44, height: 44, border: "none", background: "none", color: "rgba(26,18,8,0.62)" }}
+                className="cursor-pointer shrink-0 flex items-center justify-center rounded-lg transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.93]"
+                style={{ width: 34, height: 34, border: "none", background: "none", color: "rgba(26,18,8,0.58)" }}
               >
-                <Mic size={19} />
+                <Mic size={17} strokeWidth={1.9} />
               </button>
               <textarea
                 id="chat-composer-input"
@@ -872,10 +868,10 @@ export function ChatComposer(props: ChatComposerProps) {
                     if (canSend) onSend();
                   }
                 }}
-                placeholder={attachments.length > 0 ? "Add context or ask what to reply…" : "Message Kai…"}
+                placeholder="Message Kai…"
                 rows={1}
                 className="border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 placeholder:text-[#7D6F61]"
-                style={{ flex: 1, minWidth: 0, resize: "none", overflowY: "auto", background: "transparent", border: "none", outline: "none", boxShadow: "none", padding: "10px 6px", fontFamily: "'DM Sans', sans-serif", fontSize: 16, color: "#1A1208", minHeight: 44, maxHeight: 160, lineHeight: "24px" }}
+                style={{ flex: 1, minWidth: 0, resize: "none", overflowY: "auto", background: "transparent", border: "none", outline: "none", boxShadow: "none", padding: "6.5px 4px", fontFamily: "'DM Sans', sans-serif", fontSize: 15, color: "#1A1208", minHeight: 34, maxHeight: 140, lineHeight: "21px", letterSpacing: "-0.006em" }}
               />
               {sending && props.onStop ? (
                 <button
@@ -883,10 +879,10 @@ export function ChatComposer(props: ChatComposerProps) {
                   onClick={() => { haptics.light(); props.onStop?.(); }}
                   aria-label="Stop generating"
                   title="Stop generating"
-                  className="cursor-pointer shrink-0 flex items-center justify-center transition-all active:scale-95 hover:opacity-90"
-                  style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: "#1A1208", color: "#fff" }}
+                  className="cursor-pointer shrink-0 flex items-center justify-center transition-all active:scale-92 hover:opacity-90"
+                  style={{ width: 34, height: 34, borderRadius: 10, border: "none", backgroundColor: "#1A1208", color: "#fff" }}
                 >
-                  <Square size={14} fill="#fff" />
+                  <Square size={12} fill="#fff" />
                 </button>
               ) : (
                 <button
@@ -895,10 +891,10 @@ export function ChatComposer(props: ChatComposerProps) {
                   disabled={!canSend}
                   aria-label="Send message"
                   title="Send"
-                  className={`${canSend ? "cursor-pointer hover:opacity-95 active:scale-95" : "cursor-default"} shrink-0 flex items-center justify-center transition-all`}
-                  style={{ width: 44, height: 44, borderRadius: 22, border: "none", backgroundColor: canSend ? "#A8401C" : "#E8E0D4", color: "#fff", opacity: canSend ? 1 : 0.6 }}
+                  className={`${canSend ? "cursor-pointer hover:opacity-95 active:scale-92" : "cursor-default"} shrink-0 flex items-center justify-center transition-all`}
+                  style={{ width: 34, height: 34, borderRadius: 10, border: "none", backgroundColor: canSend ? "#A8401C" : "#E8E0D4", color: "#fff", opacity: canSend ? 1 : 0.65 }}
                 >
-                  <Send size={17} />
+                  <Send size={15} strokeWidth={2.1} />
                 </button>
               )}
             </div>

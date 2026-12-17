@@ -17,19 +17,19 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
       aria-label="The Read"
       style={{
         backgroundColor: '#FDFAF5',
-        border: '1px solid rgba(26, 18, 8, 0.09)',
-        borderRadius: 16,
-        padding: '14px 16px',
+        boxShadow: '0 0 0 1px rgba(26, 18, 8, 0.08), 0 1px 2px rgba(26, 18, 8, 0.03)',
+        borderRadius: 12,
+        padding: '10px 12px',
         fontFamily: "'DM Sans', sans-serif",
       }}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
+        <div className="flex items-center gap-1.5">
           <span
             aria-hidden="true"
             style={{
-              width: 6,
-              height: 6,
+              width: 5,
+              height: 5,
               borderRadius: '50%',
               backgroundColor: '#C8522A',
               flexShrink: 0,
@@ -38,9 +38,9 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
           <h3
             style={{
               fontFamily: "'DM Sans', sans-serif",
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: 600,
-              letterSpacing: '0.1em',
+              letterSpacing: '0.09em',
               textTransform: 'uppercase',
               color: '#9E3B1A',
               margin: 0,
@@ -52,19 +52,19 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
 
         {shouldWait && (
           <span
-            className="inline-flex items-center gap-1.5"
+            className="inline-flex items-center gap-1"
             style={{
-              padding: '3px 10px',
-              borderRadius: 999,
-              fontSize: 11,
+              padding: '2px 8px',
+              borderRadius: 6,
+              fontSize: 10.5,
               fontWeight: 600,
               backgroundColor: '#FEF3E2',
               color: '#7A5400',
-              border: '1px solid rgba(212,168,83,0.35)',
+              boxShadow: '0 0 0 1px rgba(212,168,83,0.35)',
             }}
           >
-            <Clock size={12} strokeWidth={2} color="#B8860B" />
-            Hold off before sending
+            <Clock size={11} strokeWidth={2} color="#B8860B" />
+            Hold off
           </span>
         )}
       </div>
@@ -72,8 +72,9 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
       <p
         style={{
           fontFamily: "'DM Sans', sans-serif",
-          fontSize: 14.5,
-          lineHeight: 1.55,
+          fontSize: 13.5,
+          lineHeight: 1.48,
+          letterSpacing: '-0.005em',
           color: '#1A1208',
           margin: 0,
         }}
@@ -83,39 +84,39 @@ export const FriendSummaryCard: React.FC<FriendSummaryCardProps> = ({
 
       {extractedUnrepliedMessages.length > 0 && (
         <div
-          className="mt-3 pt-2.5"
-          style={{ borderTop: '1px solid #E8E0D4' }}
+          className="mt-2 pt-2"
+          style={{ borderTop: '1px solid rgba(26, 18, 8, 0.07)' }}
         >
           <div
-            className="flex items-center gap-1.5 mb-2"
+            className="flex items-center gap-1.5 mb-1.5"
             style={{
-              fontSize: 10.5,
+              fontSize: 10,
               fontWeight: 600,
-              letterSpacing: '0.1em',
+              letterSpacing: '0.08em',
               textTransform: 'uppercase',
-              color: 'rgba(26,18,8,0.5)',
+              color: 'rgba(26,18,8,0.48)',
             }}
           >
-            <MessageSquareQuote size={12} strokeWidth={2} color="#C8522A" />
+            <MessageSquareQuote size={11} strokeWidth={2} color="#C8522A" />
             <span>
               Replying to {extractedUnrepliedMessages.length} active topic
               {extractedUnrepliedMessages.length > 1 ? 's' : ''}
             </span>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-1">
             {extractedUnrepliedMessages.map((msg, idx) => (
               <span
                 key={idx}
                 className="max-w-full"
                 title={msg}
                 style={{
-                  fontSize: 12,
-                  lineHeight: 1.4,
-                  padding: '4px 10px',
-                  borderRadius: 8,
+                  fontSize: 11.5,
+                  lineHeight: 1.35,
+                  padding: '2.5px 8px',
+                  borderRadius: 7,
                   backgroundColor: '#F5EFE6',
-                  border: '1px solid #E8E0D4',
-                  color: 'rgba(26,18,8,0.7)',
+                  boxShadow: '0 0 0 1px rgba(26,18,8,0.08)',
+                  color: 'rgba(26,18,8,0.72)',
                   whiteSpace: 'normal',
                   overflowWrap: 'anywhere',
                   textAlign: 'left',

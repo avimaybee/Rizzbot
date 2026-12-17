@@ -4,6 +4,23 @@ import { isR2MediaKey } from '../app/utils/imageOptimize';
 
 const blobUrlCache = new Map<string, string>();
 let cacheGeneration = 0;
+const lastUpload = new Map<string, string>();
+
+// Reuse only the latest accepted batch. An account change invalidates even
+// uploads that were still in flight when the old cache was cleared.
+export function cacheAfterUpload(images: UploadableImage[]) {
+  const generation = cacheGeneration;
+  return (keys: string[]) => {
+    if (generation !== cacheGeneration || keys.length !== images.length || !keys.length) return;
+    lastUpload.clear();
+    keys.forEach((key, index) => {
+      const image = images[index];
+      if (isR2MediaKey(key) && /^image\/(?:png|jpeg|webp)$/i.test(image.mimeType)) {
+        lastUpload.set(key, `data:${image.mimeType};base64,${image.data}`);
+      }
+    });
+  };
+}
 const inflightRequests = new Map<string, Promise<string>>();
 
 export interface UploadableImage {
@@ -21,6 +38,7 @@ export async function uploadQuickImagesToR2(
 ): Promise<string[]> {
   if (images.length === 0) return [];
 
+  const cache = cacheAfterUpload(images);
   const authHeaders = await getAuthHeaders();
   const res = await authenticatedFetch('/api/media', {
     method: 'POST',
@@ -42,6 +60,7 @@ export async function uploadQuickImagesToR2(
 
   const data = (await res.json()) as { keys?: string[] };
   if (Array.isArray(data.keys) && data.keys.length === images.length) {
+    cache(data.keys);
     return data.keys;
   }
   throw new Error('R2 upload returned mismatched key count');
@@ -60,7 +79,7 @@ export async function resolveMediaUrl(srcOrKey: string): Promise<string> {
     return `data:image/jpeg;base64,${srcOrKey}`;
   }
 
-  const cached = blobUrlCache.get(srcOrKey);
+  const cached = lastUpload.get(srcOrKey) || blobUrlCache.get(srcOrKey);
   if (cached) return cached;
 
   const existingInflight = inflightRequests.get(srcOrKey);
@@ -93,6 +112,7 @@ export async function resolveMediaUrl(srcOrKey: string): Promise<string> {
 
 export function revokeCachedMediaUrls(): void {
   cacheGeneration++;
+  lastUpload.clear();
   inflightRequests.clear();
   for (const url of blobUrlCache.values()) {
     try {

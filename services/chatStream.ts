@@ -20,6 +20,7 @@ export interface SendTurnInput {
 
 export interface StreamCallbacks {
   onAccepted?: (turnId: string) => void;
+  onDraftPreview?: (card: unknown) => void;
   onDraftStarted?: (turn: any, reconnecting?: boolean) => void;
   onStatus?: (code: string, message: string) => void;
   onSources?: (sources: ChatSource[]) => void;
@@ -133,6 +134,7 @@ export async function readChatStream(body: ReadableStream<Uint8Array>, cb: Strea
     if (terminal && evt.type !== "title") return;
     if (evt.type === "done" || evt.type === "error") terminal = true;
     if (evt.type === "accepted") cb.onAccepted?.(evt.turnId || "");
+    else if (evt.type === "draft_preview" && evt.card?.suggestions) cb.onDraftPreview?.(evt.card);
     else if (evt.type === "draft_started") cb.onDraftStarted?.(evt.turn);
     else if (evt.type === "status") cb.onStatus?.(evt.code || "thinking", typeof evt.message === "string" ? evt.message : "");
     else if (evt.type === "sources" && Array.isArray(evt.sources)) cb.onSources?.(evt.sources);

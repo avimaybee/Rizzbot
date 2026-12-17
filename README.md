@@ -4,7 +4,7 @@ Rizzbot helps users read conversations, talk through relationship dynamics, and 
 
 ## Application
 
-- **Chat** provides a streaming conversation with Kai, screenshot context, reply decks, revisions, quoted replies, and saved threads. Reply options can generate while the conversation continues.
+- **Chat** provides a streaming conversation with Kai, screenshot context, reply decks, revisions, quoted replies, and saved threads. Reply options can generate while the conversation continues. A lone screenshot in a fresh chat starts drafting directly. Regular Chat can show three early replies from a parallel Ember high call while the full deck runs at max. Multiple screenshots without text get a single deeper read in regular Chat. [Mobile flow review](./MOBILE-REVIEW.md)
 - **Quick** turns text or screenshots into reply options across five tones.
 - **My Voice** combines a style quiz, sample analysis, and optional passive learning from screenshots.
 - **Memory** stores durable context across regular chats. Users can review, edit, and clear it in Settings.

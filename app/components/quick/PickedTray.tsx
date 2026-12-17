@@ -27,46 +27,47 @@ export const PickedTray: React.FC<PickedTrayProps> = ({
   return (
     <section
       aria-label="Picked lines"
-      className="mt-3 rounded-[18px] bg-[#FDFAF5] border border-[#E8E0D4] p-4"
-      style={{ boxShadow: "0 2px 10px rgba(26, 18, 8, 0.04)" }}
+      className="mt-2 rounded-[12px] bg-[#FDFAF5] p-3"
+      style={{ boxShadow: "0 0 0 1px rgba(26, 18, 8, 0.085), 0 1px 3px rgba(26, 18, 8, 0.035)" }}
     >
-      <div className="flex items-center justify-between gap-2 mb-2.5 pb-2.5 border-b border-[#E8E0D4]">
-        <span className="text-[11px] uppercase tracking-[0.12em] text-[#C8522A] font-semibold" style={{ fontFamily: "'DM Sans', sans-serif" }}>
+      <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-[#E8E0D4]">
+        <span className="text-[10.5px] uppercase tracking-[0.09em] text-[#9E3B1A] font-semibold" style={{ fontFamily: "'DM Sans', sans-serif" }}>
           Picked lines · {items.length}
         </span>
         <button
           type="button"
           onClick={onClear}
-          className="cursor-pointer inline-flex items-center justify-center text-xs font-medium text-[rgba(26,18,8,0.5)] hover:text-[#1A1208] transition-colors"
-          style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", minHeight: 44, minWidth: 44, padding: "0 8px", margin: "-11px -8px -11px 0" }}
+          className="cursor-pointer inline-flex items-center justify-center text-[11.5px] font-medium text-[rgba(26,18,8,0.52)] hover:text-[#1A1208] transition-colors rounded-md px-1.5"
+          style={{ background: "none", border: "none", fontFamily: "'DM Sans', sans-serif", height: 24 }}
         >
           Clear
         </button>
       </div>
 
-      <div className="space-y-2 overflow-y-auto" style={{ maxHeight: 240 }}>
+      <div className="space-y-1.5 overflow-y-auto" style={{ maxHeight: 200 }}>
         {items.map((item) => (
           <div
             key={item.key}
-            className="flex items-start gap-2.5 rounded-xl bg-[#F5EFE6] border border-[#E8E0D4] px-3 py-2.5"
+            className="flex items-start gap-2 rounded-[9px] bg-[#F5EFE6] px-2.5 py-1.5"
+            style={{ boxShadow: "0 0 0 1px rgba(26,18,8,0.07)" }}
           >
             <span
-              className="shrink-0 text-[10px] uppercase tracking-[0.08em] font-semibold text-[#C8522A] mt-0.5"
+              className="shrink-0 text-[9.5px] uppercase tracking-[0.06em] font-semibold text-[#9E3B1A] mt-0.5"
               style={{ fontFamily: "'DM Sans', sans-serif" }}
             >
               {item.tone}
             </span>
-            <p className="flex-1 text-[13.5px] leading-[1.45] text-[#1A1208] whitespace-pre-wrap break-words m-0" style={{ fontFamily: "'DM Sans', sans-serif" }}>
+            <p className="flex-1 text-[13px] leading-[1.4] text-[#1A1208] whitespace-pre-wrap break-words m-0" style={{ fontFamily: "'DM Sans', sans-serif" }}>
               {item.text}
             </p>
             <button
               type="button"
               onClick={() => onRemove(item.key)}
               aria-label="Remove picked line"
-              className="cursor-pointer shrink-0 flex items-center justify-center rounded-md text-[rgba(26,18,8,0.4)] hover:text-[#1A1208] transition-colors"
-              style={{ background: "none", border: "none", width: 44, height: 44, margin: "-10px -10px -10px -4px", padding: 0 }}
+              className="cursor-pointer shrink-0 flex items-center justify-center rounded-md text-[rgba(26,18,8,0.42)] hover:text-[#1A1208] hover:bg-black/5 transition-colors"
+              style={{ background: "none", border: "none", width: 24, height: 24, padding: 0 }}
             >
-              <X size={13} strokeWidth={2} />
+              <X size={12} strokeWidth={2.2} />
             </button>
           </div>
         ))}
@@ -75,18 +76,19 @@ export const PickedTray: React.FC<PickedTrayProps> = ({
       <button
         type="button"
         onClick={onCopyAll}
-        className="w-full cursor-pointer inline-flex items-center justify-center gap-1.5 rounded-xl font-semibold transition-colors"
+        className="w-full cursor-pointer inline-flex items-center justify-center gap-1.5 rounded-[9px] font-semibold transition-all active:scale-[0.99]"
         style={{
-          marginTop: 10,
-          height: 44,
+          marginTop: 8,
+          height: 34,
           backgroundColor: copied ? "#EAF0EA" : "#F5E8E0",
-          color: copied ? "#466348" : "#A8401C",
+          color: copied ? "#3B5B3F" : "#9E3B1A",
           fontFamily: "'DM Sans', sans-serif",
-          fontSize: 13,
-          border: "1px solid #E8E0D4",
+          fontSize: 12.5,
+          border: "none",
+          boxShadow: copied ? "0 0 0 1px rgba(59,91,63,0.22)" : "0 0 0 1px rgba(168,64,28,0.16)",
         }}
       >
-        {copied ? <Check size={15} strokeWidth={2.5} /> : <Copy size={14} strokeWidth={2} />}
+        {copied ? <Check size={14} strokeWidth={2.5} /> : <Copy size={13} strokeWidth={2} />}
         <span>{copied ? "Copied combined" : `Copy combined (${items.length})`}</span>
       </button>
     </section>

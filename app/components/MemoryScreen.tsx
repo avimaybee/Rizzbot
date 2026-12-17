@@ -1,40 +1,73 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useNavigate } from "react-router";
-import { ChevronLeft, Pencil, Plus, Trash2, X } from "lucide-react";
-import { getLedger, patchLedger, type LedgerEntry } from "../../services/chatApi";
+import { ArrowUpRight, ChevronLeft, Pencil, Plus, Trash2, User, X } from "lucide-react";
+import { getLedger, patchLedger, type LedgerEntry, type LedgerKind } from "../../services/chatApi";
 import { useAppContext } from "../app-context";
 import { useToast } from "./ui/Toast";
 
 type BusyAction = "save" | "delete" | "clear" | "reload" | null;
+type KindFilter = "all" | LedgerKind;
+
+const KIND_FILTERS: { id: KindFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "person", label: "People" },
+  { id: "preference", label: "Prefs" },
+  { id: "event", label: "Events" },
+  { id: "self", label: "About you" },
+];
+
+const KIND_LABELS: Record<LedgerKind, string> = {
+  person: "Person",
+  preference: "Preference",
+  event: "Event",
+  self: "About you",
+};
+
+function formatMemoryDate(iso?: string): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return d.toLocaleDateString(undefined, sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "2-digit" });
+}
 
 const SURFACE = "#FDFAF5";
-const CARD_BORDER = "1px solid rgba(26,18,8,0.09)";
+const CARD_SHADOW = "0 0 0 1px rgba(26,18,8,0.08), 0 1px 2px rgba(26,18,8,0.03)";
 const DISABLED_BG = "#EDE4D7";
 const DISABLED_INK = "rgba(26,18,8,0.55)";
 
-const primaryButton = (disabled: boolean, height = 48): CSSProperties => ({
+const primaryButton = (disabled: boolean, height = 38): CSSProperties => ({
   height,
-  borderRadius: 999,
+  borderRadius: 10,
   border: "none",
   backgroundColor: disabled ? DISABLED_BG : "#A8401C",
   color: disabled ? DISABLED_INK : "#FFFFFF",
   fontFamily: "'DM Sans', sans-serif",
-  fontSize: 14,
+  fontSize: 13.5,
   fontWeight: 600,
   cursor: disabled ? "default" : "pointer",
 });
 
-const secondaryButton = (height = 48): CSSProperties => ({
+const secondaryButton = (height = 38): CSSProperties => ({
   height,
-  borderRadius: 999,
-  border: "1px solid #E8E0D4",
+  borderRadius: 10,
+  border: "1px solid rgba(26,18,8,0.12)",
   backgroundColor: "transparent",
   color: "#1A1208",
   fontFamily: "'DM Sans', sans-serif",
-  fontSize: 14,
-  fontWeight: 600,
+  fontSize: 13.5,
+  fontWeight: 500,
   cursor: "pointer",
 });
+
+type EditorDraft = {
+  id?: string;
+  text: string;
+  label?: string;
+  person?: string;
+  kind?: LedgerKind | "";
+};
 
 export function MemoryScreen() {
   const navigate = useNavigate();
@@ -42,10 +75,12 @@ export function MemoryScreen() {
   const { updateSettingsCounts } = useAppContext();
   const [entries, setEntries] = useState<LedgerEntry[]>([]);
   const [revision, setRevision] = useState(0);
+  const [filter, setFilter] = useState("");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [cap, setCap] = useState(40);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [editing, setEditing] = useState<{ id?: string; text: string; label?: string } | null>(null);
+  const [editing, setEditing] = useState<EditorDraft | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -59,6 +94,7 @@ export function MemoryScreen() {
     setLoadError(null);
     try {
       const res = await getLedger();
+      if (!Array.isArray(res.entries) || !Number.isInteger(res.revision) || !Number.isInteger(res.cap)) throw new Error("Invalid memory response");
       setEntries(res.entries);
       setRevision(res.revision);
       setCap(res.cap);
@@ -80,10 +116,15 @@ export function MemoryScreen() {
     if (!editing) return false;
     if (editing.id) {
       const original = entries.find((entry) => entry.id === editing.id);
-      if (!original) return editing.text.trim() !== "" || (editing.label ?? "").trim() !== "";
-      return editing.text !== original.text || (editing.label ?? "") !== (original.label ?? "");
+      if (!original) return editing.text.trim() !== "" || (editing.label ?? "").trim() !== "" || (editing.person ?? "").trim() !== "";
+      return (
+        editing.text !== original.text ||
+        (editing.label ?? "") !== (original.label ?? "") ||
+        (editing.person ?? "") !== (original.person ?? "") ||
+        (editing.kind ?? "") !== (original.kind ?? "")
+      );
     }
-    return editing.text.trim() !== "" || (editing.label ?? "").trim() !== "";
+    return editing.text.trim() !== "" || (editing.label ?? "").trim() !== "" || (editing.person ?? "").trim() !== "";
   };
 
   const resetEditor = () => {
@@ -131,12 +172,17 @@ export function MemoryScreen() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editing, entries, confirmDelete, confirmClear, busy, confirmDiscard]);
 
-  const openEditor = (next: { id?: string; text: string; label?: string }) => {
+  const openEditor = (next: EditorDraft) => {
     if (busyRef.current) return;
     setEditorError(null);
     setConflict(false);
     setConfirmDiscard(false);
-    setEditing({ ...next, label: next.label ?? "" });
+    setEditing({
+      ...next,
+      label: next.label ?? "",
+      person: next.person ?? "",
+      kind: next.kind ?? "",
+    });
   };
 
   const save = async () => {
@@ -150,7 +196,9 @@ export function MemoryScreen() {
     try {
       const op = editing.id ? ("edit" as const) : ("add" as const);
       const label = (editing.label ?? "").trim();
-      const res = await patchLedger({ revision, op, id: editing.id, text, label });
+      const person = (editing.person ?? "").trim();
+      const kind = editing.kind || undefined;
+      const res = await patchLedger({ revision, op, id: editing.id, text, label, person, kind });
       setEntries(res.entries);
       setRevision(res.revision);
       updateSettingsCounts({ memoryCount: res.entries.length });
@@ -193,6 +241,7 @@ export function MemoryScreen() {
     setEditorError(null);
     try {
       const res = await getLedger();
+      if (!Array.isArray(res.entries) || !Number.isInteger(res.revision) || !Number.isInteger(res.cap)) throw new Error("Invalid memory response");
       setEntries(res.entries);
       setRevision(res.revision);
       setCap(res.cap);
@@ -296,32 +345,53 @@ export function MemoryScreen() {
     else navigate("/settings", { replace: true });
   };
 
+  const query = filter.trim().toLowerCase();
+  const inferredKind = (e: LedgerEntry): LedgerKind => e.kind ?? (e.person ? "person" : "self");
+  const visibleEntries = entries.filter((e) => {
+    if (kindFilter !== "all" && inferredKind(e) !== kindFilter) return false;
+    if (!query) return true;
+    return [
+      e.text,
+      e.label,
+      e.person,
+      e.kind ? KIND_LABELS[e.kind] : undefined,
+      e.source === "agent" ? "From Kai" : "Saved by you",
+    ].some((field) => field?.toLowerCase().includes(query));
+  });
   const atCap = entries.length >= cap;
+  const hasAnyStructured = entries.some((e) => e.kind || e.person);
 
   return (
     <div
       className="relative min-h-screen"
-      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(84px + env(safe-area-inset-bottom))" }}
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
     >
       <div
-        className="relative z-10 px-4 sm:px-5 max-w-[540px] mx-auto"
-        style={{ paddingTop: "calc(16px + env(safe-area-inset-top))" }}
+        className="relative z-10 px-3 sm:px-4 max-w-[520px] mx-auto"
+        style={{ paddingTop: "calc(10px + env(safe-area-inset-top))" }}
       >
-        <header className="flex items-center gap-3 mb-2">
+        <header className="flex items-center gap-2.5 mb-2">
           <button
             type="button"
             onClick={goBack}
             aria-label="Back"
             className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
-            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: SURFACE, border: "1px solid #E8E0D4" }}
+            style={{
+              width: 34,
+              height: 34,
+              borderRadius: 17,
+              backgroundColor: SURFACE,
+              border: "none",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
+            }}
           >
-            <ChevronLeft size={20} color="#1A1208" />
+            <ChevronLeft size={18} color="#1A1208" />
           </button>
           <div className="min-w-0">
             <h1
               style={{
                 fontFamily: "'Cormorant Garamond', Georgia, serif",
-                fontSize: 30,
+                fontSize: 25,
                 fontWeight: 700,
                 lineHeight: 1.05,
                 color: "#1A1208",
@@ -330,7 +400,7 @@ export function MemoryScreen() {
             >
               Memory
             </h1>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52" }}>
               Things Kai remembers across your chats
             </p>
           </div>
@@ -339,24 +409,24 @@ export function MemoryScreen() {
         {conflict && !editing && (
           <div
             role="alert"
-            className="mt-3 flex items-center gap-3 px-3.5 py-2.5 rounded-xl"
+            className="mt-2.5 flex items-center gap-2.5 px-3 py-2 rounded-[11px]"
             style={{
               backgroundColor: "#FEF3E2",
-              border: "1px solid rgba(212,168,83,0.35)",
+              boxShadow: "0 0 0 1px rgba(212,168,83,0.35)",
               fontFamily: "'DM Sans', sans-serif",
             }}
           >
-            <p className="flex-1" style={{ fontSize: 13, lineHeight: 1.4, color: "#7A5400" }}>
+            <p className="flex-1" style={{ fontSize: 12.5, lineHeight: 1.4, color: "#7A5400", margin: 0 }}>
               Memory changed in another chat. Review the latest entries and try again.
             </p>
             <button
               type="button"
               onClick={() => void reloadAfterConflict()}
               disabled={busy !== null}
-              className="cursor-pointer shrink-0 rounded-full text-xs font-semibold"
+              className="cursor-pointer shrink-0 rounded-[8px] text-[12px] font-semibold"
               style={{
-                minHeight: 36,
-                padding: "0 14px",
+                height: 30,
+                padding: "0 11px",
                 border: "1px solid rgba(212,168,83,0.5)",
                 backgroundColor: SURFACE,
                 color: "#7A5400",
@@ -364,112 +434,101 @@ export function MemoryScreen() {
                 opacity: busy === "reload" ? 0.7 : 1,
               }}
             >
-              {busy === "reload" ? "Reloading…" : "Reload latest"}
+              {busy === "reload" ? "Reloading…" : "Reload"}
             </button>
           </div>
         )}
 
         {loading ? (
-          <div className="mt-4 flex flex-col gap-2" aria-hidden="true">
+          <div className="mt-3 flex flex-col gap-2" aria-hidden="true">
             {[0, 1, 2].map((i) => (
               <div
                 key={i}
                 className="animate-pulse"
-                style={{ backgroundColor: SURFACE, borderRadius: 16, border: CARD_BORDER, padding: "14px" }}
+                style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW, padding: "10px 12px" }}
               >
                 <div
                   style={{
-                    width: 68,
-                    height: 9,
+                    width: 64,
+                    height: 8,
                     borderRadius: 999,
                     backgroundColor: "#EAE1D4",
-                    marginBottom: i === 1 ? 12 : 8,
+                    marginBottom: 8,
                   }}
                 />
                 <div
                   style={{
-                    width: i === 1 ? "72%" : "94%",
-                    height: 11,
+                    width: i === 1 ? "70%" : "92%",
+                    height: 10,
                     borderRadius: 999,
                     backgroundColor: "#EAE1D4",
                   }}
                 />
-                {i !== 1 && (
-                  <div
-                    style={{
-                      width: "58%",
-                      height: 11,
-                      borderRadius: 999,
-                      backgroundColor: "#EAE1D4",
-                      marginTop: 8,
-                    }}
-                  />
-                )}
               </div>
             ))}
           </div>
         ) : loadError ? (
           <div
             role="alert"
-            className="mt-4 px-5 py-6 text-center"
-            style={{ backgroundColor: SURFACE, borderRadius: 16, border: CARD_BORDER }}
+            className="mt-3 px-4 py-5 text-center"
+            style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW }}
           >
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>{loadError}</p>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "#1A1208" }}>{loadError}</p>
             <button
               type="button"
               onClick={() => void load()}
-              className="cursor-pointer mt-3"
-              style={{ ...primaryButton(false, 44), padding: "0 20px" }}
+              className="cursor-pointer mt-2.5"
+              style={{ ...primaryButton(false, 36), padding: "0 18px" }}
             >
               Retry
             </button>
           </div>
         ) : entries.length === 0 ? (
           <div
-            className="mt-4 text-center"
+            className="mt-3 text-center"
             style={{
               backgroundColor: SURFACE,
-              borderRadius: 16,
-              border: "1px dashed rgba(26,18,8,0.16)",
-              padding: "28px 18px",
+              borderRadius: 12,
+              border: "1px dashed rgba(26,18,8,0.18)",
+              padding: "22px 16px",
             }}
           >
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>
               No saved memories yet
             </p>
             <p
-              className="mt-1.5"
-              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.5, color: "rgba(26,18,8,0.55)" }}
+              className="mt-1"
+              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.45, color: "#6B5E52" }}
             >
-              Names, dates, and details you ask Kai to remember will show up here.
+              People, dates, preferences, and details Kai learns will show up here.
             </p>
             <button
               type="button"
               onClick={() => openEditor({ text: "" })}
-              className="cursor-pointer mt-4 inline-flex items-center gap-1.5"
-              style={{ ...primaryButton(false, 44), padding: "0 20px" }}
+              className="cursor-pointer mt-3 inline-flex items-center gap-1.5"
+              style={{ ...primaryButton(false, 36), padding: "0 16px" }}
             >
-              <Plus size={16} /> Add memory
+              <Plus size={14} /> Add memory
             </button>
           </div>
         ) : (
           <>
-            <div className="mt-4 flex items-center justify-between gap-3">
+            <div className="mt-2.5 flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => openEditor({ text: "" })}
                 disabled={atCap || busy !== null}
-                className="cursor-pointer inline-flex items-center gap-1.5"
-                style={{ ...primaryButton(atCap || busy !== null, 40), padding: "0 16px", fontSize: 13 }}
+                className="cursor-pointer inline-flex items-center gap-1.5 active:scale-[0.98]"
+                style={{ ...primaryButton(atCap || busy !== null, 34), padding: "0 13px", fontSize: 12.5 }}
               >
-                <Plus size={15} /> Add memory
+                <Plus size={14} /> Add memory
               </button>
               <div className="flex items-center gap-1">
                 <span
                   style={{
                     fontFamily: "'JetBrains Mono', monospace",
-                    fontSize: 11.5,
-                    color: "rgba(26,18,8,0.45)",
+                    fontSize: 11,
+                    color: "#6B5E52",
                     marginRight: 4,
                   }}
                 >
@@ -480,15 +539,15 @@ export function MemoryScreen() {
                   onClick={() => {
                     if (!busyRef.current) setConfirmClear(true);
                   }}
-                  disabled={busy !== null}
-                  className="cursor-pointer rounded-full transition-colors hover:bg-[#EFE6DA]"
+                  disabled={busy !== null || !!query}
+                  className="cursor-pointer disabled:opacity-40 rounded-[8px] transition-colors hover:bg-[#EFE6DA]"
                   style={{
-                    height: 40,
-                    padding: "0 12px",
+                    height: 32,
+                    padding: "0 10px",
                     border: "none",
                     background: "transparent",
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13,
+                    fontSize: 12.5,
                     fontWeight: 500,
                     color: busy !== null ? "rgba(26,18,8,0.35)" : "rgba(26,18,8,0.6)",
                   }}
@@ -500,41 +559,157 @@ export function MemoryScreen() {
             {atCap && (
               <p
                 className="mt-1.5 px-1"
-                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.4, color: "#7A5400" }}
+                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "#7A5400" }}
               >
                 Memory is full. Remove an entry to add another.
               </p>
             )}
-            <div className="mt-3 flex flex-col gap-2">
-              {entries.map((e) => {
-                const meta =
-                  e.source === "agent" ? (e.label ? `${e.label} · From Kai` : "From Kai") : e.label;
+            {(entries.length >= 4 || filter) && (
+              <input
+                type="search"
+                aria-label="Search memories"
+                placeholder="Search names, people, or details…"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+                className="mt-2.5 w-full rounded-[10px] bg-[#FDFAF5] px-3 h-9 text-[13.5px] text-[#1A1208] placeholder:text-[#79695D] outline-none focus:shadow-[0_0_0_1.5px_rgba(168,64,28,0.45)]"
+                style={{ boxShadow: "0 0 0 1px rgba(26,18,8,0.1)" }}
+              />
+            )}
+            {(hasAnyStructured || kindFilter !== "all") && (
+              <div className="mt-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {KIND_FILTERS.map((f) => {
+                  const active = kindFilter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setKindFilter(f.id)}
+                      className="cursor-pointer shrink-0 transition-colors active:scale-[0.97]"
+                      style={{
+                        height: 26,
+                        padding: "0 10px",
+                        borderRadius: 7,
+                        border: "none",
+                        backgroundColor: active ? "#1A1208" : "#FDFAF5",
+                        color: active ? "#FDFAF5" : "#56483C",
+                        boxShadow: active ? "none" : "0 0 0 1px rgba(26,18,8,0.09)",
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 11.5,
+                        fontWeight: active ? 600 : 500,
+                      }}
+                    >
+                      {f.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              {!visibleEntries.length && (
+                <p role="status" className="px-1 py-4 text-[13px] text-[#6B5E52]">
+                  No matching memories.{" "}
+                  <button
+                    type="button"
+                    className="cursor-pointer text-[#A8401C] font-semibold"
+                    style={{ background: "none", border: "none", padding: 0 }}
+                    onClick={() => {
+                      setFilter("");
+                      setKindFilter("all");
+                    }}
+                  >
+                    Reset filters
+                  </button>
+                </p>
+              )}
+              {visibleEntries.map((e) => {
+                const dateLabel = formatMemoryDate(e.updatedAt || e.createdAt);
+                const sourceLabel = e.source === "agent" ? "Kai" : "You";
                 return (
                   <div
                     key={e.id}
-                    style={{ backgroundColor: SURFACE, borderRadius: 16, border: CARD_BORDER, padding: "12px 10px 12px 14px" }}
+                    style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW, padding: "9px 8px 9px 11px" }}
                   >
-                    <div className="flex items-start gap-1">
+                    <div className="flex items-start gap-1.5">
                       <div className="min-w-0 flex-1">
-                        {meta && (
-                          <p
+                        <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                          {e.person && (
+                            <span
+                              className="inline-flex items-center gap-1"
+                              style={{
+                                padding: "1px 6px",
+                                borderRadius: 6,
+                                backgroundColor: "#F5E8E0",
+                                color: "#9E3B1A",
+                                fontFamily: "'DM Sans', sans-serif",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                              }}
+                            >
+                              <User size={10} strokeWidth={2.2} />
+                              {e.person}
+                            </span>
+                          )}
+                          {e.kind && e.kind !== "person" && (
+                            <span
+                              style={{
+                                padding: "1px 6px",
+                                borderRadius: 6,
+                                backgroundColor: "rgba(26,18,8,0.05)",
+                                color: "#56483C",
+                                fontFamily: "'DM Sans', sans-serif",
+                                fontSize: 10.5,
+                                fontWeight: 500,
+                              }}
+                            >
+                              {KIND_LABELS[e.kind]}
+                            </span>
+                          )}
+                          {e.label && (
+                            <span
+                              style={{
+                                fontFamily: "'DM Sans', sans-serif",
+                                fontSize: 11,
+                                fontWeight: 600,
+                                color: "#56483C",
+                              }}
+                            >
+                              {e.label}
+                            </span>
+                          )}
+                          <span
                             style={{
-                              fontFamily: "'DM Sans', sans-serif",
-                              fontSize: 11.5,
-                              fontWeight: 500,
-                              color: "rgba(26,18,8,0.46)",
-                              marginBottom: 3,
+                              fontFamily: "'JetBrains Mono', monospace",
+                              fontSize: 10,
+                              color: "rgba(26,18,8,0.42)",
                             }}
                           >
-                            {meta}
-                          </p>
-                        )}
+                            {dateLabel ? `${dateLabel} · ${sourceLabel}` : sourceLabel}
+                          </span>
+                          {e.sourceThreadId && (
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/chat/${e.sourceThreadId}`)}
+                              className="cursor-pointer inline-flex items-center gap-0.5 hover:underline"
+                              style={{
+                                background: "none",
+                                border: "none",
+                                padding: 0,
+                                fontFamily: "'DM Sans', sans-serif",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                color: "#A8401C",
+                              }}
+                            >
+                              Chat <ArrowUpRight size={10} strokeWidth={2.3} />
+                            </button>
+                          )}
+                        </div>
                         <p
                           style={{
                             fontFamily: "'DM Sans', sans-serif",
-                            fontSize: 14.5,
+                            fontSize: 13.5,
                             color: "#1A1208",
-                            lineHeight: 1.5,
+                            lineHeight: 1.44,
                             overflowWrap: "anywhere",
                             margin: 0,
                           }}
@@ -542,21 +717,16 @@ export function MemoryScreen() {
                           {e.text}
                         </p>
                       </div>
-                      <div className="flex items-center shrink-0" style={{ marginTop: -8, marginRight: -2 }}>
+                      <div className="flex items-center gap-0.5 shrink-0" style={{ marginTop: -2 }}>
                         <button
                           type="button"
-                          onClick={() => openEditor({ id: e.id, text: e.text, label: e.label })}
+                          onClick={() => openEditor({ id: e.id, text: e.text, label: e.label, person: e.person, kind: e.kind ?? "" })}
                           aria-label={`Edit memory ${e.text.slice(0, 30)}`}
                           title="Edit"
-                          className="cursor-pointer flex items-center justify-center"
-                          style={{ width: 44, height: 44, border: "none", background: "none", color: "rgba(26,18,8,0.5)" }}
+                          className="cursor-pointer flex items-center justify-center rounded-lg transition-colors hover:bg-[#EFE6DA]"
+                          style={{ width: 30, height: 30, border: "none", background: "none", color: "#6B5E52" }}
                         >
-                          <span
-                            className="flex items-center justify-center rounded-lg transition-colors hover:bg-[#EFE6DA]"
-                            style={{ width: 32, height: 32 }}
-                          >
-                            <Pencil size={14} />
-                          </span>
+                          <Pencil size={13} />
                         </button>
                         <button
                           type="button"
@@ -565,15 +735,10 @@ export function MemoryScreen() {
                           }}
                           aria-label={`Delete memory ${e.text.slice(0, 30)}`}
                           title="Delete"
-                          className="cursor-pointer flex items-center justify-center"
-                          style={{ width: 44, height: 44, border: "none", background: "none", color: "#A8401C" }}
+                          className="cursor-pointer flex items-center justify-center rounded-lg transition-colors hover:bg-[#F5E8E0]"
+                          style={{ width: 30, height: 30, border: "none", background: "none", color: "#A8401C" }}
                         >
-                          <span
-                            className="flex items-center justify-center rounded-lg transition-colors hover:bg-[#F5E8E0]"
-                            style={{ width: 32, height: 32 }}
-                          >
-                            <Trash2 size={14} />
-                          </span>
+                          <Trash2 size={13} />
                         </button>
                       </div>
                     </div>
@@ -594,7 +759,7 @@ export function MemoryScreen() {
               backgroundColor: "rgba(26,18,8,0.45)",
               display: "flex",
               justifyContent: "center",
-              padding: "calc(12px + env(safe-area-inset-top)) 16px calc(12px + env(safe-area-inset-bottom))",
+              padding: "calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom))",
             }}
             onClick={requestCloseEditor}
           >
@@ -610,8 +775,9 @@ export function MemoryScreen() {
                 overflowY: "auto",
                 overscrollBehavior: "contain",
                 backgroundColor: SURFACE,
-                borderRadius: 20,
-                padding: 20,
+                borderRadius: 16,
+                padding: 16,
+                boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 16px 48px rgba(26,18,8,0.2)",
               }}
             >
               <div className="flex items-center justify-between">
@@ -619,7 +785,7 @@ export function MemoryScreen() {
                   id="memory-editor-title"
                   style={{
                     fontFamily: "'Cormorant Garamond', Georgia, serif",
-                    fontSize: 26,
+                    fontSize: 23,
                     fontWeight: 700,
                     lineHeight: 1.1,
                     letterSpacing: "-0.02em",
@@ -633,42 +799,35 @@ export function MemoryScreen() {
                   onClick={requestCloseEditor}
                   disabled={busy === "save" || busy === "reload"}
                   aria-label="Close editor"
-                  className="cursor-pointer flex items-center justify-center rounded-full transition-colors hover:bg-[#F3EBDF]"
+                  className="cursor-pointer flex items-center justify-center rounded-lg transition-colors hover:bg-[#F3EBDF]"
                   style={{
-                    width: 40,
-                    height: 40,
+                    width: 32,
+                    height: 32,
                     border: "none",
                     background: "none",
                     color: "rgba(26,18,8,0.6)",
-                    marginRight: -6,
                   }}
                 >
-                  <X size={18} />
+                  <X size={16} />
                 </button>
               </div>
 
               {confirmDiscard && (
                 <div
-                  className="mt-3 rounded-xl px-3 py-2.5"
+                  className="mt-2.5 rounded-[10px] px-3 py-2"
                   style={{ backgroundColor: "#F5E8E0", border: "1px solid rgba(200,82,42,0.2)" }}
                 >
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", margin: 0 }}>
                     Discard unsaved changes?
                   </p>
-                  <p
-                    className="mt-0.5"
-                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.4, color: "rgba(26,18,8,0.6)" }}
-                  >
-                    Your draft won’t be saved.
-                  </p>
-                  <div className="mt-2.5 flex gap-2">
+                  <div className="mt-2 flex gap-2">
                     <button
                       type="button"
                       onClick={() => setConfirmDiscard(false)}
                       disabled={busy === "save"}
-                      className="cursor-pointer flex-1 rounded-full text-[13px] font-medium"
+                      className="cursor-pointer flex-1 rounded-[8px] text-[12.5px] font-medium"
                       style={{
-                        minHeight: 40,
+                        height: 32,
                         border: "1px solid #E8E0D4",
                         backgroundColor: SURFACE,
                         color: "#1A1208",
@@ -681,9 +840,9 @@ export function MemoryScreen() {
                       type="button"
                       onClick={closeEditor}
                       disabled={busy === "save"}
-                      className="cursor-pointer flex-1 rounded-full text-[13px] font-semibold"
+                      className="cursor-pointer flex-1 rounded-[8px] text-[12.5px] font-semibold"
                       style={{
-                        minHeight: 40,
+                        height: 32,
                         border: "none",
                         backgroundColor: "#A8401C",
                         color: "#FFFFFF",
@@ -707,32 +866,100 @@ export function MemoryScreen() {
                   if (confirmDiscard) setConfirmDiscard(false);
                 }}
                 rows={3}
+                placeholder="What should Kai remember?"
                 style={{
                   width: "100%",
-                  marginTop: 12,
-                  borderRadius: 12,
-                  border: "1px solid #E8E0D4",
-                  padding: 12,
+                  marginTop: 10,
+                  borderRadius: 10,
+                  border: "1px solid rgba(26,18,8,0.12)",
+                  padding: "9px 11px",
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 15,
-                  lineHeight: 1.5,
+                  fontSize: 14,
+                  lineHeight: 1.45,
                   color: "#1A1208",
                   backgroundColor: "#FFFFFF",
                   resize: "vertical",
                 }}
               />
-              <div className="flex items-center justify-between mt-1">
-                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.45)" }}>
-                  {editing.text.length} / 250
+              <div className="flex items-center justify-end mt-0.5">
+                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, color: "#6B5E52" }}>
+                  {editing.text.length}/250
                 </span>
               </div>
+
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                <div>
+                  <label
+                    htmlFor="memory-kind"
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52", display: "block" }}
+                  >
+                    Category
+                  </label>
+                  <select
+                    id="memory-kind"
+                    value={editing.kind ?? ""}
+                    onChange={(e) => {
+                      setEditing({ ...editing, kind: (e.target.value as LedgerKind | "") });
+                      if (confirmDiscard) setConfirmDiscard(false);
+                    }}
+                    style={{
+                      width: "100%",
+                      marginTop: 3,
+                      height: 36,
+                      borderRadius: 9,
+                      border: "1px solid rgba(26,18,8,0.12)",
+                      padding: "0 8px",
+                      fontFamily: "'DM Sans', sans-serif",
+                      fontSize: 13,
+                      backgroundColor: "#FFFFFF",
+                      color: "#1A1208",
+                    }}
+                  >
+                    <option value="">Auto</option>
+                    <option value="person">Person</option>
+                    <option value="preference">Preference</option>
+                    <option value="event">Event</option>
+                    <option value="self">About you</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="memory-person"
+                    style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52", display: "block" }}
+                  >
+                    Person (optional)
+                  </label>
+                  <input
+                    id="memory-person"
+                    value={editing.person ?? ""}
+                    placeholder="e.g., Maya"
+                    onChange={(e) => {
+                      setEditing({ ...editing, person: e.target.value.slice(0, 40) });
+                      if (confirmDiscard) setConfirmDiscard(false);
+                    }}
+                    style={{
+                      width: "100%",
+                      marginTop: 3,
+                      height: 36,
+                      borderRadius: 9,
+                      border: "1px solid rgba(26,18,8,0.12)",
+                      padding: "0 10px",
+                      fontFamily: "'DM Sans', sans-serif",
+                      fontSize: 13,
+                      backgroundColor: "#FFFFFF",
+                      color: "#1A1208",
+                    }}
+                  />
+                </div>
+              </div>
+
               <label
                 htmlFor="memory-label"
                 style={{
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: "rgba(26,18,8,0.55)",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: "#6B5E52",
                   marginTop: 8,
                   display: "block",
                 }}
@@ -748,13 +975,13 @@ export function MemoryScreen() {
                 }}
                 style={{
                   width: "100%",
-                  marginTop: 4,
-                  height: 44,
-                  borderRadius: 10,
-                  border: "1px solid #E8E0D4",
-                  padding: "0 12px",
+                  marginTop: 3,
+                  height: 36,
+                  borderRadius: 9,
+                  border: "1px solid rgba(26,18,8,0.12)",
+                  padding: "0 10px",
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 14,
+                  fontSize: 13,
                   backgroundColor: "#FFFFFF",
                   color: "#1A1208",
                 }}
@@ -825,8 +1052,8 @@ export function MemoryScreen() {
                 type="button"
                 onClick={() => void save()}
                 disabled={!editing.text.trim() || busy === "save" || busy === "reload"}
-                className="cursor-pointer w-full mt-4"
-                style={primaryButton(!editing.text.trim() || busy === "save" || busy === "reload", 48)}
+                className="cursor-pointer w-full mt-3.5"
+                style={primaryButton(!editing.text.trim() || busy === "save" || busy === "reload", 40)}
               >
                 {busy === "save" ? "Saving…" : "Save"}
               </button>
@@ -844,7 +1071,7 @@ export function MemoryScreen() {
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              padding: "20px 20px calc(20px + env(safe-area-inset-bottom))",
+              padding: "16px 16px calc(16px + env(safe-area-inset-bottom))",
             }}
             onClick={() => {
               if (busy !== "delete") setConfirmDelete(null);
@@ -857,27 +1084,28 @@ export function MemoryScreen() {
               onClick={(e) => e.stopPropagation()}
               style={{
                 width: "100%",
-                maxWidth: 380,
-                maxHeight: "calc(100dvh - 40px)",
+                maxWidth: 360,
+                maxHeight: "calc(100dvh - 32px)",
                 overflowY: "auto",
                 backgroundColor: SURFACE,
-                borderRadius: 20,
-                padding: 20,
+                borderRadius: 16,
+                padding: 18,
+                boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 16px 48px rgba(26,18,8,0.2)",
               }}
             >
               <h3
                 id="memory-delete-title"
-                style={{ fontFamily: "'Cormorant Garamond', Georgia, serif", fontSize: 24, fontWeight: 700, letterSpacing: "-0.02em", color: "#1A1208" }}
+                style={{ fontFamily: "'Cormorant Garamond', Georgia, serif", fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em", color: "#1A1208" }}
               >
                 Delete this memory?
               </h3>
               <p
                 style={{
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 14,
-                  lineHeight: 1.5,
-                  color: "rgba(26,18,8,0.6)",
-                  marginTop: 8,
+                  fontSize: 13.5,
+                  lineHeight: 1.45,
+                  color: "rgba(26,18,8,0.62)",
+                  marginTop: 6,
                 }}
               >
                 “{confirmDelete.text}”
@@ -889,7 +1117,7 @@ export function MemoryScreen() {
                   disabled={busy === "delete"}
                   onClick={() => setConfirmDelete(null)}
                   className="cursor-pointer flex-1"
-                  style={secondaryButton(48)}
+                  style={secondaryButton(38)}
                 >
                   Cancel
                 </button>
@@ -898,7 +1126,7 @@ export function MemoryScreen() {
                   disabled={busy === "delete"}
                   onClick={() => void remove(confirmDelete)}
                   className="cursor-pointer flex-1"
-                  style={primaryButton(busy === "delete", 48)}
+                  style={primaryButton(busy === "delete", 38)}
                 >
                   {busy === "delete" ? "Deleting…" : "Delete"}
                 </button>
@@ -917,7 +1145,7 @@ export function MemoryScreen() {
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              padding: "20px 20px calc(20px + env(safe-area-inset-bottom))",
+              padding: "16px 16px calc(16px + env(safe-area-inset-bottom))",
             }}
             onClick={() => {
               if (busy !== "clear") setConfirmClear(false);
@@ -928,21 +1156,28 @@ export function MemoryScreen() {
               aria-modal="true"
               aria-labelledby="memory-clear-title"
               onClick={(e) => e.stopPropagation()}
-              style={{ width: "100%", maxWidth: 380, backgroundColor: SURFACE, borderRadius: 20, padding: 20 }}
+              style={{
+                width: "100%",
+                maxWidth: 360,
+                backgroundColor: SURFACE,
+                borderRadius: 16,
+                padding: 18,
+                boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 16px 48px rgba(26,18,8,0.2)",
+              }}
             >
               <h3
                 id="memory-clear-title"
-                style={{ fontFamily: "'Cormorant Garamond', Georgia, serif", fontSize: 24, fontWeight: 700, letterSpacing: "-0.02em", color: "#1A1208" }}
+                style={{ fontFamily: "'Cormorant Garamond', Georgia, serif", fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em", color: "#1A1208" }}
               >
                 Clear all memory?
               </h3>
               <p
                 style={{
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 14,
-                  lineHeight: 1.5,
-                  color: "rgba(26,18,8,0.6)",
-                  marginTop: 8,
+                  fontSize: 13.5,
+                  lineHeight: 1.45,
+                  color: "rgba(26,18,8,0.62)",
+                  marginTop: 6,
                 }}
               >
                 This removes all saved memories. Your chats and voice profile stay.
@@ -954,7 +1189,7 @@ export function MemoryScreen() {
                   disabled={busy === "clear"}
                   onClick={() => setConfirmClear(false)}
                   className="cursor-pointer flex-1"
-                  style={secondaryButton(48)}
+                  style={secondaryButton(38)}
                 >
                   Cancel
                 </button>
@@ -963,7 +1198,7 @@ export function MemoryScreen() {
                   disabled={busy === "clear"}
                   onClick={() => void clearAll()}
                   className="cursor-pointer flex-1"
-                  style={primaryButton(busy === "clear", 48)}
+                  style={primaryButton(busy === "clear", 38)}
                 >
                   {busy === "clear" ? "Clearing…" : "Clear all"}
                 </button>

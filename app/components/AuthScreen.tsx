@@ -176,15 +176,15 @@ function AuthFeedback({
 }
 
 const inputClass =
-  "w-full h-[46px] px-3.5 rounded-xl border border-[#E8E0D4] bg-[#FDFAF5] text-[15px] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.38)] outline-none transition-[border-color,box-shadow,background-color] duration-150 focus:border-[#C8522A] focus:bg-white focus:shadow-[0_0_0_3px_rgba(200,82,42,0.12)]";
+  "w-full h-[40px] px-3 rounded-[10px] border border-[rgba(26,18,8,0.12)] bg-[#FDFAF5] text-[14.5px] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.38)] outline-none transition-[border-color,box-shadow,background-color] duration-150 focus:border-[#A8401C] focus:bg-white focus:shadow-[0_0_0_3px_rgba(168,64,28,0.12)]";
 
 const pillBaseClass =
-  "w-full flex items-center justify-center gap-2.5 rounded-full cursor-pointer transition-colors disabled:cursor-default disabled:opacity-60";
+  "w-full flex items-center justify-center gap-2 rounded-[11px] cursor-pointer transition-all active:scale-[0.99] disabled:cursor-default disabled:opacity-60";
 
 const pillTextStyle = {
   fontFamily: "'DM Sans', sans-serif",
-  fontSize: 15,
-  fontWeight: 500,
+  fontSize: 14,
+  fontWeight: 600,
   border: "none",
 } as const;
 
@@ -391,8 +391,8 @@ export function AuthScreen() {
           type="button"
           onClick={handleGoogle}
           disabled={loading}
-          className={`${pillBaseClass} border border-[#E8E0D4] bg-white enabled:hover:bg-[#FBF6EE]`}
-          style={{ ...pillTextStyle, height: 46, color: "#1A1208" }}
+          className={`${pillBaseClass} bg-white enabled:hover:bg-[#FBF6EE]`}
+          style={{ ...pillTextStyle, height: 42, color: "#1A1208", boxShadow: "0 0 0 1px rgba(26,18,8,0.12)" }}
         >
           {pendingAction === "google" ? <Spinner /> : <GoogleGlyph />}
           {pendingAction === "google" ? "Signing in…" : "Continue with Google"}
@@ -404,8 +404,8 @@ export function AuthScreen() {
         type="button"
         onClick={handleGoogle}
         disabled={loading}
-        className={`${pillBaseClass} bg-[#C8522A] enabled:hover:bg-[#A8401C]`}
-        style={{ ...pillTextStyle, height: 50, color: "#FFFFFF", fontWeight: 600 }}
+        className={`${pillBaseClass} bg-[#A8401C] enabled:hover:bg-[#8E3516]`}
+        style={{ ...pillTextStyle, height: 44, color: "#FFFFFF", fontWeight: 600, boxShadow: "0 2px 10px rgba(168,64,28,0.22)" }}
       >
         {pendingAction === "google" ? <Spinner light /> : <GoogleGlyph monochrome />}
         {pendingAction === "google" ? "Signing in…" : "Continue with Google"}
@@ -418,10 +418,10 @@ export function AuthScreen() {
       type="button"
       onClick={handleToggleEmailForm}
       disabled={loading}
-      className={`${pillBaseClass} bg-[#C8522A] enabled:hover:bg-[#A8401C]`}
-      style={{ ...pillTextStyle, height: 50, color: "#FFFFFF", fontWeight: 600 }}
+      className={`${pillBaseClass} bg-[#A8401C] enabled:hover:bg-[#8E3516]`}
+      style={{ ...pillTextStyle, height: 44, color: "#FFFFFF", fontWeight: 600 }}
     >
-      <Mail size={18} aria-hidden="true" />
+      <Mail size={16} aria-hidden="true" />
       Sign in with Email
     </button>
   ) : (
@@ -429,10 +429,10 @@ export function AuthScreen() {
       type="button"
       onClick={handleToggleEmailForm}
       disabled={loading}
-      className={`${pillBaseClass} border border-[#E8E0D4] bg-white enabled:hover:bg-[#FBF6EE]`}
-      style={{ ...pillTextStyle, height: 48, color: "#1A1208" }}
+      className={`${pillBaseClass} bg-white enabled:hover:bg-[#FBF6EE]`}
+      style={{ ...pillTextStyle, height: 42, color: "#1A1208", boxShadow: "0 0 0 1px rgba(26,18,8,0.12)" }}
     >
-      <Mail size={18} aria-hidden="true" />
+      <Mail size={16} aria-hidden="true" />
       Sign in with Email
     </button>
   );
@@ -521,7 +521,7 @@ export function AuthScreen() {
               fontSize: compact ? 10.5 : 11.5,
               fontWeight: 500,
               letterSpacing: "0.15em",
-              color: "rgba(26, 18, 8, 0.55)",
+              color: "#6B5E52",
               textTransform: "uppercase",
               lineHeight: 1.4,
             }}
@@ -550,7 +550,7 @@ export function AuthScreen() {
                 fontFamily: "'DM Sans', sans-serif",
                 fontSize: 14,
                 fontWeight: 400,
-                color: "rgba(26, 18, 8, 0.55)",
+                color: "#6B5E52",
                 lineHeight: 1.5,
                 maxWidth: 310,
               }}
@@ -678,7 +678,7 @@ export function AuthScreen() {
                             fontFamily: "'DM Sans', sans-serif",
                             fontSize: 12,
                             lineHeight: 1.4,
-                            color: "rgba(26, 18, 8, 0.5)",
+                            color: "#6B5E52",
                           }}
                         >
                           At least 6 characters.
@@ -696,13 +696,13 @@ export function AuthScreen() {
                   <button
                     type="submit"
                     disabled={loading}
-                    className="mt-3.5 w-full flex items-center justify-center gap-2 rounded-xl bg-[#C8522A] cursor-pointer transition-colors duration-150 enabled:hover:bg-[#A8401C] disabled:cursor-default disabled:opacity-60"
+                    className="mt-3 w-full flex items-center justify-center gap-2 rounded-[10px] bg-[#A8401C] cursor-pointer transition-colors duration-150 enabled:hover:bg-[#8E3516] disabled:cursor-default disabled:opacity-60"
                     style={{
-                      height: 48,
+                      height: 42,
                       border: "none",
                       color: "#FFFFFF",
                       fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 15,
+                      fontSize: 14,
                       fontWeight: 600,
                     }}
                   >
@@ -721,7 +721,7 @@ export function AuthScreen() {
                   fontFamily: "'DM Sans', sans-serif",
                   fontSize: 13,
                   fontWeight: 500,
-                  color: "rgba(26, 18, 8, 0.58)",
+                  color: "#6B5E52",
                   background: "none",
                   border: "none",
                 }}
