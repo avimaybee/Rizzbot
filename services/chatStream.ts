@@ -81,7 +81,7 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
       const saved = await reconcileTurn(input.threadId, input.turnId).catch(() => null);
       if (saved?.status === "drafting") { cb.onDraftStarted?.(saved, true); return; }
       if (saved?.status === "complete") { cb.onDone?.(saved); return; }
-      if (saved?.status === "pending") { cb.onError?.("active", "Checking your saved reply…"); return; }
+      if (saved?.status === "pending") { cb.onError?.("active", "Still replying…"); return; }
       if (saved?.status === "stopped") { cb.onError?.("aborted", "Stopped."); return; }
       if (saved?.status === "failed" || saved?.status === "draft_failed" || saved?.status === "expired") {
         cb.onError?.(saved.status === "draft_failed" ? "upstream" : "interrupted", "Couldn't finish that reply.");
@@ -98,7 +98,7 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
         const saved = await reconcileTurn(input.threadId, input.turnId);
         if (saved?.status === "complete") { cb.onDone?.(saved); return; }
         if (saved?.status === "drafting") { cb.onDraftStarted?.(saved, true); return; }
-        if (saved?.status === "pending") { cb.onError?.("active", "Checking your saved reply…"); return; }
+        if (saved?.status === "pending") { cb.onError?.("active", "Still replying…"); return; }
         if (saved?.status === "stopped") { cb.onError?.("aborted", "Stopped."); return; }
         if (saved?.status === "failed" || saved?.status === "draft_failed" || saved?.status === "expired") {
           cb.onError?.(saved.status === "draft_failed" ? "upstream" : "interrupted", "Couldn't finish that reply.");
@@ -178,6 +178,44 @@ export async function reconcileTurn(threadId: string, turnId: string): Promise<a
   if (!res.ok) return null;
   const data: any = await res.json().catch(() => null);
   return data?.turn || null;
+}
+
+/**
+ * Reattach to a durable server-side turn that is still running (or just
+ * finished). The returned NDJSON stream replays buffered events and then
+ * continues live, so page navigations and reloads never lose a reply.
+ */
+export async function resumeChatTurn(threadId: string, turnId: string, cb: StreamCallbacks): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await authenticatedFetch(
+    `/api/opencode/turn?threadId=${encodeURIComponent(threadId)}&turnId=${encodeURIComponent(turnId)}`,
+    { headers, signal: cb.signal }
+  );
+  const contentType = res.headers.get("content-type") || "";
+  if (!res.ok || !res.body || !contentType.includes("ndjson")) {
+    let code = "unavailable";
+    let message = "Couldn’t reconnect to that reply.";
+    try {
+      const data: any = await res.json();
+      code = data?.error || code;
+      message = data?.message || message;
+    } catch { /* keep defaults */ }
+    if (res.status === 401) code = "unauthorized";
+    if (res.status === 404) code = "not_found";
+    cb.onError?.(code, message);
+    return;
+  }
+  let streamError: { code: string; message: string } | null = null;
+  try {
+    await readChatStream(res.body, {
+      ...cb,
+      onError: (code, message) => { streamError = { code, message }; },
+    });
+  } catch (error) {
+    if (cb.signal?.aborted) throw error;
+    streamError = { code: "interrupted", message: "Connection interrupted. Reconnecting…" };
+  }
+  if (streamError) cb.onError?.(streamError.code, streamError.message);
 }
 
 export function parseNdjsonLines(raw: string): any[] {

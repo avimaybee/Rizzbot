@@ -1,0 +1,20 @@
+name = "rizzbot-chat-runner"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+workers_dev = false
+
+[[durable_objects.bindings]]
+name = "CHAT_TURN_RUNNER"
+class_name = "ChatTurnRunner"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatTurnRunner"]
+
+[[d1_databases]]
+binding = "RIZZBOT_DATA"
+database_name = "rizzbot"
+database_id = "4211ee68-0f20-42d1-87b2-dd450ec4dd89"
+
+[vars]
+PAGES_ORIGIN = "https://rizzbot.pages.dev"

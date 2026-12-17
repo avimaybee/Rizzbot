@@ -2,6 +2,8 @@ import { CHAT_TURN_TIMEOUT_MS, modelTimeoutMs } from "../../lib/chatTiming";
 import { corsHeadersFor } from "../../lib/cors";
 import { telemetry } from "../../lib/telemetry";
 import { base64ToBytes, cleanJsonObject } from "../../lib/json";
+import { DEEPSEEK_MODEL_ID, EMBER_MODEL_ID, type ModelReasoningLevel } from "../../lib/chatModels";
+import { buildUserContent, requestModelRawText, streamModelReply } from "../../lib/modelApi";
 import { CHAT_SI_V1 } from "../../lib/chatPrompts";
 import {
   DRAFT_REPLIES_TOOL,
@@ -47,31 +49,52 @@ const GENERATION_DEADLINE_MS = CHAT_TURN_TIMEOUT_MS;
 
 type Mode = "regular" | "incognito";
 
-const SPARK_ID = "muse-spark-1.3-contributor";
-const DEEPSEEK_ID = "deepseek-v4.1-flash";
-const HY4_ID = "hy4-flash-free";
+interface PickedModel {
+  id: string;
+  effort: ModelReasoningLevel;
+}
+
+interface ModelCandidate {
+  model: string;
+  effort: ModelReasoningLevel;
+}
 
 export function pickModels(mode: Mode): {
-  chat: { id: string; effort: string };
-  draftFull: { id: string; effort: string };
-  draftRev: { id: string; effort: string };
+  chat: PickedModel;
+  draftFull: PickedModel;
+  draftRev: PickedModel;
 } {
+  // Hybrid stack: Ember drives regular chat, warm deeper reads, decks, and Quick.
+  // DeepSeek handles surgical line tweaks/revisions, and all incognito (ZDR-only) traffic.
   if (mode === "incognito") {
     return {
-      // Incognito ZDR privacy path: non-thinking chat (probe-verified 1.4s TTFT) + high-effort drafts.
-      chat: { id: DEEPSEEK_ID, effort: "none" },
-      draftFull: { id: DEEPSEEK_ID, effort: "high" },
-      draftRev: { id: DEEPSEEK_ID, effort: "high" },
+      chat: { id: DEEPSEEK_MODEL_ID, effort: "high" },
+      draftFull: { id: DEEPSEEK_MODEL_ID, effort: "high" },
+      draftRev: { id: DEEPSEEK_MODEL_ID, effort: "high" },
     };
   }
-  // Regular Chat (ALL users): Muse Spark 1.3 across all rungs; DeepSeek & Hy4 are fallback-only.
-  // Full reply decks ALWAYS run at xhigh; chat starts at minimal and dynamically escalates via think_deeper;
-  // revisions default to medium and scale dynamically (minimal|medium|high|xhigh) when routed from chat.
   return {
-    chat: { id: SPARK_ID, effort: "minimal" },
-    draftFull: { id: SPARK_ID, effort: "xhigh" },
-    draftRev: { id: SPARK_ID, effort: "medium" },
+    chat: { id: EMBER_MODEL_ID, effort: "minimal" },
+    draftFull: { id: EMBER_MODEL_ID, effort: "max" },
+    draftRev: { id: DEEPSEEK_MODEL_ID, effort: "high" },
   };
+}
+
+/** Full decks use Ember max with a DeepSeek high fallback; incognito stays ZDR-only on DeepSeek high. */
+function deckCandidates(primary: PickedModel): ModelCandidate[] {
+  if (primary.id === EMBER_MODEL_ID) {
+    return [
+      { model: EMBER_MODEL_ID, effort: "max" },
+      { model: DEEPSEEK_MODEL_ID, effort: "high" },
+    ];
+  }
+  return [{ model: primary.id, effort: primary.effort }];
+}
+
+/** Warm dynamic reads stay on Ember; tweaking a specific reply line switches to DeepSeek high. */
+function thinkModelCandidate(tier: ThinkTier): ModelCandidate {
+  if (tier === "line") return { model: DEEPSEEK_MODEL_ID, effort: "high" };
+  return { model: EMBER_MODEL_ID, effort: tier === "max" ? "max" : "medium" };
 }
 
 interface ThreadRef {
@@ -88,8 +111,6 @@ function stableKey(v: unknown): string {
 function errJson(code: string, message: string, status: number, cors: Record<string, string>) {
   return new Response(JSON.stringify({ error: code, message }), { status, headers: cors });
 }
-
-const VALID_REV_DEPTHS = new Set(["minimal", "medium", "high", "xhigh"]);
 
 interface QuoteCardMatch {
   tone?: string;
@@ -184,42 +205,21 @@ async function callMemoryExtract(args: {
   excerpts: string[];
   existing: LedgerEntryWire[];
 }): Promise<{ upserts?: unknown[]; deletes?: unknown[] }> {
-  const headers = {
-    Authorization: `Bearer ${args.apiKey}`,
-    "Content-Type": "application/json",
-    "User-Agent": "Rizzbot/1.0",
-    "x-opencode-session": args.sessionTag,
-  };
   const existingList = args.existing.length
     ? args.existing.map((e) => `- [${e.id}] ${e.text}`).join("\n").slice(0, 4000)
     : "(none)";
-  const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
-    method: "POST",
-    headers,
+  const result = await requestModelRawText({
+    apiKey: args.apiKey,
+    sessionTag: args.sessionTag,
+    model: EMBER_MODEL_ID,
+    effort: "minimal",
+    system:
+      "Extract ONLY the memory change the user explicitly requested in this chat excerpt. Return ONLY JSON matching {\"upserts\": [{\"id\": \"existing id when updating\", \"text\": \"...\", \"label\": \"...\"?}], \"deletes\": [{\"id\": \"existing id\"}]}. Use deletes when the user asks to forget/remove an existing memory, upserts with an existing id when they correct/update one, and upserts without id to add a new durable fact they asked to remember. Include ONLY facts the user stated about themselves or their life (name, important people, preferences, durable context), max 3 upserts and 3 deletes, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If they did not ask for a memory change, return {\"upserts\": [], \"deletes\": []}.",
+    userContent: `EXISTING MEMORIES (data):\n${existingList}\n\nCHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(-4000)}`,
     signal: args.signal,
-    body: JSON.stringify({
-      model: SPARK_ID,
-      instructions:
-        "Extract ONLY the memory change the user explicitly requested in this chat excerpt. Return ONLY JSON matching {\"upserts\": [{\"id\": \"existing id when updating\", \"text\": \"...\", \"label\": \"...\"?}], \"deletes\": [{\"id\": \"existing id\"}]}. Use deletes when the user asks to forget/remove an existing memory, upserts with an existing id when they correct/update one, and upserts without id to add a new durable fact they asked to remember. Include ONLY facts the user stated about themselves or their life (name, important people, preferences, durable context), max 3 upserts and 3 deletes, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If they did not ask for a memory change, return {\"upserts\": [], \"deletes\": []}.",
-      input: [{
-        role: "user",
-        content: [{
-          type: "input_text",
-          text: `EXISTING MEMORIES (data):\n${existingList}\n\nCHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(-4000)}`,
-        }],
-      }],
-      reasoning: { effort: "minimal" },
-      text: { format: { type: "json_object" } },
-    }),
+    responseFormatJson: true,
   });
-  if (!res.ok) throw new Error(`memory extract HTTP ${res.status}`);
-  const data = (await res.json()) as any;
-  let raw = typeof data.output_text === "string" ? data.output_text : "";
-  if (!raw && Array.isArray(data.output)) {
-    raw = data.output.flatMap((o: any) => (o.type === "message" ? (o.content || []).map((c: any) => c.text || "") : [])).join("");
-  }
-  if (!raw.trim()) throw new Error("empty memory extract");
-  const parsed = cleanJsonObject(raw);
+  const parsed = cleanJsonObject(result.text);
   if (!parsed || typeof parsed !== "object") throw new Error("invalid memory extract");
   return parsed as { upserts?: unknown[]; deletes?: unknown[] };
 }
@@ -312,202 +312,10 @@ function inlineImagesToParts(inline: unknown): { parts: Array<{ mimeType: string
   return { parts, totalBytes: total };
 }
 
-async function callConversationalStreamOnce(args: {
-  apiKey: string;
-  sessionTag: string;
-  model: string;
-  effort: string;
-  system: string;
-  messages: Array<{ role: string; content: any }>;
-  tools?: any[];
-  signal: AbortSignal;
-  onText: (t: string) => Promise<void>;
-}): Promise<{ toolCalls: Array<{ name: string; args: any }>; model: string }> {
-  const headers = {
-    Authorization: `Bearer ${args.apiKey}`,
-    "Content-Type": "application/json",
-    "User-Agent": "Rizzbot/1.0",
-    "x-opencode-session": args.sessionTag,
-  };
-  const responses = args.model === "muse-spark-1.3-contributor";
-  const body = responses ? {
-    model: args.model, instructions: args.system, reasoning: { effort: args.effort }, stream: true,
-    input: args.messages.map(({ role, content }) => ({
-      role,
-      content: Array.isArray(content) ? content.map((part) => part.type === "image_url"
-        ? { type: "input_image", image_url: part.image_url.url }
-        : { type: "input_text", text: part.text }) : content,
-    })),
-    ...(args.tools?.length ? { tools: args.tools.map(({ type, function: spec }) => ({ type, ...spec, strict: false })) } : {}),
-  } : {
-    model: args.model, reasoning_effort: args.effort, stream: true,
-    messages: [{ role: "system", content: args.system }, ...args.messages],
-    ...(args.tools?.length ? { tools: args.tools, tool_choice: "auto" } : {}),
-  };
-  const path = responses ? "responses" : "chat/completions";
-  const res = await fetch(`https://opencode.ai/inference/go/openai/v1/${path}`, {
-    method: "POST", headers, signal: args.signal, body: JSON.stringify(body),
-  });
-  if (!res.ok || !res.body) throw new Error(`upstream ${args.model} HTTP ${res.status}`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  const acc = new Map<number, { name: string; argsText: string }>();
-  let completed = false;
-  const flushText = async (t: string) => { if (t) await args.onText(t); };
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done && !buf.trim()) break;
-    buf += done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
-    const lines = buf.split("\n");
-    buf = lines.pop() || "";
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t || !t.startsWith("data:")) continue;
-      const payload = t.slice(5).trim();
-      if (payload === "[DONE]") { completed = true; continue; }
-      if (!payload) continue;
-      let evt: any;
-      try { evt = JSON.parse(payload); } catch { continue; }
-      if (evt.error || evt.type === "error" || evt.type === "response.failed" || evt.type === "response.incomplete") {
-        throw new Error("upstream generation failed");
-      }
-      if (responses) {
-        if (evt.type === "response.output_text.delta" && typeof evt.delta === "string") await flushText(evt.delta);
-        if (evt.type === "response.output_item.added" && evt.item?.type === "function_call") {
-          const idx = typeof evt.output_index === "number" ? evt.output_index : acc.size;
-          acc.set(idx, {
-            name: typeof evt.item.name === "string" ? evt.item.name : "",
-            argsText: typeof evt.item.arguments === "string" ? evt.item.arguments : "",
-          });
-        }
-        if (evt.type === "response.function_call_arguments.delta" && typeof evt.delta === "string") {
-          const idx = typeof evt.output_index === "number" ? evt.output_index : Math.max(0, acc.size - 1);
-          const cur = acc.get(idx) || { name: "", argsText: "" };
-          cur.argsText += evt.delta;
-          acc.set(idx, cur);
-        }
-        if (evt.type === "response.output_item.done" && evt.item?.type === "function_call") {
-          const idx = typeof evt.output_index === "number" ? evt.output_index : acc.size;
-          const argsStr = typeof evt.item.arguments === "string"
-            ? evt.item.arguments
-            : evt.item.arguments && typeof evt.item.arguments === "object"
-              ? JSON.stringify(evt.item.arguments)
-              : "";
-          acc.set(idx, { name: evt.item.name || acc.get(idx)?.name || "", argsText: argsStr || acc.get(idx)?.argsText || "" });
-        }
-        if (evt.type === "response.completed") {
-          completed = true;
-          for (const [i, item] of (evt.response?.output ?? []).entries()) {
-            if (item?.type === "function_call") {
-              const argsStr = typeof item.arguments === "string"
-                ? item.arguments
-                : item.arguments && typeof item.arguments === "object"
-                  ? JSON.stringify(item.arguments)
-                  : "";
-              acc.set(i, { name: item.name || acc.get(i)?.name || "", argsText: argsStr || acc.get(i)?.argsText || "" });
-            }
-          }
-        }
-        continue;
-      }
-      if (["stop", "tool_calls"].includes(evt.choices?.[0]?.finish_reason)) completed = true;
-      const delta = evt.choices?.[0]?.delta || {};
-      if (typeof delta.content === "string" && delta.content) await flushText(delta.content);
-      if (Array.isArray(delta.tool_calls)) {
-        for (const tc of delta.tool_calls) {
-          const idx = typeof tc.index === "number" ? tc.index : 0;
-          const cur = acc.get(idx) || { name: "", argsText: "" };
-          if (tc.function?.name) cur.name = tc.function.name;
-          if (typeof tc.function?.arguments === "string") cur.argsText += tc.function.arguments;
-          acc.set(idx, cur);
-        }
-      }
-    }
-    if (done) break;
-  }
-  if (!completed) throw new Error("upstream stream interrupted");
-  const calls: Array<{ name: string; args: any }> = [];
-  for (const [, e] of [...acc.entries()].sort((a, b) => a[0] - b[0])) {
-    if (!e.name) continue;
-    try { calls.push({ name: e.name, args: e.argsText ? JSON.parse(e.argsText) : {} }); }
-    catch { calls.push({ name: e.name, args: {} }); }
-  }
-  return { toolCalls: calls, model: args.model };
-}
-
-async function callDraftJsonOnce(args: {
-  apiKey: string;
-  sessionTag: string;
-  model: string;
-  effort: string;
-  system: string;
-  userData: string;
-  imageParts: Array<{ mimeType: string; data: string }>;
-  signal: AbortSignal;
-}): Promise<any> {
-  const toDataUrl = (m: string, d: string) => (d.startsWith("data:") ? d : `data:${m || "image/webp"};base64,${d}`);
-  // Use the native endpoint for each configured model.
-  const headers = {
-    Authorization: `Bearer ${args.apiKey}`,
-    "Content-Type": "application/json",
-    "User-Agent": "Rizzbot/1.0",
-    "x-opencode-session": args.sessionTag,
-  };
-  const contentParts: any[] = args.imageParts.map((img) => ({ type: "input_image", image_url: toDataUrl(img.mimeType, img.data) }));
-  contentParts.push({ type: "input_text", text: args.userData });
-  if (args.model === "muse-spark-1.3-contributor") {
-    const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
-      method: "POST",
-      headers,
-      signal: args.signal,
-      body: JSON.stringify({
-        model: args.model,
-        instructions: args.system,
-        input: [{ role: "user", content: contentParts }],
-        reasoning: { effort: args.effort },
-        text: { format: { type: "json_object" } },
-      }),
-    });
-    if (!res.ok) throw new Error(`responses HTTP ${res.status}`);
-    const data = (await res.json()) as any;
-    let raw = typeof data.output_text === "string" ? data.output_text : "";
-    if (!raw && Array.isArray(data.output)) {
-      raw = data.output.flatMap((o: any) => (o.type === "message" ? (o.content || []).map((c: any) => c.text || "") : [])).join("");
-    }
-    if (!raw.trim()) throw new Error("empty draft");
-    return cleanJsonObject(raw);
-  } else {
-    const userContent: any[] = args.imageParts.map((img) => ({ type: "image_url", image_url: { url: toDataUrl(img.mimeType, img.data) } }));
-    userContent.push({ type: "text", text: args.userData });
-    const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
-      method: "POST",
-      headers,
-      signal: args.signal,
-      body: JSON.stringify({
-        model: args.model,
-        reasoning_effort: args.effort,
-        messages: [
-          { role: "system", content: args.system },
-          { role: "user", content: userContent },
-        ],
-        response_format: { type: "json_object" },
-      }),
-    });
-    if (!res.ok) throw new Error(`chat HTTP ${res.status}`);
-    const data = (await res.json()) as any;
-    const raw = data.choices?.[0]?.message?.content ?? "";
-    if (!raw.trim()) throw new Error("empty draft");
-    return cleanJsonObject(raw);
-  }
-}
-
-interface ModelCandidate { model: string; effort: string }
-
 /**
- * Conversational streaming with model fallback. Falls over to the next
- * candidate only if nothing streamed yet — never mid-stream, so the user
- * never sees duplicated or spliced text.
+ * Conversational stream for the requested model/reasoning level. Retries a
+ * candidate only if nothing streamed yet, so the user never sees duplicated
+ * or spliced text.
  */
 async function callConversationalStream(args: {
   apiKey: string;
@@ -524,11 +332,15 @@ async function callConversationalStream(args: {
     if (args.signal.aborted) throw lastError || new Error("aborted");
     let streamedAny = false;
     try {
-      return await callConversationalStreamOnce({
-        ...args,
-        signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
+      return await streamModelReply({
+        apiKey: args.apiKey,
+        sessionTag: args.sessionTag,
         model: cand.model,
         effort: cand.effort,
+        system: args.system,
+        messages: args.messages,
+        tools: args.tools,
+        signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
         onText: async (t) => { streamedAny = true; await args.onText(t); },
       });
     } catch (e: any) {
@@ -539,7 +351,7 @@ async function callConversationalStream(args: {
   throw lastError || new Error("upstream stream failed");
 }
 
-/** Structured draft generation with model fallback across separate allowances. */
+/** Structured draft generation for the requested model/reasoning level. */
 async function callDraftJson(args: {
   apiKey: string;
   sessionTag: string;
@@ -554,12 +366,17 @@ async function callDraftJson(args: {
   for (const cand of args.candidates) {
     if (args.signal.aborted) throw lastError || new Error("aborted");
     try {
-      const json = await callDraftJsonOnce({
-        ...args,
-        signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
+      const { text } = await requestModelRawText({
+        apiKey: args.apiKey,
+        sessionTag: args.sessionTag,
         model: cand.model,
         effort: cand.effort,
+        system: args.system,
+        userContent: buildUserContent(args.userData, args.imageParts),
+        signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
+        responseFormatJson: true,
       });
+      const json = cleanJsonObject(text);
       args.validate?.(json);
       return { json, modelUsed: cand.model };
     } catch (e: any) {
@@ -576,7 +393,16 @@ export async function onRequest(context: any) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (request.method !== "POST") return errJson("invalid_input", "Method not allowed", 405, { ...corsBase, "Content-Type": "application/json" });
 
-  const uid = data?.user?.uid as string | undefined;
+  const internalTokenHeader = request.headers.get("X-Rizzbot-Internal-Token") || "";
+  const internalToken = typeof env?.INTERNAL_JOB_TOKEN === "string" ? env.INTERNAL_JOB_TOKEN : "";
+  const isInternalJob = Boolean(internalToken && internalTokenHeader === internalToken);
+
+  let body: any;
+  try { body = await request.json(); } catch {
+    return errJson("invalid_input", "Couldn’t send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
+  }
+
+  const uid = (isInternalJob && typeof body?.uid === "string" ? body.uid.trim() : "") || (data?.user?.uid as string | undefined);
   if (!uid) return errJson("unauthorized", "Sign in to use Chat.", 401, { ...corsBase, "Content-Type": "application/json" });
   if (!checkChatAllowlist(env, uid)) return errJson("unauthorized", "Chat isn’t available for this account yet.", 403, { ...corsBase, "Content-Type": "application/json" });
 
@@ -586,12 +412,8 @@ export async function onRequest(context: any) {
     return errJson("unavailable", "Chat is at its usage limit. Try again later.", 503, { ...corsBase, "Content-Type": "application/json" });
   }
   if (!db) return errJson("unavailable", "Chat is at its usage limit. Try again later.", 503, { ...corsBase, "Content-Type": "application/json" });
-  await ensureChatSchema(db);
 
-  let body: any;
-  try { body = await request.json(); } catch {
-    return errJson("invalid_input", "Couldn’t send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
-  }
+  if (!isInternalJob) await ensureChatSchema(db);
 
   const mode: Mode = body?.mode === "incognito" ? "incognito" : "regular";
   const action = body?.action === "draft" || body?.action === "refine" ? body.action : undefined;
@@ -673,19 +495,32 @@ export async function onRequest(context: any) {
   const inputFingerprint = stableKey({ text, attachmentKeys, ref, action, replyQuote });
   if (existingTurn) {
     if (existingTurn.uid !== uid) return errJson("not_found", "This chat isn’t available.", 404, { ...corsBase, "Content-Type": "application/json" });
-    const savedRef = existingTurn.ref_source_turn_id ? {
-      sourceTurnId: existingTurn.ref_source_turn_id, tone: existingTurn.ref_tone || undefined,
-      optionIndex: existingTurn.ref_option_index ?? undefined, bubbleIndex: existingTurn.ref_bubble_index ?? undefined,
-    } : undefined;
-    let savedQuote: any = undefined;
-    if (existingTurn.reply_quote) { try { savedQuote = JSON.parse(existingTurn.reply_quote); } catch { savedQuote = undefined; } }
-    const savedFingerprint = stableKey({
-      text: existingTurn.user_text, attachmentKeys: parseAttachments(existingTurn.attachments),
-      ref: savedRef, action: existingTurn.request_action ?? undefined, replyQuote: savedQuote,
-    });
-    if (savedFingerprint !== inputFingerprint) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
+    if (!isInternalJob) {
+      const savedRef = existingTurn.ref_source_turn_id ? {
+        sourceTurnId: existingTurn.ref_source_turn_id, tone: existingTurn.ref_tone || undefined,
+        optionIndex: existingTurn.ref_option_index ?? undefined, bubbleIndex: existingTurn.ref_bubble_index ?? undefined,
+      } : undefined;
+      let savedQuote: any = undefined;
+      if (existingTurn.reply_quote) { try { savedQuote = JSON.parse(existingTurn.reply_quote); } catch { savedQuote = undefined; } }
+      const savedFingerprint = stableKey({
+        text: existingTurn.user_text, attachmentKeys: parseAttachments(existingTurn.attachments),
+        ref: savedRef, action: existingTurn.request_action ?? undefined, replyQuote: savedQuote,
+      });
+      if (savedFingerprint !== inputFingerprint) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
+      if (existingTurn.status === "complete") return replayCompletedTurn(existingTurn, cors);
+      if (existingTurn.status === "pending" || existingTurn.status === "drafting") return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
+    }
+  }
+
+  if (isInternalJob) {
+    const jobAttempt = Number(body?.attempt) || 0;
+    if (!existingTurn || Number(existingTurn.attempt) !== jobAttempt) {
+      return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
+    }
     if (existingTurn.status === "complete") return replayCompletedTurn(existingTurn, cors);
-    if (existingTurn.status === "pending" || existingTurn.status === "drafting") return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
+    if (existingTurn.status !== "pending" && existingTurn.status !== "drafting") {
+      return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
+    }
   }
 
   let savedDraft: any = null;
@@ -693,11 +528,11 @@ export async function onRequest(context: any) {
     try { savedDraft = JSON.parse(existingTurn.draft_request); } catch { /* Legacy or corrupt snapshot can be regenerated normally. */ }
   }
   const runningDraft = await db.prepare(`SELECT id, user_text FROM chat_turns WHERE thread_id=? AND uid=? AND status='drafting'`).bind(threadId, uid).first();
-  if (runningDraft && (action || savedDraft)) return errJson("draft_active", "Reply options are already generating. You can keep chatting or cancel those options first.", 409, { ...corsBase, "Content-Type": "application/json" });
+  if (!isInternalJob && runningDraft && (action || savedDraft)) return errJson("draft_active", "Reply options are already generating. You can keep chatting or cancel those options first.", 409, { ...corsBase, "Content-Type": "application/json" });
 
   // Enforce one pending per thread
-  const pendingOther = (await db.prepare(`SELECT id FROM chat_turns WHERE thread_id=? AND status='pending' AND id != ?`).bind(threadId, turnId).first().catch(() => null)) as any;
-  if (pendingOther) return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
+  const pendingOther = await db.prepare(`SELECT id FROM chat_turns WHERE thread_id=? AND status='pending' AND id != ?`).bind(threadId, turnId).first().catch(() => null) as any;
+  if (!isInternalJob && pendingOther) return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
 
   // Resolve reference exclusively against saved card in same thread
   let refCard: any = null;
@@ -705,6 +540,56 @@ export async function onRequest(context: any) {
     const src = (await db.prepare(`SELECT card_json FROM chat_turns WHERE id=? AND thread_id=? AND uid=? AND status='complete'`).bind(ref.sourceTurnId, threadId, uid).first().catch(() => null)) as any;
     if (!src?.card_json) return errJson("invalid_input", "That reply is no longer available.", 400, { ...corsBase, "Content-Type": "application/json" });
     try { refCard = JSON.parse(src.card_json); } catch { return errJson("invalid_input", "That reply is no longer available.", 400, { ...corsBase, "Content-Type": "application/json" }); }
+  }
+
+  const now = utcNowIso();
+  const attemptBase = isInternalJob ? Number(body?.attempt) : existingTurn ? (Number(existingTurn.attempt) || 1) + 1 : 1;
+  if (!isInternalJob) {
+    try {
+      if (existingTurn) {
+        const r: any = await db.prepare(`UPDATE chat_turns SET status='pending', attempt=?, started_at=? WHERE id=? AND thread_id=? AND uid=? AND status IN ('failed','expired','draft_failed') AND (draft_request IS NOT NULL OR NOT EXISTS (
+          SELECT 1 FROM chat_turns later WHERE later.thread_id=chat_turns.thread_id
+            AND (later.created_at, later.id) > (chat_turns.created_at, chat_turns.id)
+        ))`).bind(attemptBase, now, turnId, threadId, uid).run();
+        const changed = (r as any)?.changes ?? (r as any)?.meta?.changes ?? 1;
+        if (!changed) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
+      } else {
+        await db.prepare(`INSERT INTO chat_turns (id, thread_id, uid, user_text, attachments, ref_source_turn_id, ref_tone, ref_option_index, ref_bubble_index, request_action, reply_quote, assistant_text, card_json, status, attempt, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, 'pending', ?, ?, ?)`)
+          .bind(turnId, threadId, uid, text, JSON.stringify(attachmentKeys), ref?.sourceTurnId || null, ref?.tone || null, ref?.optionIndex ?? null, ref?.bubbleIndex ?? null, action ?? null, replyQuote ? JSON.stringify(replyQuote) : null, attemptBase, now, now).run();
+      }
+    } catch (e: any) {
+      const msg = String(e?.message || "");
+      if (msg.includes("UNIQUE") && msg.includes("pending")) return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
+      return errJson("unavailable", "Couldn’t send your message. Try again.", 503, { ...corsBase, "Content-Type": "application/json" });
+    }
+  }
+
+  // Durable background execution: the Pages request only starts a Cloudflare
+  // Durable Object job and proxies its event stream. Leaving the page/closing
+  // the tab drops the proxy stream; the DO alarm keeps the turn running.
+  const runner = (env as any).CHAT_TURN_RUNNER;
+  if (!isInternalJob && runner && internalToken) {
+    const job = {
+      uid, threadId, turnId, attempt: attemptBase, text, attachmentKeys,
+      ...(ref ? { ref } : {}),
+      ...(replyQuote ? { replyQuote } : {}),
+      ...(action ? { action } : {}),
+    };
+    try {
+      const stub = runner.get(runner.idFromName(`${uid}:${threadId}:${turnId}`));
+      const runnerHeaders = { "Content-Type": "application/json", "X-Rizzbot-Internal-Token": internalToken };
+      const startRes = await stub.fetch("https://chat-runner/start", { method: "POST", headers: runnerHeaders, body: JSON.stringify(job) });
+      if (!startRes.ok) throw new Error(`start ${startRes.status}`);
+      const streamRes = await stub.fetch(
+        `https://chat-runner/stream?uid=${encodeURIComponent(uid)}&threadId=${encodeURIComponent(threadId)}&turnId=${encodeURIComponent(turnId)}`,
+        { headers: { "X-Rizzbot-Internal-Token": internalToken } }
+      );
+      if (!streamRes.ok || !streamRes.body) throw new Error(`stream ${streamRes.status}`);
+      return new Response(streamRes.body, { status: 200, headers: cors });
+    } catch {
+      await db.prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'failed' END WHERE id=? AND thread_id=? AND uid=? AND attempt=? AND status IN ('pending','drafting')`).bind(turnId, threadId, uid, attemptBase).run().catch(() => {});
+      return errJson("unavailable", "Couldn’t send your message. Try again.", 503, { ...corsBase, "Content-Type": "application/json" });
+    }
   }
 
   // Build context: latest completed turns (up to 12 turns / ~8k text tokens) with per-turn attachments & quotes
@@ -883,27 +768,6 @@ export async function onRequest(context: any) {
   imageParts.unshift(...olderParts);
   const currentTurnParts = attachmentKeys.map((k) => hydratedPartsByKey.get(k)).filter((x): x is { mimeType: string; data: string } => Boolean(x));
 
-  const now = utcNowIso();
-  const attemptBase = existingTurn ? (Number(existingTurn.attempt) || 1) + 1 : 1;
-  try {
-    if (existingTurn) {
-      const r: any = await db.prepare(`UPDATE chat_turns SET status='pending', attempt=?, started_at=? WHERE id=? AND thread_id=? AND uid=? AND status IN ('failed','expired','draft_failed') AND (draft_request IS NOT NULL OR NOT EXISTS (
-        SELECT 1 FROM chat_turns later WHERE later.thread_id=chat_turns.thread_id
-          AND (later.created_at, later.id) > (chat_turns.created_at, chat_turns.id)
-      ))`).bind(attemptBase, now, turnId, threadId, uid).run();
-      const changed = (r as any)?.changes ?? (r as any)?.meta?.changes ?? 1;
-      if (!changed) return errJson("conflict", "Couldn’t send your message. Try again.", 409, { ...corsBase, "Content-Type": "application/json" });
-    } else {
-      await db.prepare(`INSERT INTO chat_turns (id, thread_id, uid, user_text, attachments, ref_source_turn_id, ref_tone, ref_option_index, ref_bubble_index, request_action, reply_quote, assistant_text, card_json, status, attempt, started_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, 'pending', ?, ?, ?)`)
-        .bind(turnId, threadId, uid, text, JSON.stringify(attachmentKeys), ref?.sourceTurnId || null, ref?.tone || null, ref?.optionIndex ?? null, ref?.bubbleIndex ?? null, action ?? null, replyQuote ? JSON.stringify(replyQuote) : null, attemptBase, now, now).run();
-    }
-  } catch (e: any) {
-    const msg = String(e?.message || "");
-    if (msg.includes("UNIQUE") && msg.includes("pending")) return errJson("active", "Still working on your last message…", 409, { ...corsBase, "Content-Type": "application/json" });
-    return errJson("unavailable", "Couldn’t send your message. Try again.", 503, { ...corsBase, "Content-Type": "application/json" });
-  }
-
-
   const models = pickModels("regular");
   const sessionBase = `rizzbot-chat-${threadId}`;
 
@@ -993,8 +857,6 @@ export async function onRequest(context: any) {
       if (runningDraft) openAiMessages.unshift({ role: "user", content: `[Application status: reply options are still generating for an earlier message. Keep chatting normally. Current request being drafted (data): ${JSON.stringify(runningDraft.user_text).slice(0, 1000)}]` });
       const chatCandidates: ModelCandidate[] = [
         { model: models.chat.id, effort: models.chat.effort },
-        { model: DEEPSEEK_ID, effort: "high" },
-        { model: HY4_ID, effort: "high" },
       ];
       const activeTools: any[] = [THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL, UPDATE_LEDGER_TOOL];
       if (!runningDraft) activeTools.unshift(DRAFT_REPLIES_TOOL);
@@ -1076,7 +938,7 @@ export async function onRequest(context: any) {
           const validated = validateLedgerPatchArgs(extracted, ledgerEntries);
           if (hasLedgerPatchChanges(validated)) {
             ledgerPatch = validated;
-            telemetry(context, db, { endpoint: "opencode/thread-memory-fallback", model: SPARK_ID, latencyMs: 0, ok: true, uid });
+            telemetry(context, db, { endpoint: "opencode/thread-memory-fallback", model: EMBER_MODEL_ID, latencyMs: 0, ok: true, uid });
           }
         } catch { /* fall through with no patch — never break the turn */ }
       }
@@ -1104,23 +966,19 @@ export async function onRequest(context: any) {
         }
 
         if (scope === "revision" && !effectiveRefCard) {
-          // Graceful fallback: no prior card exists, escalate conversationally at xhigh
+          // Graceful fallback: no prior card exists, answer as a surgical line tweak.
           callsMade = 2;
           await send({ type: "status", code: "thinking" });
-          await runThinkContinuation("xhigh");
+          await runThinkContinuation("line");
           await commitTurn();
           return;
         }
 
-        const rawDepth = (draftCall.args as any)?.depth;
-        const revDepth = typeof rawDepth === "string" && VALID_REV_DEPTHS.has(rawDepth) ? rawDepth : undefined;
-        const draftEffort = scope === "revision" ? revDepth : undefined;
         await send({ type: "status", code: scope === "full" ? "drafting" : "refining" });
         await generateDraft({
           env, apiKey, sessionBase, models, kind: scope,
           currentText: text, attachmentKeys, ref: effectiveRef, refCard: effectiveRefCard, imageParts, styleHints, threadNote, signal: turnAbort.signal, draftGoal: goal,
           relationshipStage, privateGoal,
-          effort: draftEffort,
           excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-4),
         });
         return;
@@ -1154,11 +1012,7 @@ export async function onRequest(context: any) {
           const cont = await callConversationalStream({
             apiKey,
             sessionTag: `${sessionBase}-deeper`,
-            candidates: [
-              { model: SPARK_ID, effort: tier },
-              { model: DEEPSEEK_ID, effort: "high" },
-              { model: HY4_ID, effort: "high" },
-            ],
+            candidates: [thinkModelCandidate(tier)],
             system: CHAT_SI_V1,
             messages: assistantText.trim()
               ? [
@@ -1364,7 +1218,7 @@ export async function onRequest(context: any) {
     ref?: ThreadRef; refCard?: any; imageParts: Array<{ mimeType: string; data: string }>;
     styleHints: string; threadNote: string; draftGoal?: string; signal: AbortSignal;
     relationshipStage?: string; privateGoal?: string;
-    effort?: string; excerpts?: string[];
+    excerpts?: string[];
   }): Promise<{ ok: boolean; card?: any; preamble?: string; code?: string; message?: string; modelUsed?: string }> {
     try {
       if (args.kind === "revision") {
@@ -1380,11 +1234,8 @@ export async function onRequest(context: any) {
           sourceBubbleText: src.bubbleText,
           styleHints: args.styleHints,
         });
-        const revEffort = args.effort ?? args.models.draftRev.effort;
         const candidates: ModelCandidate[] = [
-          { model: SPARK_ID, effort: revEffort },
-          { model: DEEPSEEK_ID, effort: "high" },
-          { model: HY4_ID, effort: "high" },
+          { model: args.models.draftRev.id, effort: args.models.draftRev.effort },
         ];
         const { json: raw, modelUsed } = await callDraftJson({
           apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
@@ -1413,12 +1264,7 @@ export async function onRequest(context: any) {
         styleHints: args.styleHints,
         screenshotCount: args.imageParts.length,
       });
-      const deckEffort = args.effort ?? args.models.draftFull.effort;
-      const candidates: ModelCandidate[] = [
-        { model: SPARK_ID, effort: deckEffort },
-        { model: DEEPSEEK_ID, effort: "high" },
-        { model: HY4_ID, effort: "high" },
-      ];
+      const candidates = deckCandidates(args.models.draftFull);
       const { json: raw, modelUsed } = await callDraftJson({
         apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
         system: getSystemFor("deck"), userData, imageParts: args.imageParts, signal: args.signal, validate: validateQuickV2Payload,
@@ -1511,9 +1357,7 @@ export async function onRequest(context: any) {
         apiKey: opts.apiKey,
         sessionTag: `rizzbot-title-${opts.threadId}`,
         candidates: [
-          { model: SPARK_ID, effort: "minimal" },
-          { model: DEEPSEEK_ID, effort: "none" },
-          { model: HY4_ID, effort: "high" },
+          { model: EMBER_MODEL_ID, effort: "minimal" },
         ],
         system: "Write a crisp 2 to 5 word title for this dating/texting advice thread. Return ONLY plain title text — no quotes, no trailing period, no markdown.",
         messages: [{ role: "user", content: snippet.slice(0, 1000) }],
@@ -1567,9 +1411,7 @@ export async function onRequest(context: any) {
         apiKey: opts.apiKey,
         sessionTag: `rizzbot-mem-${opts.threadId}`,
         candidates: [
-          { model: SPARK_ID, effort: "minimal" },
-          { model: DEEPSEEK_ID, effort: "none" },
-          { model: HY4_ID, effort: "high" },
+          { model: EMBER_MODEL_ID, effort: "minimal" },
         ],
         system: `Extract ONLY genuinely new or corrected durable facts the user directly stated about themselves, someone important in their dating life, or a standing preference (e.g. their name, a crush's name + context, relationship goal).
 Do NOT extract temporary moods, guesses, assistant advice, or anything already covered in Existing memories.
@@ -1787,7 +1629,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       const { json: raw } = await callDraftJson({
         apiKey: key,
         sessionTag: `${incSessionTag}-draft`,
-        candidates: [{ model: models.draftRev.id, effort: models.draftRev.effort }, { model: HY4_ID, effort: "high" }],
+        candidates: [{ model: models.draftRev.id, effort: models.draftRev.effort }],
         system: getSystemFor("revision"),
         userData,
         imageParts: parts,
@@ -1846,7 +1688,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           }
           const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
           const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: priorUserExcerpts, styleHints, screenshotCount: parts.length });
-          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
@@ -1854,7 +1696,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         const t0 = Date.now();
         const conv = await callConversationalStream({
           apiKey: key, sessionTag: incSessionTag,
-          candidates: [{ model: DEEPSEEK_ID, effort: "none" }, { model: HY4_ID, effort: "high" }],
+          candidates: [{ model: models.chat.id, effort: models.chat.effort }],
           system: CHAT_SI_V1, messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
@@ -1887,7 +1729,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             styleHints,
             screenshotCount: parts.length,
           });
-          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }, { model: HY4_ID, effort: "high" }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: getSystemFor("deck"), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
@@ -1898,7 +1740,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           await callConversationalStream({
             apiKey: key,
             sessionTag: `${incSessionTag}-deeper`,
-            candidates: [{ model: DEEPSEEK_ID, effort: "high" }, { model: HY4_ID, effort: "high" }],
+            candidates: [{ model: DEEPSEEK_MODEL_ID, effort: "high" }],
             system: CHAT_SI_V1,
             messages: full.trim()
               ? [

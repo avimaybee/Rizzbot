@@ -15,7 +15,7 @@ Rizzbot helps users read conversations, talk through relationship dynamics, and 
 
 The frontend uses React 19, TypeScript, Vite, React Router, and Tailwind CSS. Cloudflare Pages Functions serve the API, D1 stores application data, and R2 stores screenshots. Firebase provides authentication.
 
-AI calls go through OpenCode Go on the server. Regular Chat and Quick prefer Muse Spark 1.3, with DeepSeek and Hy4 fallbacks. Full Muse reply decks use xhigh reasoning and can take around a minute. Groq provides primary voice transcription.
+AI calls go through OpenCode Go on the server using a hybrid stack: Muse Ember 1.1 drives regular Chat turn-1 (`minimal`), deeper emotional/screenshot reads (`medium`/`max`), full 5-tab reply decks and Quick Mode (`max`, with a DeepSeek high fallback), plus auto-titles, memory extraction, and voice learning (`minimal`). DeepSeek V4.1 Flash 1214 (`high`) handles surgical reply-line tweaks/revisions and all incognito (ZDR-only) traffic. Groq provides primary voice transcription.
 
 ## Local development
 
@@ -43,6 +43,14 @@ npm run dev
 
 Open [localhost on port 3000](http://localhost:3000). Vite proxies `/api` requests to the Pages backend on port 8788. Running both processes enables authentication, AI requests, storage, and media through the normal app flow.
 
+Regular Chat turns run through the durable `worker/` runner. Before deploying Pages changes that use it, deploy the worker and share one random `INTERNAL_JOB_TOKEN` with both the worker and the Pages project:
+
+```powershell
+npx wrangler deploy --config worker/wrangler.toml
+npx wrangler secret put INTERNAL_JOB_TOKEN --config worker/wrangler.toml
+npx wrangler pages secret put INTERNAL_JOB_TOKEN --project-name rizzbot
+```
+
 Wrangler uses the D1 and R2 bindings in `wrangler.toml`. Application tables are initialized and extended by `functions/api/schema.ts`. Local development uses local storage bindings by default. `--remote` commands explicitly access Cloudflare data.
 
 ## Verification
@@ -65,6 +73,8 @@ The automated tests cover response normalization, stream framing, turn retries, 
 | `app/components/ChatScreen.tsx` | Chat interactions and transcript state |
 | `services/` | Authenticated API clients and browser persistence |
 | `functions/api/opencode/` | Model requests, streaming, and reply generation |
+| `worker/src/index.ts` | Durable Object runner (`ChatTurnRunner`) that executes regular Chat turns independently of the browser connection |
+| `functions/api/opencode/turn.ts` | Reattaches a Chat screen to an in-flight durable turn stream |
 | `functions/api/chat/` | Threads, settings, and memory |
 | `functions/api/schema.ts` | D1 schema initialization and compatibility changes |
 | `functions/lib/chatTiming.ts` | Model deadlines and stale-turn timing |

@@ -1539,7 +1539,7 @@ export function QuickModeScreen() {
               <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.35)", marginTop: 6 }}>
                 {modelStatus && modelStatus.attempt > 1
                   ? `trying another angle · ${loadingElapsed}s`
-                  : `${modelStatus?.effort === "xhigh" ? "deep thinking" : "thinking"} · ${loadingElapsed}s`}
+                  : `${modelStatus?.effort === "max" ? "deep thinking" : "thinking"} · ${loadingElapsed}s`}
               </p>
             </div>
             <button type="button" onClick={handleCancelAnalysis} style={{ marginTop: 16, padding: "10px 18px", border: "1px solid #D8CCBC", borderRadius: 20 }}>Cancel analysis</button>

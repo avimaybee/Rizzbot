@@ -121,6 +121,19 @@ export async function onRequest(context: any) {
       // User-initiated stop is not an error: mark it so reloads hide the error card.
       // Allow 'failed' here because the client's stream abort can race this request.
       await db.prepare(`UPDATE chat_turns SET status=CASE WHEN status='drafting' THEN 'draft_failed' ELSE 'stopped' END WHERE id=? AND thread_id=? AND uid=? AND status IN ('pending','drafting','failed')`).bind(turnId, threadId, uid).run().catch(() => {});
+      // Best-effort immediate cancellation of the durable runner; its periodic
+      // status check also stops it if the DO call cannot be delivered.
+      const runner = (env as any).CHAT_TURN_RUNNER;
+      const internalToken = typeof env.INTERNAL_JOB_TOKEN === "string" ? env.INTERNAL_JOB_TOKEN : "";
+      if (runner && internalToken) {
+        try {
+          const stub = runner.get(runner.idFromName(`${uid}:${threadId}:${turnId}`));
+          await stub.fetch(
+            `https://chat-runner/cancel?uid=${encodeURIComponent(uid)}&threadId=${encodeURIComponent(threadId)}&turnId=${encodeURIComponent(turnId)}`,
+            { method: "POST", headers: { "X-Rizzbot-Internal-Token": internalToken } }
+          );
+        } catch { /* D1 status remains the source of truth */ }
+      }
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: cors });
     }
 

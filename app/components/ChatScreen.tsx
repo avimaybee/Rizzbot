@@ -21,7 +21,7 @@ import {
   type ChatTurnWire,
   type ReplyQuote,
 } from "../../services/chatApi";
-import { reconcileTurn, sendChatTurn, type SendTurnInput, type StreamCallbacks } from "../../services/chatStream";
+import { reconcileTurn, resumeChatTurn, sendChatTurn, type SendTurnInput, type StreamCallbacks } from "../../services/chatStream";
 import { triggerPassiveVoiceLearning } from "../../services/voiceLearningService";
 import { ChatComposer, type ComposerAttachment } from "./chat/ChatComposer";
 import { ThreadDrawer } from "./chat/ThreadDrawer";
@@ -174,7 +174,7 @@ function SwipeReplyWrap({
       onPointerMove={onPointerMove}
       onPointerUp={finish}
       onPointerCancel={finish}
-      style={{ position: "relative", touchAction: "pan-y", userSelect: dragging ? "none" : undefined }}
+      style={{ position: "relative", width: "100%", touchAction: "pan-y", userSelect: dragging ? "none" : undefined }}
     >
       {dx > 4 && (
         <div
@@ -771,11 +771,11 @@ function statusWhisperFor(code: string): string | null {
   if (code === "drafting") return "Writing options…";
   if (code === "refining") return "Reworking…";
   if (code === "reading") return "Reading screenshots…";
+  if (code === "reconnecting") return "Reconnecting…";
   return null;
 }
 
 function humanStatusLabel(code: string): string {
-  if (code === "checking") return "Checking…";
   return statusWhisperFor(code) || "Thinking…";
 }
 
@@ -871,7 +871,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [draftCancelError, setDraftCancelError] = useState<{ key: string; message: string } | null>(null);
   const [draftCancelBusyKey, setDraftCancelBusyKey] = useState<string | null>(null);
   const cancelDraftBusyRef = useRef<string | null>(null);
-  const [reconcileBusy, setReconcileBusy] = useState(false);
 
   const [sending, setSending] = useState(false);
   const [waitingSeconds, setWaitingSeconds] = useState(0);
@@ -899,6 +898,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const turnAbortRef = useRef<AbortController | null>(null);
   const backgroundStreamsRef = useRef(new Map<string, AbortController>());
+  const resumeRef = useRef<{ key: string; controller: AbortController } | null>(null);
   const viewAliveRef = useRef(true);
   const activeSendInfoRef = useRef<{ threadId?: string; turnId: string; isIncognito: boolean } | null>(null);
   const liveReplyKeysRef = useRef<Set<string>>(new Set());
@@ -1069,7 +1069,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setDraftCancelBusyKey(null);
     cancelDraftBusyRef.current = null;
     setRestorePrompt(null);
-    setReconcileBusy(false);
     setBackgroundNotice(null);
     setAttachmentNotice(null);
     setSending(false);
@@ -1321,7 +1320,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setMemoryNotice(null);
     setBackgroundNotice(null);
     setAttachmentNotice(null);
-    setReconcileBusy(false);
     setAnnounce("Started a new incognito chat.");
     setIncognitoEpoch((epoch) => epoch + 1);
   };
@@ -1730,11 +1728,15 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             streamedTextRef.current = "";
             setPendingText("");
             setPreparing(false);
-            if (code === "active") {
-              // Keep sending true while reconciling so Send cannot look available and silently no-op.
-              setPendingStatusCode("checking");
-              setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, assistantText: x.assistantText || partial } : x)));
-              setAnnounce(message || "Checking your saved reply…");
+            if (code === "active" || code === "interrupted") {
+              turnAbortRef.current = null;
+              activeSendInfoRef.current = null;
+              setPendingText("");
+              setPendingStatusCode("");
+              setPendingTurnId(null);
+              setSending(false);
+              setTurns((p) => p.map((x) => (x.localKey === turnId ? { ...x, status: "pending", assistantText: x.assistantText || partial } : x)));
+              setAnnounce("Still replying…");
               return;
             }
             setSending(false);
@@ -1777,7 +1779,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setPendingText("");
     setPendingStatusCode("");
     setPendingTurnId(null);
-    setReconcileBusy(false);
     setAnnounce("Stopped.");
     const markAborted = (x: UiTurn): UiTurn => ({ ...x, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", assistantText: x.assistantText || partial });
     if (info && !info.isIncognito && info.threadId && info.turnId) {
@@ -1916,7 +1917,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       setSending(true);
       setPendingText("");
       setPendingStatusCode("thinking");
-      setReconcileBusy(false);
       setEditError(null);
       setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending", failedCode: undefined, failedMessage: undefined, assistantText: "" } : x)));
       setPendingTurnId(turn.id);
@@ -2016,10 +2016,15 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               streamedTextRef.current = "";
               setPendingText("");
               setPreparing(false);
-              if (code === "active") {
-                setPendingStatusCode("checking");
-                setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, assistantText: x.assistantText || partial } : x)));
-                setAnnounce(message || "Checking your saved reply…");
+              if (code === "active" || code === "interrupted") {
+                turnAbortRef.current = null;
+                activeSendInfoRef.current = null;
+                setPendingText("");
+                setPendingStatusCode("");
+                setPendingTurnId(null);
+                setSending(false);
+                setTurns((p) => p.map((x) => (x.localKey === turn.localKey ? { ...x, status: "pending", assistantText: x.assistantText || partial } : x)));
+                setAnnounce("Still replying…");
                 return;
               }
               setSending(false); setPendingTurnId(null); setPendingStatusCode("");
@@ -2050,159 +2055,185 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
   };
 
-  const reconcilePending = async () => {
-    if (!pendingTurnId || isIncognito || !activeThreadId || reconcileBusy) return;
-    const targetId = pendingTurnId;
-    setReconcileBusy(true);
-    setPendingStatusCode("checking");
-    try {
-      const saved = await reconcileTurn(activeThreadId, targetId);
-      if (!saved) {
-        const message = "Still working on your last message. Try again in a moment.";
-        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, status: "failed", failedCode: "active", failedMessage: message } : x)));
-        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce(message);
+  // Reattach to durable server-side turns after reload/navigation instead of
+  // polling with a manual "check again" state. One stream per pending turn;
+  // network drops reconnect automatically, and server generation is never
+  // cancelled by leaving the page.
+  const pendingResumeTurn = useMemo(() => {
+    if (isIncognito || loadingThread || !activeThreadId) return undefined;
+    const eligible = (turn: UiTurn) => {
+      if (!turn.id) return false;
+      if (backgroundStreamsRef.current.has(turn.localKey)) return false;
+      const key = `${activeThreadId}:${turn.id}`;
+      if (resumeRef.current?.key === key) return true;
+      return !activeSendInfoRef.current || activeSendInfoRef.current.turnId !== turn.id;
+    };
+    return turns.find((turn) => turn.status === "pending" && eligible(turn))
+      || turns.find((turn) => turn.status === "drafting" && eligible(turn));
+  }, [turns, isIncognito, loadingThread, activeThreadId]);
+  const pendingResumeKey = pendingResumeTurn && activeThreadId ? `${activeThreadId}:${pendingResumeTurn.id}` : null;
+
+  useEffect(() => {
+    if (!pendingResumeKey || !pendingResumeTurn || isIncognito || !activeThreadId) return;
+    if (resumeRef.current?.key === pendingResumeKey) return;
+    const tid = activeThreadId;
+    const turnId = pendingResumeTurn.id;
+    const localKey = pendingResumeTurn.localKey;
+    const key = pendingResumeKey;
+    const controller = new AbortController();
+    resumeRef.current = { key, controller };
+    let disposed = false;
+    let retryTimer: number | null = null;
+    let attempt = 0;
+
+    const finishTerminal = () => {
+      if (turnAbortRef.current === controller) turnAbortRef.current = null;
+      if (activeSendInfoRef.current?.turnId === turnId) activeSendInfoRef.current = null;
+      if (resumeRef.current?.key === key) resumeRef.current = null;
+    };
+
+    const applyFailure = (code: string, message: string) => {
+      if (disposed) return;
+      const draftFailed = code === "draft_failed";
+      const stopped = code === "aborted" || code === "stopped";
+      const failureMessage = message || (stopped ? "Stopped." : draftFailed ? "Couldn?t finish those options." : "Couldn?t finish that reply.");
+      const partial = streamedTextRef.current;
+      streamedTextRef.current = "";
+      setTurns((previous) => previous.map((turn) => (
+        turn.localKey === localKey || turn.id === turnId
+          ? {
+              ...turn,
+              status: draftFailed ? "draft_failed" : "failed",
+              failedCode: stopped || draftFailed ? "aborted" : (code || "upstream"),
+              failedMessage: failureMessage,
+              assistantText: turn.assistantText || partial,
+            }
+          : turn
+      )));
+      finishTerminal();
+      setPendingText("");
+      setPendingTurnId(null);
+      setPendingStatusCode("");
+      setSending(false);
+      setPreparing(false);
+      setAnnounce(failureMessage);
+    };
+
+    const applyDone = (turn: any, updatedTitle?: string) => {
+      if (disposed) return;
+      const doneText = turn.assistantText || streamedTextRef.current || "";
+      setTurns((previous) => {
+        const found = previous.some((x) => x.localKey === localKey || x.id === turnId);
+        if (!found) {
+          return [...previous, {
+            id: turn.id || turnId, localKey, threadId: tid,
+            userText: turn.userText || "", attachments: turn.attachments || [],
+            replyQuote: turn.replyQuote, assistantText: doneText, card: turn.card,
+            status: "complete", attempt: turn.attempt, createdAt: new Date().toISOString(),
+            pendingUpload: undefined, failedCode: undefined, failedMessage: undefined,
+          } as UiTurn];
+        }
+        return previous.map((x) => (x.localKey === localKey || x.id === turnId ? {
+          ...x, ...turn, id: turn.id || x.id, localKey, threadId: tid,
+          assistantText: doneText, status: "complete",
+          pendingUpload: undefined, failedCode: undefined, failedMessage: undefined,
+        } : x));
+      });
+      if (turn.memoryNotice) setMemoryNotice(turn.memoryNotice);
+      if (updatedTitle) applyThreadTitle(tid, updatedTitle);
+      streamedTextRef.current = "";
+      finishTerminal();
+      setPendingText("");
+      setPendingTurnId(null);
+      setPendingStatusCode("");
+      setSending(false);
+      setPreparing(false);
+      setAnnounce("Reply ready");
+      haptics.success();
+      void loadThreads(null).catch(() => {});
+    };
+
+    const run = async () => {
+      if (disposed || controller.signal.aborted) return;
+      attempt += 1;
+      turnAbortRef.current = controller;
+      activeSendInfoRef.current = { threadId: tid, turnId, isIncognito: false };
+      setSending(true);
+      setPendingTurnId(turnId);
+      setPendingStatusCode(attempt === 1 ? "thinking" : "reconnecting");
+      streamedTextRef.current = "";
+      setPendingText("");
+      let terminal = false;
+      let streamError: { code: string; message: string } | null = null;
+      try {
+        await resumeChatTurn(tid, turnId, {
+          signal: controller.signal,
+          onAccepted: () => { if (!disposed) setPendingStatusCode("thinking"); },
+          onStatus: (code) => { if (!disposed) setPendingStatusCode(code); },
+          onDraftStarted: (draftTurn) => {
+            if (disposed) return;
+            setTurns((previous) => previous.map((turn) => (
+              turn.localKey === localKey || turn.id === turnId
+                ? {
+                    ...turn,
+                    status: "drafting",
+                    assistantText: draftTurn?.assistantText || turn.assistantText || streamedTextRef.current,
+                    attempt: draftTurn?.attempt ?? turn.attempt,
+                    draftStartedAt: turn.draftStartedAt || Date.now(),
+                  }
+                : turn
+            )));
+            streamedTextRef.current = "";
+            setPendingText("");
+            setPendingTurnId(null);
+            setPendingStatusCode("");
+            setSending(false);
+            if (turnAbortRef.current === controller) turnAbortRef.current = null;
+            if (activeSendInfoRef.current?.turnId === turnId) activeSendInfoRef.current = null;
+            setAnnounce("Options are generating. You can keep chatting.");
+          },
+          onDelta: (delta) => {
+            if (disposed) return;
+            streamedTextRef.current += delta;
+            setPendingText((previous) => previous + delta);
+          },
+          onDone: (turn, updatedTitle) => {
+            terminal = true;
+            applyDone(turn, updatedTitle);
+          },
+          onError: (code, message) => {
+            streamError = { code: code || "upstream", message: message || "Couldn?t finish that reply." };
+          },
+        });
+      } catch {
+        if (disposed || controller.signal.aborted) return;
+        streamError = { code: "interrupted", message: "Connection interrupted. Reconnecting?" };
+      }
+      if (disposed || controller.signal.aborted || terminal) return;
+      if (streamError && streamError.code !== "interrupted" && streamError.code !== "active") {
+        applyFailure(streamError.code, streamError.message);
         return;
       }
-      if (saved.status === "complete") {
-        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, assistantText: saved.assistantText || x.assistantText, card: saved.card, status: "complete", localKey: x.localKey, failedCode: undefined, failedMessage: undefined } : x)));
-        if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
-        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce("Reply ready"); haptics.success();
-      } else if (saved.status === "pending") {
+      if (!disposed) {
+        setPendingStatusCode("reconnecting");
+        setPendingTurnId(turnId);
         setSending(true);
-        setPendingStatusCode("checking");
-      } else if (saved.status === "drafting") {
-        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, status: "drafting", localKey: x.localKey, draftStartedAt: x.draftStartedAt || (x.createdAt ? Date.parse(x.createdAt) : Date.now()), failedCode: undefined, failedMessage: undefined } : x)));
-        if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
-        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce("Options are still generating.");
-      } else {
-        const stopped = saved.status === "stopped";
-        const failedStatus = saved.status === "draft_failed" ? "draft_failed" : "failed";
-        const message = stopped ? "Stopped." : saved.status === "expired" ? "This reply expired. Try again." : "Couldn’t finish that reply.";
-        setTurns((p) => p.map((x) => (x.localKey === targetId || x.id === targetId ? { ...x, ...saved, assistantText: saved.assistantText || x.assistantText, status: failedStatus, localKey: x.localKey, failedCode: stopped ? "aborted" : "upstream", failedMessage: message } : x)));
-        setPendingText(""); setSending(false); setPendingTurnId(null); setPendingStatusCode(""); setPreparing(false); setAnnounce(message);
-      }
-    } catch {
-      setPendingStatusCode("checking");
-    } finally {
-      setReconcileBusy(false);
-    }
-  };
-
-  useEffect(() => {
-    if (isIncognito || loadingThread || !activeThreadId || turnAbortRef.current) return;
-    const pending = turns.find((turn) => turn.status === "pending");
-    if (!pending) return;
-    const tid = activeThreadId;
-    let alive = true;
-    let misses = 0;
-    const applyFailure = (message: string) => {
-      if (!alive) return;
-      setTurns((previous) => previous.map((turn) => (turn.localKey === pending.localKey || turn.id === pending.id ? { ...turn, status: "failed", failedCode: "active", failedMessage: message } : turn)));
-      setSending(false);
-      setPreparing(false);
-      setPendingTurnId(null);
-      setPendingStatusCode("");
-      setPendingText("");
-      streamedTextRef.current = "";
-      setAnnounce(message);
-    };
-    const finish = (saved: any) => {
-      const stopped = saved.status === "stopped";
-      const normalized = saved.status === "expired" || stopped ? "failed" : saved.status;
-      const failed = normalized === "failed" || normalized === "draft_failed";
-      const failedMessage = stopped ? "Stopped." : failed ? "Couldn’t finish that reply." : undefined;
-      setTurns((previous) => previous.map((turn) => (turn.localKey === pending.localKey || turn.id === pending.id) ? {
-        ...turn,
-        ...saved,
-        assistantText: saved.assistantText || turn.assistantText,
-        status: normalized,
-        localKey: turn.localKey,
-        pendingUpload: undefined,
-        failedCode: failed ? (stopped ? "aborted" : "upstream") : undefined,
-        failedMessage,
-        draftStartedAt: normalized === "drafting" ? (turn.draftStartedAt || (turn.createdAt ? Date.parse(turn.createdAt) : undefined)) : turn.draftStartedAt,
-      } : turn));
-      if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
-      streamedTextRef.current = "";
-      setPendingText("");
-      setSending(false);
-      setPreparing(false);
-      setPendingTurnId(null);
-      setPendingStatusCode("");
-      if (normalized === "complete") { setAnnounce("Reply ready"); haptics.success(); }
-      else if (normalized === "drafting") setAnnounce("Options are still generating.");
-      else if (stopped) setAnnounce("Stopped.");
-      else if (failed) setAnnounce("Couldn’t finish that reply.");
-    };
-    const check = async () => {
-      if (!alive || turnAbortRef.current) return;
-      try {
-        const saved = await reconcileTurn(tid, pending.id);
-        if (!alive) return;
-        if (!saved) {
-          misses += 1;
-          if (misses >= 3) applyFailure("Still working on your last message. Try again in a moment.");
-          return;
-        }
-        misses = 0;
-        if (saved.status !== "pending") finish(saved);
-      } catch {
-        if (!alive) return;
-        misses += 1;
-        if (misses >= 3) applyFailure("Still working on your last message. Try again in a moment.");
+        retryTimer = window.setTimeout(() => { void run(); }, Math.min(3000, 700 + attempt * 400));
       }
     };
-    setSending(true);
-    setPendingTurnId(pending.id);
-    setPendingStatusCode("checking");
-    void check();
-    const timer = window.setInterval(check, 3000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [turns, isIncognito, loadingThread, activeThreadId]);
 
-  const recoveringDraftIds = turns.filter((turn) => turn.status === "drafting" && !backgroundStreamsRef.current.has(turn.localKey)).map((turn) => turn.id).join(",");
-  useEffect(() => {
-    if (isIncognito || !activeThreadId || !recoveringDraftIds) return;
-    const tid = activeThreadId;
-    let alive = true;
-    const ids = recoveringDraftIds.split(",").filter(Boolean);
-    const check = async () => {
-      await Promise.all(ids.map(async (id) => {
-        try {
-          const saved = await reconcileTurn(tid, id);
-          if (!alive || !saved) return;
-          const stopped = saved.status === "stopped";
-          const normalized = saved.status === "expired" || stopped ? "failed" : saved.status;
-          setTurns((previous) => previous.map((turn) => turn.id === id ? {
-            ...turn,
-            ...saved,
-            status: normalized,
-            localKey: turn.localKey,
-            draftStartedAt: normalized === "drafting" ? (turn.draftStartedAt || (turn.createdAt ? Date.parse(turn.createdAt) : undefined)) : turn.draftStartedAt,
-            failedCode: normalized === "failed" || normalized === "draft_failed" ? (stopped ? "aborted" : (turn.failedCode || "upstream")) : undefined,
-            failedMessage: normalized === "failed" || normalized === "draft_failed" ? (stopped ? "Stopped." : turn.failedMessage) : undefined,
-          } : turn));
-          if (normalized === "drafting") {
-            for (const key of Array.from(draftAnnounceRef.current)) {
-              if (key.startsWith(`${id}:`)) draftAnnounceRef.current.delete(key);
-            }
-          }
-          if (normalized === "complete" || normalized === "draft_failed" || normalized === "failed") {
-            const key = `${id}:${saved.attempt ?? ""}:${normalized}`;
-            if (!draftAnnounceRef.current.has(key)) {
-              draftAnnounceRef.current.add(key);
-              if (saved.memoryNotice) setMemoryNotice(saved.memoryNotice);
-              setAnnounce(normalized === "complete" ? "Your options are ready" : "Couldn’t finish those options.");
-              if (normalized === "complete") haptics.success();
-            }
-          }
-        } catch { /* Retry the persisted state on the next poll. */ }
-      }));
+    void run();
+    return () => {
+      disposed = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      controller.abort();
+      if (resumeRef.current?.key === key) resumeRef.current = null;
+      if (turnAbortRef.current === controller) turnAbortRef.current = null;
+      if (activeSendInfoRef.current?.turnId === turnId) activeSendInfoRef.current = null;
     };
-    void check();
-    const timer = window.setInterval(check, 3000);
-    return () => { alive = false; window.clearInterval(timer); };
-  }, [recoveringDraftIds, isIncognito, activeThreadId]);
+    // Only restart when the pending turn identity changes, not on every delta.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingResumeKey, isIncognito, activeThreadId, applyThreadTitle, loadThreads]);
 
   const cancelDraft = async (turn: UiTurn) => {
     if (cancelDraftBusyRef.current === turn.localKey) return;
@@ -2868,12 +2899,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                         const pendingStreaming = isThisTurnPending && sending;
                         const hasCompleteBubble = Boolean(completeBubbleText(displayAssistantText));
                         const showBubbles = Boolean(displayAssistantText) && (!pendingStreaming || hasCompleteBubble);
-                        const isChecking = pendingStatusCode === "checking";
-                        const whisperBase = isChecking ? null : (statusWhisperFor(pendingStatusCode) || "Thinking…");
+                        const whisperBase = statusWhisperFor(pendingStatusCode) || "Thinking…";
                         const whisper = pendingStreaming && !showBubbles && whisperBase
                           ? (waitingSeconds >= 20 ? `${whisperBase} · ${waitingSeconds}s` : whisperBase)
                           : null;
-                        const typingLabel = whisper || (isChecking ? "Checking…" : humanStatusLabel(pendingStatusCode));
+                        const typingLabel = whisper || humanStatusLabel(pendingStatusCode);
                         return (
                           <div style={{ maxWidth: "65ch" }} aria-busy={pendingStreaming ? true : undefined}>
                             {showBubbles ? (
@@ -2912,16 +2942,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                   <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{whisper}</span>
                                 )}
                               </motion.div>
-                            )}
-                            {isThisTurnPending && pendingStatusCode === "checking" && (
-                              <div className="flex items-center gap-2.5 flex-wrap mt-2">
-                                <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
-                                  Checking your saved reply…
-                                </span>
-                                <button type="button" onClick={() => void reconcilePending()} disabled={reconcileBusy} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", opacity: reconcileBusy ? 0.55 : 1 }}>
-                                  Check again
-                                </button>
-                              </div>
                             )}
                             {t.status === "drafting" && (
                               <DraftProgress
@@ -2974,10 +2994,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                         />
                       ) : null}
                       {sending && !(pendingText && pendingHasCompleteBubble) && (() => {
-                        const isChecking = pendingStatusCode === "checking";
-                        const whisperBase = isChecking ? null : (statusWhisperFor(pendingStatusCode) || "Thinking…");
+                        const whisperBase = statusWhisperFor(pendingStatusCode) || "Thinking…";
                         const whisper = whisperBase ? (waitingSeconds >= 20 ? `${whisperBase} · ${waitingSeconds}s` : whisperBase) : null;
-                        const typingLabel = whisper || (isChecking ? "Checking…" : humanStatusLabel(pendingStatusCode));
+                        const typingLabel = whisper || humanStatusLabel(pendingStatusCode);
                         return (
                           <motion.div
                             initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
@@ -3001,16 +3020,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                           </motion.div>
                         );
                       })()}
-                      {pendingStatusCode === "checking" && (
-                        <div className="flex items-center gap-2.5 flex-wrap mt-2">
-                          <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
-                            Checking your saved reply…
-                          </span>
-                          <button type="button" onClick={() => void reconcilePending()} disabled={reconcileBusy} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid rgba(26,18,8,0.12)", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", opacity: reconcileBusy ? 0.55 : 1 }}>
-                            Check again
-                          </button>
-                        </div>
-                      )}
                     </motion.article>
                   )}
                 </AnimatePresence>

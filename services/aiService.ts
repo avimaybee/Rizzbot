@@ -18,11 +18,13 @@ function cleanJson(text: string): any {
   }
 }
 
+import type { ModelReasoningLevel } from "../functions/lib/chatModels";
+
 async function opencodeGenerate(args: {
   systemInstruction: string;
   prompt: string;
   images?: Array<{ mimeType: string; data: string }>;
-  effort?: "medium" | "low" | "high";
+  effort?: ModelReasoningLevel;
   signal?: AbortSignal;
 }): Promise<{ text: string; model: string }> {
   const authHeaders = await getAuthHeaders();
@@ -37,7 +39,7 @@ async function opencodeGenerate(args: {
       systemInstruction: args.systemInstruction,
       prompt: args.prompt,
       images: args.images ?? [],
-      effort: args.effort ?? "medium",
+      effort: args.effort ?? "high",
     }),
     signal: args.signal,
   });
@@ -66,7 +68,7 @@ export const generatePersona = async (
       systemInstruction: "You are PERSONA ARCHITECT V2 - CONNECTION ANALYST. Output only raw JSON.",
       prompt,
       images,
-      effort: "medium",
+      effort: "high",
     });
     if (!text) throw new Error("No data");
     const data = cleanJson(text);
@@ -105,7 +107,7 @@ export const simulateDraft = async (
       systemInstruction: `You are ${persona.name}. Reply exactly as they would. Never break character.`,
       prompt: actorPrompt,
       images: imgs,
-      effort: "medium",
+      effort: "low",
     });
     let actorReply = (text || "").trim();
     if (!actorReply) throw new Error("Connection Lost");
@@ -144,7 +146,7 @@ export const analyzeSimulation = async (
     const { text } = await opencodeGenerate({
       systemInstruction: "You are THE UNSENT SENTINEL - SESSION ANALYST. Warm, honest, slang-aware. Output only raw JSON.",
       prompt,
-      effort: "medium",
+      effort: "high",
     });
     return cleanJson(text) as SimAnalysisResult;
   } catch {

@@ -1,7 +1,9 @@
 import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
 import { loadUserSettings } from "../chat/settings";
 import { ensureAppSchema } from "../schema";
-import { toDataUrl, cleanJsonObject } from "../../lib/json";
+import { cleanJsonObject } from "../../lib/json";
+import { EMBER_MODEL_ID } from "../../lib/chatModels";
+import { buildUserContent, requestModelRawText } from "../../lib/modelApi";
 import { corsHeadersFor } from "../../lib/cors";
 import { telemetry } from "../../lib/telemetry";
 
@@ -42,8 +44,7 @@ OUTPUT ONLY RAW VALID JSON matching:
   "cadenceNotes": "string"
 }`;
 
-const LEARN_PRIMARY_TIMEOUT_MS = 55_000;
-const LEARN_FALLBACK_TIMEOUT_MS = 30_000;
+const LEARN_TIMEOUT_MS = 55_000;
 
 function budgetSignal(capMs: number, requestSignal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(capMs);
@@ -69,67 +70,18 @@ async function callVoiceModel(
   priorSamples: string[],
   requestSignal?: AbortSignal
 ): Promise<any> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${apiKey}`,
-    "Content-Type": "application/json",
-    "User-Agent": "Rizzbot/1.0",
-    "x-opencode-session": `rizzbot-voice-learn-${uid}-${Date.now()}`,
-  };
-
-  const userContent: Array<Record<string, unknown>> = images.map((img) => ({
-    type: "image_url",
-    image_url: { url: toDataUrl(img.mimeType, img.data) },
-  }));
-  userContent.push({
-    type: "text",
-    text: `${VOICE_EXTRACTION_INSTRUCTION}\n\nPRIOR SAMPLES (dedupe against these):\n${priorSamples.slice(-20).join("\n")}`,
+  const priorText = `PRIOR SAMPLES (dedupe against these):\n${priorSamples.slice(-20).join("\n")}`;
+  const { text } = await requestModelRawText({
+    apiKey,
+    sessionTag: `rizzbot-voice-learn-${uid}-${Date.now()}`,
+    model: EMBER_MODEL_ID,
+    effort: "minimal",
+    system: VOICE_EXTRACTION_INSTRUCTION,
+    userContent: buildUserContent(priorText, images),
+    signal: budgetSignal(LEARN_TIMEOUT_MS, requestSignal),
+    responseFormatJson: true,
   });
-
-  // Primary: muse-spark-1.3-contributor low via responses API
-  try {
-    const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
-      method: "POST",
-      headers,
-      signal: budgetSignal(LEARN_PRIMARY_TIMEOUT_MS, requestSignal),
-      body: JSON.stringify({
-        model: "muse-spark-1.3-contributor",
-        instructions: VOICE_EXTRACTION_INSTRUCTION,
-        input: [{ role: "user", content: [...images.map((img) => ({ type: "input_image", image_url: toDataUrl(img.mimeType, img.data) })), { type: "input_text", text: `PRIOR SAMPLES:\n${priorSamples.slice(-20).join("\n")}` }] }],
-        reasoning: { effort: "low" },
-        text: { format: { type: "json_object" } },
-      }),
-    });
-    if (!res.ok) throw new Error(`muse-spark HTTP ${res.status}`);
-    const data = (await res.json()) as any;
-    let raw = data.output_text as string || "";
-    if (!raw && Array.isArray(data.output)) {
-      raw = data.output.flatMap((o: any) => (o.type === "message" ? (o.content || []).map((c: any) => c.text || "") : [])).join("");
-    }
-    if (raw.trim()) return cleanJson(raw);
-    throw new Error("empty primary");
-  } catch (e) {
-    if (requestSignal?.aborted) throw e;
-    console.warn("[voice/learn] primary failed, trying fallback:", (e as Error).message);
-  }
-
-  const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
-    method: "POST",
-    headers,
-    signal: budgetSignal(LEARN_FALLBACK_TIMEOUT_MS, requestSignal),
-    body: JSON.stringify({
-      model: "hy4-flash-free",
-      reasoning_effort: "high",
-      messages: [
-        { role: "system", content: VOICE_EXTRACTION_INSTRUCTION },
-        { role: "user", content: userContent },
-      ],
-    }),
-  });
-  if (!res.ok) throw new Error(`fallback HTTP ${res.status}`);
-  const data = (await res.json()) as any;
-  const raw = data.choices?.[0]?.message?.content ?? "";
-  if (!raw.trim()) throw new Error("empty fallback");
-  return cleanJson(raw);
+  return cleanJson(text);
 }
 
 export async function onRequest(context: any) {
@@ -186,7 +138,7 @@ export async function onRequest(context: any) {
     priorSamples = Array.isArray(priorSamples) ? priorSamples.filter((sample) => typeof sample === "string") : [];
     const t0 = Date.now();
     const parsed = await callVoiceModel(apiKey, uid, images, priorSamples, request.signal);
-    telemetry(context, db, { endpoint: "voice/learn", model: "muse-spark-1.3-contributor+hy4", latencyMs: Date.now() - t0, ok: true, uid });
+    telemetry(context, db, { endpoint: "voice/learn", model: EMBER_MODEL_ID, latencyMs: Date.now() - t0, ok: true, uid });
     const extracted: string[] = Array.isArray(parsed.userMessages)
       ? parsed.userMessages
           .filter((m: any) => typeof m === "string" && m.trim().length >= 4)

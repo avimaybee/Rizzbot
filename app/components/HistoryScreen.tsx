@@ -207,9 +207,10 @@ const getScreenshots = (session: Session): string[] => {
 
 const friendlyModelName = (model?: string): string | null => {
   if (!model) return null;
-  if (model.includes("muse-spark")) return "Spark";
-  if (model.includes("deepseek")) return "Deepseek";
-  if (model.includes("hy4")) return "Hy4 free";
+  if (model.includes("muse-ember")) return "Muse Ember 1.1";
+  if (model.includes("deepseek")) return "DeepSeek 4.1";
+  if (model.includes("muse-spark")) return "Spark (legacy)";
+  if (model.includes("hy4")) return "Hy4 (legacy)";
   if (model.includes("gemini")) return "Gemini (legacy)";
   return model;
 };

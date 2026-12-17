@@ -20,9 +20,80 @@ import {
   UPDATE_LEDGER_TOOL,
 } from "./chatEngine";
 import { CHAT_SI_V1, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompts";
-import { validateQuickV2Payload } from "../api/opencode/quick";
+import { onRequest as quickHandler, validateQuickV2Payload } from "../api/opencode/quick";
 import { checkChatAllowlist } from "./chatStore";
 import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
+
+const EMBER = "muse-ember-1.1";
+const DEEPSEEK = "deepseek-v4.1-flash";
+const MODEL = DEEPSEEK;
+
+function sseEmberEvent(event: Record<string, unknown>): string {
+  return `data: ${JSON.stringify(event)}\n\n`;
+}
+
+function emberStream(text = ""): Response {
+  let out = "";
+  if (text) out += sseEmberEvent({ type: "response.output_text.delta", delta: text });
+  out += sseEmberEvent({
+    type: "response.completed",
+    response: { output: text ? [{ type: "message", content: [{ type: "output_text", text }] }] : [] },
+  });
+  return new Response(out);
+}
+
+function emberToolStream(calls: Array<{ name: string; args: any }>, preamble = ""): Response {
+  let out = preamble ? sseEmberEvent({ type: "response.output_text.delta", delta: preamble }) : "";
+  const output: any[] = [];
+  calls.forEach((call, index) => {
+    const args = typeof call.args === "string" ? call.args : JSON.stringify(call.args);
+    out += sseEmberEvent({ type: "response.output_item.added", output_index: index, item: { type: "function_call", name: call.name, arguments: "" } });
+    out += sseEmberEvent({ type: "response.function_call_arguments.delta", output_index: index, delta: args });
+    out += sseEmberEvent({ type: "response.output_item.done", output_index: index, item: { type: "function_call", name: call.name, arguments: args } });
+    output.push({ type: "function_call", name: call.name, arguments: args });
+  });
+  out += sseEmberEvent({ type: "response.completed", response: { output } });
+  return new Response(out);
+}
+
+function emberJson(content: unknown): Response {
+  const text = typeof content === "string" ? content : JSON.stringify(content);
+  return Response.json({ output: [{ type: "message", content: [{ type: "output_text", text }] }] });
+}
+
+function sseChatChunk(delta: Record<string, unknown>, finishReason: string | null = null): string {
+  return `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+}
+
+function chatStream(text = "", finishReason = "stop"): Response {
+  return new Response(
+    (text ? sseChatChunk({ content: text }) : "") +
+    sseChatChunk({}, finishReason) +
+    "data: [DONE]\n\n"
+  );
+}
+
+function chatToolStream(calls: Array<{ name: string; args: any }>, preamble = ""): Response {
+  let out = preamble ? sseChatChunk({ content: preamble }) : "";
+  calls.forEach((call, index) => {
+    out += sseChatChunk({
+      tool_calls: [{
+        index,
+        id: `call_${index}`,
+        type: "function",
+        function: { name: call.name, arguments: typeof call.args === "string" ? call.args : JSON.stringify(call.args) },
+      }],
+    });
+  });
+  out += sseChatChunk({}, "tool_calls") + "data: [DONE]\n\n";
+  return new Response(out);
+}
+
+function chatJson(content: unknown): Response {
+  return Response.json({
+    choices: [{ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }],
+  });
+}
 
 test("Chat allowlist is open by default and strict only when explicitly configured", () => {
   expect(checkChatAllowlist({}, "anySignedInUid")).toBe(true);
@@ -34,15 +105,15 @@ test("Chat allowlist is open by default and strict only when explicitly configur
   expect(checkChatAllowlist({ CHAT_ALLOWLIST: "guestUid, secondUid" }, "GuestUid")).toBe(false);
 });
 
-test("pickModels routes regular users to Muse (xhigh full decks) and incognito to DeepSeek", () => {
+test("pickModels wires the hybrid Ember/DeepSeek stack with incognito ZDR-only", () => {
   const regular = pickModels("regular");
-  expect(regular.chat).toEqual({ id: "muse-spark-1.3-contributor", effort: "minimal" });
-  expect(regular.draftFull).toEqual({ id: "muse-spark-1.3-contributor", effort: "xhigh" });
-  expect(regular.draftRev).toEqual({ id: "muse-spark-1.3-contributor", effort: "medium" });
+  expect(regular.chat).toEqual({ id: EMBER, effort: "minimal" });
+  expect(regular.draftFull).toEqual({ id: EMBER, effort: "max" });
+  expect(regular.draftRev).toEqual({ id: DEEPSEEK, effort: "high" });
   const incognito = pickModels("incognito");
-  expect(incognito.chat).toEqual({ id: "deepseek-v4.1-flash", effort: "none" });
-  expect(incognito.draftFull).toEqual({ id: "deepseek-v4.1-flash", effort: "high" });
-  expect(incognito.draftRev).toEqual({ id: "deepseek-v4.1-flash", effort: "high" });
+  expect(incognito.chat).toEqual({ id: DEEPSEEK, effort: "high" });
+  expect(incognito.draftFull).toEqual({ id: DEEPSEEK, effort: "high" });
+  expect(incognito.draftRev).toEqual({ id: DEEPSEEK, effort: "high" });
 });
 
 test("explicit memory requests are detected for the save safety net", () => {
@@ -74,26 +145,33 @@ test("explicit memory requests are detected for the save safety net", () => {
 });
 
 describe("think_deeper escalation", () => {
-  test("tool advertises medium|high|xhigh tiers", () => {
+  test("tool advertises medium|max|line tiers", () => {
     const params = (THINK_DEEPER_TOOL as any).function.parameters;
     expect((THINK_DEEPER_TOOL as any).function.name).toBe("think_deeper");
-    expect(params.properties.tier.enum).toEqual(["medium", "high", "xhigh"]);
+    expect(params.properties.tier.enum).toEqual(["medium", "max", "line"]);
     expect(params.required).toEqual(["tier"]);
   });
 
-  test("draft_replies accepts dynamic revision depth minimal|medium|high|xhigh", () => {
+  test("draft_replies drops the old revision depth override", () => {
     const params = (DRAFT_REPLIES_TOOL as any).function.parameters;
-    expect(params.properties.depth.enum).toEqual(["minimal", "medium", "high", "xhigh"]);
+    expect(params.properties.depth).toBeUndefined();
     expect(params.required).toEqual(["draft_goal"]);
   });
 
-  test("validator accepts medium/high/xhigh and rejects everything else", () => {
+  test("validator accepts medium/max/line and rejects everything else", () => {
     expect(validateThinkDeeperArgs({ tier: "medium" })).toBe("medium");
-    expect(validateThinkDeeperArgs({ tier: "high" })).toBe("high");
-    expect(validateThinkDeeperArgs({ tier: "xhigh" })).toBe("xhigh");
+    expect(validateThinkDeeperArgs({ tier: "max" })).toBe("max");
+    expect(validateThinkDeeperArgs({ tier: "line" })).toBe("line");
     expect(() => validateThinkDeeperArgs({ tier: "low" })).toThrow();
+    expect(() => validateThinkDeeperArgs({ tier: "high" })).toThrow();
     expect(() => validateThinkDeeperArgs({})).toThrow();
     expect(() => validateThinkDeeperArgs(null)).toThrow();
+  });
+
+  test("revision prompt matches the server single-bubble line contract", () => {
+    expect(REPLY_REVISION_SI_V1).toContain("SELECTED LINE");
+    expect(REPLY_REVISION_SI_V1).toContain("exactly ONE bubble");
+    expect(REPLY_REVISION_SI_V1).toContain("server reattaches");
   });
 
   test("chat SI and tools instruct the model to send live in-context updates instead of canned waiting lines", () => {
@@ -410,10 +488,13 @@ test("real handler keeps old screenshots, persists a first turn, and replays ret
   const originalFetch = globalThis.fetch;
   let calls = 0;
   let modelInput: any;
-  globalThis.fetch = (async (_url: any, init: any) => {
+  globalThis.fetch = (async (url: any, init: any) => {
     calls++;
+    expect(String(url)).toEndWith("/responses");
     modelInput = JSON.parse(init.body);
-    return new Response('data: {"type":"response.output_text.delta","delta":"I can see the earlier screenshot."}\n\ndata: {"type":"response.completed","response":{"output":[]}}\n\n');
+    expect(modelInput.model).toBe(EMBER);
+    expect(modelInput.reasoning?.effort).toBe("minimal");
+    return emberStream("I can see the earlier screenshot.");
   }) as any;
   const context = () => ({
     env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", RIZZBOT_MEDIA: { get: async () => ({ arrayBuffer: async () => new Uint8Array([1,2,3]).buffer, httpMetadata: { contentType: "image/webp" } }) } },
@@ -430,23 +511,29 @@ test("real handler keeps old screenshots, persists a first turn, and replays ret
     const replay = await threadHandler(context());
     expect(await replay.text()).toContain('"type":"done"');
     expect(calls).toBe(1);
-    // Invalid structured output must advance to the next model, not fail after parsing.
+    // Deck drafts use Ember max; invalid/incomplete JSON falls back to DeepSeek high.
     const models: string[] = [];
+    const efforts: string[] = [];
     const deck = { summary: "A grounded read", suggestions: Object.fromEntries(["real", "smooth", "playful", "bold", "yourStyle"].map((tone) => [tone, [{ bubbles: [{ text: `hello ${tone}`, replyTo: null }] }]])) };
-    globalThis.fetch = (async (_url: any, init: any) => {
+    globalThis.fetch = (async (url: any, init: any) => {
       const body = JSON.parse(init.body);
-      if (body.stream) return new Response('data: {"type":"response.completed","response":{"output":[]}}\n\n');
       models.push(body.model);
-      return Response.json(body.model === "muse-spark-1.3-contributor"
-        ? { output_text: '{"summary":"missing suggestions"}' }
-        : { choices: [{ message: { content: JSON.stringify(deck) } }] });
+      if (String(url).endsWith("/responses")) {
+        expect(body.model).toBe(EMBER);
+        efforts.push(body.reasoning?.effort);
+        return emberJson({ summary: "missing suggestions" });
+      }
+      expect(body.model).toBe(DEEPSEEK);
+      efforts.push(body.reasoning_effort);
+      return chatJson(deck);
     }) as any;
     const draftContext = context();
     draftContext.request = new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "thread-test", turnId: "draft-test", text: "give me options", action: "draft" }) });
     const drafted = await threadHandler(draftContext);
     const draftEvents = (await drafted.text()).trim().split("\n").map((line) => JSON.parse(line));
     expect(draftEvents.find((event) => event.type === "done")?.turn.card.kind).toBe("deck");
-    expect(models).toEqual(["muse-spark-1.3-contributor", "deepseek-v4.1-flash"]);
+    expect(models).toEqual([EMBER, DEEPSEEK]);
+    expect(efforts).toEqual(["max", "high"]);
 
   } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
 });
@@ -484,14 +571,15 @@ test("background memory sees the latest message and cannot restore memory cleare
   let extractionPrompt = "";
   globalThis.fetch = (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
-    let text = "That sounds good.";
-    if (String(body.instructions).startsWith("Extract ONLY")) {
+    expect(body.model).toBe(EMBER);
+    expect(body.reasoning?.effort).toBe("minimal");
+    if (String(body.instructions || "").startsWith("Extract ONLY")) {
       extractionPrompt = JSON.stringify(body.input);
       // Simulate the user's clear operation after this extractor loaded its snapshot.
       await db.prepare("UPDATE chat_ledgers SET entries_json='[]',revision=1 WHERE uid='test'").run();
-      text = JSON.stringify({ upserts: [{ text: "My cat is named Pebble" }] });
+      return emberStream(JSON.stringify({ upserts: [{ text: "My cat is named Pebble" }] }));
     }
-    return new Response(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\ndata: {"type":"response.completed","response":{"output":[]}}`);
+    return emberStream("That sounds good.");
   }) as any;
   try {
     const response = await threadHandler({ env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" }, data: { user: { uid: "test" } }, waitUntil: (job: Promise<any>) => jobs.push(job), request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "memory-thread", turnId: "memory-turn", text: "My cat is named Pebble" }) }) });
@@ -509,10 +597,13 @@ import { onRequest as sessionsHandler } from "../api/sessions";
 import { onRequest as mediaHandler } from "../api/media";
 import { onRequest as voiceLearnHandler } from "../api/voice/learn";
 
-test("high-reasoning Muse gets two minutes and active turns outlive their full deadline", () => {
-  expect(modelTimeoutMs("muse-spark-1.3-contributor", "xhigh")).toBe(120_000);
-  expect(modelTimeoutMs("muse-spark-1.3-contributor", "high")).toBe(120_000);
-  expect(CHAT_TURN_TIMEOUT_MS).toBeGreaterThan(modelTimeoutMs("muse-spark-1.3-contributor", "xhigh") + 75_000);
+test("hybrid model timeouts leave headroom for deck fallbacks and active turns", () => {
+  expect(modelTimeoutMs(EMBER, "minimal")).toBe(45_000);
+  expect(modelTimeoutMs(EMBER, "medium")).toBe(60_000);
+  expect(modelTimeoutMs(EMBER, "max")).toBe(90_000);
+  expect(modelTimeoutMs(DEEPSEEK, "high")).toBe(75_000);
+  expect(modelTimeoutMs(DEEPSEEK, "low")).toBe(45_000);
+  expect(CHAT_TURN_TIMEOUT_MS).toBeGreaterThan(modelTimeoutMs(EMBER, "max") + 75_000);
   expect(CHAT_STALE_AFTER_MS).toBeGreaterThan(CHAT_TURN_TIMEOUT_MS);
 });
 
@@ -618,9 +709,13 @@ test("voice learning cannot replace samples reset while its model request is run
   await db.prepare("INSERT INTO users (anon_id) VALUES ('test')").run();
   await db.prepare("INSERT INTO style_profiles (user_id, learned_samples, updated_at) VALUES (1,'[]','before')").run();
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    expect(String(url)).toEndWith("/responses");
+    expect(body.model).toBe(EMBER);
+    expect(body.reasoning?.effort).toBe("minimal");
     await db.prepare("UPDATE style_profiles SET learned_samples='[]',cadence_notes='',sample_count=0,updated_at='cleared' WHERE user_id=1").run();
-    return Response.json({ output_text: JSON.stringify({ userMessages: ["hello there", "how are you"], cadenceNotes: "short sentences" }) });
+    return emberJson({ userMessages: ["hello there", "how are you"], cadenceNotes: "short sentences" });
   }) as any;
   try {
     const response = await voiceLearnHandler({ env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" }, data: { user: { uid: "test" } }, waitUntil: () => {}, request: new Request("https://test/api/voice/learn", { method: "POST", body: JSON.stringify({ images: [{ data: "AQID", mimeType: "image/png" }] }) }) });
@@ -665,14 +760,20 @@ test("reply generation releases the chat lock, skips unsolicited commentary, and
   let sawActiveContext = false;
   let whileDraftingCalls = 0;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: any, init: any) => {
+  globalThis.fetch = (async (url: any, init: any) => {
     const body = JSON.parse(init.body);
     if (init.headers["x-opencode-session"]?.endsWith("-while-drafting")) whileDraftingCalls++;
-    if (!body.stream) { await gate; return Response.json({ output_text: JSON.stringify(deck) }); }
+    expect(String(url)).toEndWith("/responses");
+    expect(body.model).toBe(EMBER);
+    if (!body.stream) {
+      expect(body.reasoning?.effort).toBe("max");
+      await gate;
+      return emberJson(deck);
+    }
+    expect(body.reasoning?.effort).toBe("minimal");
     sawActiveContext = JSON.stringify(body.input).includes("still generating");
-    expect(body.tools.some((tool: any) => tool.name === "draft_replies")).toBe(false);
-    const text = "yes, we can talk through that";
-    return new Response(`data: ${JSON.stringify({type:"response.output_text.delta",delta:text})}\n\ndata: {"type":"response.completed","response":{"output":[]}}\n\n`);
+    expect(body.tools.some((tool: any) => (tool.function?.name || tool.name) === "draft_replies")).toBe(false);
+    return emberStream("yes, we can talk through that");
   }) as any;
   const context = (id: string, text: string, action?: string) => ({ env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" }, data: {user:{uid:"test"}}, waitUntil: () => {}, request: new Request("https://test/api/opencode/thread", {method:"POST",body:JSON.stringify({threadId:"parallel-test",turnId:id,text,action})}) });
   let started: () => void;
@@ -711,20 +812,18 @@ test("explicit remember/update/forget works even with auto-save memory off", asy
   const originalFetch = globalThis.fetch;
   let advertisedTools: string[] = [];
   let extractionCalls = 0;
-  globalThis.fetch = (async (_url: any, init: any) => {
+  globalThis.fetch = (async (url: any, init: any) => {
     const body = JSON.parse(init.body);
+    expect(String(url)).toEndWith("/responses");
     if (String(body.instructions || "").startsWith("Extract ONLY")) extractionCalls++;
-    advertisedTools = (body.tools || []).map((tool: any) => tool.name);
+    expect(body.model).toBe(EMBER);
+    expect(body.reasoning?.effort).toBe("minimal");
+    advertisedTools = (body.tools || []).map((tool: any) => tool.function?.name || tool.name);
     const args = JSON.stringify({
       upserts: [{ text: "My name is Avi" }, { id: "m1", text: "Maya is a friend now" }],
       deletes: [{ id: "a1" }],
     });
-    const sse = [
-      `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "noted" })}`,
-      `data: ${JSON.stringify({ type: "response.completed", response: { output: [{ type: "function_call", name: "update_ledger", arguments: args }] } })}`,
-      "",
-    ].join("\n\n");
-    return new Response(sse);
+    return emberToolStream([{ name: "update_ledger", args }], "noted");
   }) as any;
   try {
     const response = await threadHandler({
@@ -752,14 +851,17 @@ test("explicit forget still succeeds through the structured fallback when the mo
   await db.prepare("INSERT INTO chat_ledgers VALUES ('test',?,0,?)").bind(JSON.stringify([{ id: "a1", text: "Likes coffee", source: "agent" }]), now).run();
   const originalFetch = globalThis.fetch;
   let extractionCalls = 0;
-  globalThis.fetch = (async (_url: any, init: any) => {
+  globalThis.fetch = (async (url: any, init: any) => {
     const body = JSON.parse(init.body);
+    expect(String(url)).toEndWith("/responses");
+    expect(body.model).toBe(EMBER);
+    expect(body.reasoning?.effort).toBe("minimal");
     if (String(body.instructions || "").startsWith("Extract ONLY")) {
       extractionCalls++;
       expect(JSON.stringify(body.input)).toContain("[a1] Likes coffee");
-      return Response.json({ output_text: JSON.stringify({ deletes: [{ id: "a1" }] }) });
+      return emberJson({ deletes: [{ id: "a1" }] });
     }
-    return new Response(`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "done" })}\n\ndata: {"type":"response.completed","response":{"output":[]}}\n\n`);
+    return emberStream("done");
   }) as any;
   try {
     const response = await threadHandler({
@@ -795,7 +897,9 @@ test("incognito never advertises memory tools or writes memory/thread rows", asy
       request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ mode: "incognito", text: "remember my name is Avi", images: [], priorTurns: [] }) }),
     });
     expect(await response.text()).toContain('"type":"done"');
-    const toolNames = (sentBody.tools || []).map((tool: any) => tool.name || tool.function?.name);
+    expect(sentBody.model).toBe(DEEPSEEK);
+    expect(sentBody.reasoning_effort).toBe("high");
+    const toolNames = (sentBody.tools || []).map((tool: any) => tool.function?.name || tool.name);
     expect(toolNames).not.toContain("update_ledger");
     expect((await db.prepare("SELECT count(*) AS n FROM chat_turns").first())?.n).toBe(0);
     expect((await db.prepare("SELECT count(*) AS n FROM chat_ledgers").first())?.n).toBe(0);
@@ -845,14 +949,10 @@ test("regular and incognito refine routes keep sibling bubbles and quotes intact
     .bind(JSON.stringify(sourceCard), now, now).run();
   const originalFetch = globalThis.fetch;
   const calls: any[] = [];
-  globalThis.fetch = (async (url: any, init: any) => {
+  globalThis.fetch = (async (_url: any, init: any) => {
     const body = JSON.parse(init.body);
     calls.push(body);
-    const revised = JSON.stringify({ variations: [{ bubbles: [{ text: "sounds good", replyTo: null }] }] });
-    if (String(url).endsWith("/responses") && !body.stream) {
-      return Response.json({ output_text: revised });
-    }
-    return Response.json({ choices: [{ message: { content: revised } }] });
+    return chatJson({ variations: [{ bubbles: [{ text: "sounds good", replyTo: null }] }] });
   }) as any;
   const expected = [
     { replyTo: "her: friday?", text: "might be free\nlet me check" },
@@ -875,6 +975,8 @@ test("regular and incognito refine routes keep sibling bubbles and quotes intact
     const regularDone = regularEvents.find((event) => event.type === "done");
     expect(regularDone?.turn.card.variations[0].bubbles).toEqual(expected);
     expect(calls).toHaveLength(1);
+    expect(calls[0].model).toBe(DEEPSEEK);
+    expect(calls[0].reasoning_effort).toBe("high");
 
     calls.length = 0;
     const incognito = await threadHandler({
@@ -893,6 +995,8 @@ test("regular and incognito refine routes keep sibling bubbles and quotes intact
     const incognitoDone = incognitoEvents.find((event) => event.type === "done");
     expect(incognitoDone?.turn.card.variations[0].bubbles).toEqual(expected);
     expect(calls).toHaveLength(1);
+    expect(calls[0].model).toBe(DEEPSEEK);
+    expect(calls[0].reasoning_effort).toBe("high");
   } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
 });
 
@@ -931,12 +1035,14 @@ test("a cancelled draft cannot commit a late card and can retry after a later ch
   const gate = new Promise<void>((resolve)=>{release=resolve;});
   let draftInput = "";
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url:any,init:any)=>{
+  globalThis.fetch = (async (url:any,init:any)=>{
     const body=JSON.parse(init.body);
-    if (body.stream) return new Response('data: {"type":"response.completed","response":{"output":[]}}\n\n');
+    expect(String(url)).toEndWith("/responses");
+    expect(body.model).toBe(EMBER);
+    expect(body.reasoning?.effort).toBe("max");
     draftInput = JSON.stringify(body.input);
     await gate;
-    return Response.json({output_text:JSON.stringify(deck)});
+    return emberJson(deck);
   }) as any;
   const context = () => ({ env:{RIZZBOT_DATA:db,OPENCODE_GO_API_KEY:"test"},data:{user:{uid:"test"}},waitUntil:()=>{},request:new Request("https://test/api/opencode/thread",{method:"POST",body:JSON.stringify({threadId:"cancel-test",turnId:"cancel-draft",text:"the original frozen request",action:"draft"})}) });
   let start:()=>void;
@@ -958,4 +1064,210 @@ test("a cancelled draft cannot commit a late card and can retry after a later ch
     expect(draftInput).toContain("the original frozen request");
     expect(draftInput).not.toContain("new context after generation");
   } finally {release!();globalThis.fetch=originalFetch;db.sqlite.close();}
+});
+
+test("browser regular turns offload to the durable runner and proxy its event stream", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('do-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const calls: Array<{ id: string; url: string; body?: any }> = [];
+  const runner = {
+    idFromName: (name: string) => name,
+    get: (id: string) => ({
+      fetch: async (url: string, init?: any) => {
+        const body = init?.body ? JSON.parse(init.body) : undefined;
+        calls.push({ id, url: String(url), body });
+        if (String(url).endsWith("/start")) return Response.json({ ok: true });
+        return new Response(
+          '{"type":"accepted","turnId":"do-turn","attempt":1}\n' +
+          '{"type":"done","turn":{"id":"do-turn","threadId":"do-thread","userText":"hi","assistantText":"from runner","status":"complete","attempt":1}}\n',
+          { headers: { "Content-Type": "application/x-ndjson" } }
+        );
+      },
+    }),
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { throw new Error("Pages must not call the model directly when the runner is bound"); }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", INTERNAL_JOB_TOKEN: "secret", CHAT_TURN_RUNNER: runner },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "do-thread", turnId: "do-turn", text: "hi" }) }),
+    });
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).toContain('"assistantText":"from runner"');
+    expect(calls.map((c) => c.url.split("chat-runner")[1].split("?")[0])).toEqual(["/start", "/stream"]);
+    expect(calls[0].body).toMatchObject({ uid: "test", threadId: "do-thread", turnId: "do-turn", attempt: 1, text: "hi" });
+    const row = await db.prepare("SELECT status, attempt FROM chat_turns WHERE id='do-turn'").first() as any;
+    expect(row.status).toBe("pending");
+    expect(row.attempt).toBe(1);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("internal token runs an already-created pending turn and respects its attempt", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('job-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  await db.prepare("INSERT INTO chat_turns (id,thread_id,uid,user_text,attachments,assistant_text,status,attempt,started_at,created_at) VALUES ('job-turn','job-thread','test','hello','[]','','pending',2,?,?)").bind(now, now).run();
+  const originalFetch = globalThis.fetch;
+  let modelBody: any = null;
+  globalThis.fetch = (async (url: any, init: any) => {
+    expect(String(url)).toEndWith("/responses");
+    modelBody = JSON.parse(init.body);
+    return emberStream("hello back");
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", INTERNAL_JOB_TOKEN: "secret" },
+      data: {},
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Rizzbot-Internal-Token": "secret" },
+        body: JSON.stringify({ uid: "test", threadId: "job-thread", turnId: "job-turn", attempt: 2, text: "hello", attachmentKeys: [], internalJob: true }),
+      }),
+    });
+    expect(response.status).toBe(200);
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    expect(events.find((e) => e.type === "done")?.turn.assistantText).toBe("hello back");
+    expect(modelBody.model).toBe(EMBER);
+    expect(modelBody.reasoning?.effort).toBe("minimal");
+    const row = await db.prepare("SELECT status, attempt, assistant_text FROM chat_turns WHERE id='job-turn'").first() as any;
+    expect(row.status).toBe("complete");
+    expect(row.attempt).toBe(2);
+    expect(row.assistant_text).toBe("hello back");
+    const unauthorized = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", INTERNAL_JOB_TOKEN: "secret" },
+      data: {},
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ uid: "test", threadId: "job-thread", turnId: "job-turn", attempt: 2, text: "hello" }) }),
+    });
+    expect(unauthorized.status).toBe(401);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("think_deeper keeps emotional reads warm on Ember medium/max", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('think-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const originalFetch = globalThis.fetch;
+  const calls: any[] = [];
+  globalThis.fetch = (async (url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url: String(url), body });
+    expect(String(url)).toEndWith("/responses");
+    expect(body.model).toBe(EMBER);
+    if (calls.length === 1) {
+      expect(body.reasoning?.effort).toBe("minimal");
+      expect(body.tools.some((tool: any) => (tool.function?.name || tool.name) === "think_deeper")).toBe(true);
+      return emberToolStream([{ name: "think_deeper", args: { tier: "max", reason: "tangled dynamic" } }], "let me look closer");
+    }
+    expect(body.reasoning?.effort).toBe("max");
+    return emberStream("deeper read");
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "think-thread", turnId: "think-turn", text: "this dynamic is confusing" }) }),
+    });
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const done = events.find((event) => event.type === "done");
+    expect(done?.turn.assistantText).toContain("deeper read");
+    expect(calls).toHaveLength(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.sqlite.close();
+  }
+});
+
+test("think_deeper line tweaks route to DeepSeek high", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('line-thread','test','Test',1,'',?,?)").bind(now, now).run();
+  await db.prepare("INSERT INTO user_settings (uid,auto_save_memory,updated_at) VALUES ('test',0,?)").bind(now).run();
+  const originalFetch = globalThis.fetch;
+  const calls: any[] = [];
+  globalThis.fetch = (async (url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url: String(url), body });
+    if (calls.length === 1) {
+      expect(String(url)).toEndWith("/responses");
+      expect(body.model).toBe(EMBER);
+      expect(body.reasoning?.effort).toBe("minimal");
+      return emberToolStream([{ name: "think_deeper", args: { tier: "line", reason: "tweak option" } }], "try this instead");
+    }
+    expect(String(url)).toEndWith("/chat/completions");
+    expect(body.model).toBe(DEEPSEEK);
+    expect(body.reasoning_effort).toBe("high");
+    return chatStream("sunday could work. depends what you're like in person");
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "line-thread", turnId: "line-turn", text: "make Playful #2 drier" }) }),
+    });
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const done = events.find((event) => event.type === "done");
+    expect(done?.turn.assistantText).toContain("depends what you're like in person");
+    expect(calls).toHaveLength(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.sqlite.close();
+  }
+});
+
+
+test("Quick Mode uses Ember max and falls back to DeepSeek high when deck JSON is invalid", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; body: any }> = [];
+  const deck = {
+    summary: "She's inviting a plan. Give her a real answer.",
+    suggestions: Object.fromEntries(["real", "smooth", "playful", "bold", "yourStyle"].map((tone) => [tone, [{ bubbles: [{ text: `reply ${tone}`, replyTo: null }] }]])),
+  };
+  globalThis.fetch = (async (url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url: String(url), body });
+    if (String(url).endsWith("/responses")) {
+      expect(body.model).toBe(EMBER);
+      expect(body.reasoning?.effort).toBe("max");
+      return emberJson({ summary: "missing suggestions" });
+    }
+    expect(String(url)).toEndWith("/chat/completions");
+    expect(body.model).toBe(DEEPSEEK);
+    expect(body.reasoning_effort).toBe("high");
+    return chatJson(deck);
+  }) as any;
+  try {
+    const response = await quickHandler({
+      env: { OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      request: new Request("https://test/api/opencode/quick", { method: "POST", body: JSON.stringify({ prompt: "She said: hey what are you up to tonight?" }) }),
+    });
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    const statuses = events.filter((event) => event.type === "status");
+    expect(statuses.map((event) => [event.model, event.effort, event.attempt])).toEqual([
+      [EMBER, "max", 1],
+      [DEEPSEEK, "high", 2],
+    ]);
+    const result = events.find((event) => event.type === "result");
+    expect(result?.model).toBe(DEEPSEEK);
+    expect(result?.effort).toBe("high");
+    expect(result?.data?.suggestions?.real?.length).toBeGreaterThan(0);
+    expect(calls).toHaveLength(2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

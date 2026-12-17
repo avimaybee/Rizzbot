@@ -1,5 +1,7 @@
 import { decodeImageUpload, MediaInputError } from "../../lib/mediaUpload";
 import { modelTimeoutMs } from "../../lib/chatTiming";
+import { DEEPSEEK_MODEL_ID, EMBER_MODEL_ID, type ModelReasoningLevel } from "../../lib/chatModels";
+import { buildUserContent, requestModelRawText } from "../../lib/modelApi";
 
 import { toDataUrl as buildDataUrl, cleanJsonObject } from "../../lib/json";
 import { corsHeadersFor } from "../../lib/cors";
@@ -77,41 +79,29 @@ interface QuickProxyRequest {
 }
 
 interface ModelSpec {
-  id: "muse-spark-1.3-contributor" | "deepseek-v4.1-flash" | "hy4-flash-free";
-  format: "responses" | "chat";
-  effort: "xhigh" | "high";
-  structuredOutput: boolean;
+  model: string;
+  effort: ModelReasoningLevel;
   timeoutMs: number;
 }
 
+// Full 5-tab decks: Ember max primary, DeepSeek high fallback only on failure/invalid JSON.
 const QUICK_MODEL_CHAIN: readonly ModelSpec[] = [
   {
-    id: "muse-spark-1.3-contributor",
-    format: "responses",
-    effort: "xhigh",
-    structuredOutput: true,
-    timeoutMs: modelTimeoutMs("muse-spark-1.3-contributor", "xhigh"),
+    model: EMBER_MODEL_ID,
+    effort: "max",
+    timeoutMs: modelTimeoutMs(EMBER_MODEL_ID, "max"),
   },
   {
-    id: "deepseek-v4.1-flash",
-    format: "chat",
+    model: DEEPSEEK_MODEL_ID,
     effort: "high",
-    structuredOutput: true,
-    timeoutMs: 70_000,
-  },
-  {
-    id: "hy4-flash-free",
-    format: "chat",
-    effort: "high",
-    structuredOutput: false,
-    timeoutMs: 75_000,
+    timeoutMs: modelTimeoutMs(DEEPSEEK_MODEL_ID, "high"),
   },
 ];
 
 const REQUIRED_TABS = ["real", "smooth", "playful", "bold", "yourStyle"] as const;
 const MAX_IMAGES = 10;
 const MAX_PAYLOAD_BYTES = 18 * 1024 * 1024;
-const QUICK_TOTAL_BUDGET_MS = 120_000;
+const QUICK_TOTAL_BUDGET_MS = 150_000;
 const MIN_ATTEMPT_MS = 10_000;
 
 function toDataUrl(img: ImagePart): string {
@@ -161,111 +151,20 @@ async function callOpenCodeModel(
 ): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${apiKey}`,
-    "Content-Type": "application/json",
-    "User-Agent": "Rizzbot/1.0",
-    "x-opencode-session": `rizzbot-quick-${uid}-${Date.now()}`,
-  };
-
   try {
-    if (spec.format === "responses") {
-      const contentParts: Array<Record<string, unknown>> = images.map((img) => ({
-        type: "input_image",
-        image_url: toDataUrl(img),
-      }));
-      contentParts.push({ type: "input_text", text: prompt });
-
-      const res = await fetch("https://opencode.ai/inference/go/openai/v1/responses", {
-        method: "POST",
-        headers,
-        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
-        body: JSON.stringify({
-          model: spec.id,
-          instructions: QUICK_MODE_SI_V4_1,
-          input: [{ role: "user", content: contentParts }],
-          reasoning: { effort: spec.effort },
-          text: { format: { type: "json_object" } },
-        }),
-      });
-
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => "");
-        throw new Error(`${spec.id} HTTP ${res.status}: ${errBody.slice(0, 240)}`);
-      }
-
-      const data = (await res.json()) as {
-        output_text?: string;
-        output?: Array<{
-          type?: string;
-          content?: Array<{ type?: string; text?: string }>;
-        }>;
-      };
-
-      let rawText = typeof data.output_text === "string" ? data.output_text : "";
-      if (!rawText && Array.isArray(data.output)) {
-        const chunks: string[] = [];
-        for (const item of data.output) {
-          if (item.type === "message" && Array.isArray(item.content)) {
-            for (const c of item.content) {
-              if (typeof c.text === "string") chunks.push(c.text);
-            }
-          }
-        }
-        rawText = chunks.join("");
-      }
-
-      if (!rawText.trim()) {
-        throw new Error(`${spec.id} returned empty output_text`);
-      }
-
-      const parsed = cleanAndParseJson(rawText);
-      validateQuickV2Payload(parsed);
-      return parsed;
-    } else {
-      const userContent: Array<Record<string, unknown>> = images.map((img) => ({
-        type: "image_url",
-        image_url: { url: toDataUrl(img) },
-      }));
-      userContent.push({ type: "text", text: prompt });
-
-      const payload: Record<string, unknown> = {
-        model: spec.id,
-        reasoning_effort: spec.effort,
-        messages: [
-          { role: "system", content: QUICK_MODE_SI_V4_1 },
-          { role: "user", content: userContent },
-        ],
-      };
-      if (spec.structuredOutput) {
-        payload.response_format = { type: "json_object" };
-      }
-
-      const res = await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", {
-        method: "POST",
-        headers,
-        signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => "");
-        throw new Error(`${spec.id} HTTP ${res.status}: ${errBody.slice(0, 240)}`);
-      }
-
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
-      };
-      const rawText = data.choices?.[0]?.message?.content ?? "";
-      if (!rawText.trim()) {
-        throw new Error(`${spec.id} returned empty choices[0].message.content`);
-      }
-
-      const parsed = cleanAndParseJson(rawText);
-      validateQuickV2Payload(parsed);
-      return parsed;
-    }
+    const { text } = await requestModelRawText({
+      apiKey,
+      sessionTag: `rizzbot-quick-${uid}-${Date.now()}`,
+      model: spec.model,
+      effort: spec.effort,
+      system: QUICK_MODE_SI_V4_1,
+      userContent: buildUserContent(prompt, images),
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+      responseFormatJson: true,
+    });
+    const parsed = cleanAndParseJson(text);
+    validateQuickV2Payload(parsed);
+    return parsed;
   } finally {
     clearTimeout(timer);
   }
@@ -345,9 +244,8 @@ export async function onRequest(context: any) {
       void writeEvent({ type: "ping", ts: Date.now() });
     }, 10_000);
 
-    // Strict sequential fallback: spark xhigh runs alone with its full
-    // timeout. Deepseek/hy4 fire ONLY if spark errors or returns invalid
-    // output — never in parallel, never racing quality away from spark.
+    // Sequential chain: Ember max runs alone with its full timeout; DeepSeek high
+    // fires only if Ember errors or returns invalid/incomplete JSON.
     try {
       const errors: string[] = [];
       const db = (env as any).RIZZBOT_DATA;
@@ -358,14 +256,14 @@ export async function onRequest(context: any) {
         const spec = QUICK_MODEL_CHAIN[i];
         const remainingMs = deadline - Date.now();
         if (remainingMs < MIN_ATTEMPT_MS) {
-          console.warn(`[opencode/quick] Skipping ${spec.id}: ${remainingMs}ms left in shared budget`);
-          errors.push(`${spec.id}: skipped (shared ${QUICK_TOTAL_BUDGET_MS}ms budget exhausted)`);
+          console.warn(`[opencode/quick] Skipping ${spec.model}: ${remainingMs}ms left in shared budget`);
+          errors.push(`${spec.model}: skipped (shared ${QUICK_TOTAL_BUDGET_MS}ms budget exhausted)`);
           break;
         }
         const attemptTimeoutMs = Math.min(spec.timeoutMs, remainingMs);
         await writeEvent({
           type: "status",
-          model: spec.id,
+          model: spec.model,
           effort: spec.effort,
           attempt: i + 1,
         });
@@ -383,14 +281,14 @@ export async function onRequest(context: any) {
           );
           telemetry(context, db, {
             endpoint: "opencode/quick",
-            model: spec.id,
+            model: spec.model,
             latencyMs: Date.now() - t0,
             ok: true,
             uid,
           });
           await writeEvent({
             type: "result",
-            model: spec.id,
+            model: spec.model,
             effort: spec.effort,
             siVersion: QUICK_SI_VERSION,
             data: result,
@@ -398,11 +296,11 @@ export async function onRequest(context: any) {
           return;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          console.warn(`[opencode/quick] Attempt ${i + 1} (${spec.id}) failed: ${msg}`);
-          errors.push(`${spec.id}: ${msg}`);
+          console.warn(`[opencode/quick] Attempt ${i + 1} (${spec.model}) failed: ${msg}`);
+          errors.push(`${spec.model}: ${msg}`);
           telemetry(context, db, {
             endpoint: "opencode/quick",
-            model: spec.id,
+            model: spec.model,
             latencyMs: Date.now() - t0,
             ok: false,
             error: msg.slice(0, 300),
@@ -411,14 +309,14 @@ export async function onRequest(context: any) {
         }
       }
 
-      const failureErrors = errors.filter((error) => !error.includes(": skipped (shared "));
+      const attemptErrors = errors.filter((error) => !error.includes(": skipped (shared "));
       await writeEvent({
         type: "error",
         code:
-          failureErrors.length > 0 && failureErrors.every((error) => /HTTP (402|429)/.test(error))
+          attemptErrors.length > 0 && attemptErrors.every((error) => /HTTP (402|429)/.test(error))
             ? "allowance"
             : "upstream",
-        message: "Couldn’t finish the analysis. Please try again.",
+        message: "Couldn't finish the analysis. Please try again.",
         details: errors,
       });
     } finally {

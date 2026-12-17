@@ -22,7 +22,7 @@ export const DRAFT_REPLIES_TOOL = {
   type: "function",
   function: {
     name: "draft_replies",
-    description: "Generate a full 5-style reply deck when the user wants brainstormed options to send (e.g. 'what should I text back?'). Do NOT call this just to tweak/shorten a specific existing option like Playful #2 — use think_deeper(tier='xhigh') and answer with the tweaked text directly in chat. Pass relationship_stage and private_goal whenever known from the chat so the replies calibrate tightly. Before calling this tool, stream one brief, natural, context-specific line in your own voice reacting to the user's situation (never canned filler, never mentioning tools).",
+    description: "Generate a full 5-style reply deck when the user wants brainstormed options to send (e.g. 'what should I text back?'). Do NOT call this just to tweak/shorten a specific existing option like Playful #2 - use think_deeper(tier='line') and answer with the tweaked text directly in chat. Pass relationship_stage and private_goal whenever known from the chat so the replies calibrate tightly. Before calling this tool, stream one brief, natural, context-specific line in your own voice reacting to the user's situation (never canned filler, never mentioning tools).",
     parameters: {
       type: "object",
       properties: {
@@ -37,7 +37,6 @@ export const DRAFT_REPLIES_TOOL = {
           description: "Private behind-the-scenes intention or boundary the user shared (coaching only — never quoted in sendable replies).",
         },
         scope: { type: "string", enum: ["full", "revision"], description: "full for a new 5-style deck; revision only if explicitly producing a structured variation card" },
-        depth: { type: "string", enum: ["minimal", "medium", "high", "xhigh"], description: "For revision only: match effort to the complexity of the rewrite. Ignored for full decks, which always run at xhigh." },
       },
       required: ["draft_goal"],
     },
@@ -52,7 +51,7 @@ export const THINK_DEEPER_TOOL = {
     parameters: {
       type: "object",
       properties: {
-        tier: { type: "string", enum: ["medium", "high", "xhigh"], description: "Choose dynamically: medium for screenshot reads or layered takes, high for messy or emotionally delicate calls, xhigh for deeply tangled judgment calls or refining/tweaking specific suggested replies." },
+        tier: { type: "string", enum: ["medium", "max", "line"], description: "Choose dynamically: medium for screenshot reads or layered takes, max for messy or emotionally delicate calls or deeply tangled judgment calls, line for tweaking or rewriting a specific suggested reply line." },
         reason: { type: "string", description: "Short internal note on why deeper thought is needed (logging only, never shown)." },
       },
       required: ["tier"],
@@ -77,13 +76,13 @@ export const RECORD_FEEDBACK_TOOL = {
   },
 } as const;
 
-export type ThinkTier = "medium" | "high" | "xhigh";
+export type ThinkTier = "medium" | "max" | "line";
 
 /** Validate think_deeper args server-side. Returns the tier or throws. */
 export function validateThinkDeeperArgs(args: any): ThinkTier {
   const tier = (args as any)?.tier;
-  if (tier !== "medium" && tier !== "high" && tier !== "xhigh") {
-    throw new Error("think_deeper requires tier medium|high|xhigh");
+  if (tier !== "medium" && tier !== "max" && tier !== "line") {
+    throw new Error("think_deeper requires tier medium|max|line");
   }
   return tier;
 }

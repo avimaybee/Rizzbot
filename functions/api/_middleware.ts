@@ -105,6 +105,9 @@ function isPassiveLearnEndpoint(pathname: string): boolean {
 
 function isAiEndpoint(pathname: string): boolean {
   if (isPassiveLearnEndpoint(pathname)) return false;
+  // A resume stream only reattaches to an already-started/paid turn job; don't
+  // count it against the generation quota.
+  if (pathname === "/api/opencode/turn") return false;
   return (
     pathname.startsWith("/api/opencode") ||
     pathname.startsWith("/api/voice")
@@ -169,6 +172,14 @@ export async function onRequest(context: any) {
 
     // Allow preflight requests
     if (request.method === "OPTIONS") {
+        return next();
+    }
+
+    // Internal durable-job runner calls this endpoint from the chat worker.
+    // Authenticate with the shared server-side secret and skip Firebase auth.
+    const internalHeader = request.headers.get("X-Rizzbot-Internal-Token") || "";
+    const internalSecret = typeof env?.INTERNAL_JOB_TOKEN === "string" ? env.INTERNAL_JOB_TOKEN : "";
+    if (url.pathname === "/api/opencode/thread" && internalHeader && internalSecret && internalHeader === internalSecret) {
         return next();
     }
 
