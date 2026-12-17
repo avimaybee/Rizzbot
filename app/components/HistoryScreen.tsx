@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import {
-  ArrowLeft,
   Check,
-  CheckCircle,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -23,7 +21,6 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { TabBar } from "./TabBar";
 import { R2Image } from "./ui/R2Image";
 import { FriendSummaryCard } from "./quick/FriendSummaryCard";
 import { GrainOverlay } from "./GrainOverlay";
@@ -31,17 +28,74 @@ import { useToast } from "./ui/Toast";
 import { haptics } from "../utils/haptics";
 import { TONE_ORDER, TONE_LABELS, getActionLabel } from "../utils/quickLogic";
 import { useAppContext } from "../app-context";
-import { deleteSession, deleteTherapistSession, getSessions, getTherapistSessions, Session, SessionResult } from "../../services/dbService";
+import {
+  deleteSession,
+  deleteTherapistSession,
+  flushPendingSessions,
+  getSessions,
+  getTherapistSessions,
+  Session,
+  SessionResult,
+} from "../../services/dbService";
 import { formatShortDate, formatTimeAgo, parseDbDate } from "../utils/formatTime";
 
 const MODE_FILTERS = ["Quick Mode", "Practice", "Therapist", "Session"] as const;
 type ModeFilter = "All" | (typeof MODE_FILTERS)[number];
+type ModeLabel = (typeof MODE_FILTERS)[number];
 
-const toMode = (mode?: string): (typeof MODE_FILTERS)[number] =>
-  mode === "quick" ? "Quick Mode" : mode === "simulator" ? "Practice" : mode === "therapist" ? "Therapist" : "Session";
+/** Resolve a stable human mode label, inferring from payload shape for legacy rows. */
+const getSessionMode = (session: Session): ModeLabel => {
+  const raw = typeof session.mode === "string" ? session.mode.trim().toLowerCase() : "";
+  if (raw === "quick" || raw === "quick mode") return "Quick Mode";
+  if (raw === "simulator" || raw === "practice" || raw === "practice mode") return "Practice";
+  if (raw === "therapist" || raw === "therapy") return "Therapist";
+
+  const parsed = session.parsedResult;
+  if (parsed) {
+    const parsedAny = parsed as any;
+    if (parsed.therapist) return "Therapist";
+    if (parsed.request || parsed.response || parsed.vibeCheck || parsed.suggestions) return "Quick Mode";
+    if (Array.isArray(parsed.history) || parsed.analysis || parsedAny.persona) return "Practice";
+  }
+  return "Session";
+};
 
 const PENDING_SESSIONS_KEY = "rizzbot_pending_sessions";
 const QUICK_SCREENSHOT_PLACEHOLDER = "Analyze the conversation screenshot";
+
+const SURFACE_CARD: React.CSSProperties = {
+  backgroundColor: "#FDFAF5",
+  borderRadius: 16,
+  border: "1px solid rgba(26,18,8,0.09)",
+};
+
+const DIVIDER_STYLE: React.CSSProperties = {
+  height: 1,
+  backgroundColor: "rgba(26,18,8,0.07)",
+  margin: "12px 0",
+};
+
+const BODY_TEXT_STYLE: React.CSSProperties = {
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 14,
+  color: "#1A1208",
+  lineHeight: 1.55,
+};
+
+const MUTED_BODY_STYLE: React.CSSProperties = {
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 13.5,
+  color: "rgba(26,18,8,0.72)",
+  lineHeight: 1.55,
+};
+
+const SECTION_LABEL_STYLE: React.CSSProperties = {
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 11.5,
+  fontWeight: 600,
+  letterSpacing: "0.02em",
+  color: "rgba(26,18,8,0.52)",
+};
 
 const getSessionKey = (session: Session): string => {
   if (session.mode === "therapist") {
@@ -98,8 +152,41 @@ type DeleteDialogMeta = {
   headline: string;
 };
 
-const getAccentColor = (risk: number) =>
-  risk > 65 ? "#C8522A" : risk > 35 ? "#D4A853" : "#7A9E7E";
+type RiskTone = {
+  accent: string;
+  text: string;
+  tint: string;
+  border: string;
+  label: string;
+};
+
+const getRiskTone = (risk: number): RiskTone => {
+  if (risk > 65) {
+    return {
+      accent: "#C8522A",
+      text: "#A8401C",
+      tint: "rgba(200,82,42,0.11)",
+      border: "rgba(200,82,42,0.24)",
+      label: "High",
+    };
+  }
+  if (risk > 35) {
+    return {
+      accent: "#D4A853",
+      text: "#8A6418",
+      tint: "rgba(212,168,83,0.17)",
+      border: "rgba(212,168,83,0.32)",
+      label: "Medium",
+    };
+  }
+  return {
+    accent: "#7A9E7E",
+    text: "#58745A",
+    tint: "rgba(122,158,126,0.14)",
+    border: "rgba(122,158,126,0.26)",
+    label: "Low",
+  };
+};
 
 const formatDate = (isoDate?: string | null) => formatShortDate(isoDate);
 
@@ -111,9 +198,11 @@ const getRisk = (session: Session) =>
     : session.parsedResult?.analysis?.ghostRisk || session.parsedResult?.ghostRisk || 0;
 
 const getScreenshots = (session: Session): string[] => {
-  const fromRequest = session.parsedResult?.request?.screenshots;
-  const fromResult = session.parsedResult?.screenshots;
-  return (fromRequest && fromRequest.length ? fromRequest : fromResult) || [];
+  const clean = (list: unknown): string[] =>
+    Array.isArray(list) ? list.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+  const fromRequest = clean(session.parsedResult?.request?.screenshots);
+  const fromResult = clean(session.parsedResult?.screenshots);
+  return fromRequest.length ? fromRequest : fromResult;
 };
 
 const friendlyModelName = (model?: string): string | null => {
@@ -125,9 +214,134 @@ const friendlyModelName = (model?: string): string | null => {
   return model;
 };
 
+const SEARCH_SKIP_KEYS = new Set(["screenshots", "screenshot", "image", "images", "media", "photo", "photos", "base64", "imageData", "dataUrl", "mimeType"]);
+
+const collectSearchText = (parts: string[], value: unknown, depth = 0): void => {
+  if (value == null || depth > 6) return;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text) parts.push(text);
+    return;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectSearchText(parts, item, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      const lowerKey = key.toLowerCase();
+      if (SEARCH_SKIP_KEYS.has(lowerKey) || lowerKey.includes("screenshot") || lowerKey.includes("image") || lowerKey.includes("media")) {
+        continue;
+      }
+      collectSearchText(parts, child, depth + 1);
+    }
+  }
+};
+
+/** One lowercase haystack per session covering mode label, headline, drafts, advice, practice + therapy content. */
+const getSessionSearchText = (session: Session): string => {
+  const parts: string[] = [getSessionMode(session)];
+  if (typeof session.mode === "string" && session.mode.trim()) parts.push(session.mode);
+  if (session.headline) parts.push(session.headline);
+  if (session.persona_name) parts.push(session.persona_name);
+  if (session.parsedResult?.headline) parts.push(session.parsedResult.headline);
+  if (session.parsedResult) collectSearchText(parts, session.parsedResult);
+  return parts.join(" \n ").toLowerCase();
+};
+
+type LegacyTherapistRow = {
+  id?: number;
+  interaction_id?: string;
+  messages?: unknown;
+  clinical_notes?: unknown;
+  summary?: string;
+  created_at?: string;
+  updated_at?: string;
+};
+
+/** Normalize legacy Therapist rows into the Session shape so they render in the same list. */
+const normalizeLegacyTherapistSession = (ts: LegacyTherapistRow): Session => {
+  const notes = (ts.clinical_notes as any) || {};
+  const rawMessages = Array.isArray(ts.messages)
+    ? ts.messages
+    : typeof ts.messages === "string"
+      ? (() => {
+          try {
+            const parsed = JSON.parse(ts.messages);
+            return Array.isArray(parsed) ? parsed : [];
+          } catch {
+            return [];
+          }
+        })()
+      : [];
+  const messages = rawMessages
+    .filter((m: any) => m && typeof m.content === "string" && m.content.trim())
+    .map((m: any) => ({
+      role: (m.role === "therapist" || m.role === "assistant" ? "therapist" : "user") as "therapist" | "user",
+      content: m.content.trim(),
+      timestamp: typeof m.timestamp === "number" ? m.timestamp : undefined,
+    }));
+  const summaryText =
+    typeof ts.summary === "string" && ts.summary.trim()
+      ? ts.summary.trim()
+      : typeof notes.summary === "string" && notes.summary.trim()
+        ? notes.summary.trim()
+        : undefined;
+  const themes = Array.isArray(notes.keyThemes)
+    ? notes.keyThemes
+        .filter((theme: any) => typeof theme === "string" && theme.trim())
+        .map((theme: string) => theme.trim())
+    : [];
+  const userMsgs = messages
+    .filter((m) => m.role === "user")
+    .map((m) => ({ draft: m.content, result: { predictedReply: "" } }));
+  const interactionId = typeof ts.interaction_id === "string" ? ts.interaction_id.trim() : "";
+  const headline =
+    (summaryText ? summaryText.split(". ")[0] : undefined) ||
+    (themes.length ? themes[0] : undefined) ||
+    (notes.emotionalState ? `Therapist session — ${notes.emotionalState}` : undefined) ||
+    "Therapist session";
+  return {
+    id: typeof ts.id === "number" ? ts.id : 0,
+    mode: "therapist",
+    interaction_id: interactionId,
+    created_at: ts.created_at || ts.updated_at || "",
+    headline,
+    result: JSON.stringify({ history: userMsgs }),
+    parsedResult: {
+      history: userMsgs,
+      therapist: {
+        messages,
+        themes,
+        summary: summaryText,
+        emotionalState:
+          typeof notes.emotionalState === "string" && notes.emotionalState.trim()
+            ? notes.emotionalState.trim()
+            : undefined,
+        relationshipDynamic:
+          typeof notes.relationshipDynamic === "string" && notes.relationshipDynamic.trim()
+            ? notes.relationshipDynamic.trim()
+            : undefined,
+        attachmentStyle:
+          typeof notes.attachmentStyle === "string" && notes.attachmentStyle.trim()
+            ? notes.attachmentStyle.trim()
+            : undefined,
+        customNotes:
+          typeof notes.customNotes === "string" && notes.customNotes.trim()
+            ? notes.customNotes.trim()
+            : undefined,
+      },
+    },
+  };
+};
+
 function SessionDetail({ session, onBack }: { session: Session; onBack: () => void }) {
   const { toast } = useToast();
   const parsed = session.parsedResult || {};
+  const mode = getSessionMode(session);
+  const isQuick = mode === "Quick Mode";
+  const isTherapist = mode === "Therapist";
   const screenshots = getScreenshots(session);
   const vibeCheck = parsed.vibeCheck || parsed.response?.vibeCheck;
   const suggestions = parsed.suggestions || parsed.response?.suggestions;
@@ -135,9 +349,8 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
   const history = parsed.history || [];
   const analysis = parsed.analysis;
   const risk = getRisk(session);
-  const accent = getAccentColor(risk);
-  const isQuick = session.mode === "quick";
-  const isTherapist = session.mode === "therapist";
+  const showRisk = !isTherapist && risk > 0;
+  const riskTone = getRiskTone(risk);
 
   const parsedAny = parsed as any;
   const therapy = parsed.therapist;
@@ -181,19 +394,33 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
   });
   const [toneCursor, setToneCursor] = useState<Record<string, number>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const optionsForTone = (tone: string): any[] => {
     let list = suggestions?.[tone];
-    if ((!Array.isArray(list) || list.length === 0) && tone === "bold") { list = suggestions?.roast; } if ((!Array.isArray(list) || list.length === 0) && tone === "real") { list = suggestions?.authentic; } if ((!Array.isArray(list) || list.length === 0) && tone === "playful") { list = suggestions?.witty; } {
-      // legacy V1 tone aliases folded above
-    }
+    if ((!Array.isArray(list) || list.length === 0) && tone === "bold") list = suggestions?.roast;
+    if ((!Array.isArray(list) || list.length === 0) && tone === "real") list = suggestions?.authentic;
+    if ((!Array.isArray(list) || list.length === 0) && tone === "playful") list = suggestions?.witty;
     return Array.isArray(list) ? list.filter((o: any) => o && Array.isArray(o.replies) && o.replies.length > 0) : [];
   };
 
   const activeOptions = optionsForTone(activeTone);
   const cursor = toneCursor[activeTone] ?? 0;
   const selectedOption = activeOptions.length ? activeOptions[cursor % activeOptions.length] : null;
+  const activeScreenshot = lightboxIndex !== null ? screenshots[lightboxIndex] ?? null : null;
+
+  useEffect(() => {
+    if (lightboxIndex === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setLightboxIndex(null);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [lightboxIndex]);
 
   const handleCopy = async (text: string, key: string) => {
     if (!text) return;
@@ -241,184 +468,209 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
   // to MATCH/WAIT, so only surface an explicit non-default legacy action for V1.
   const showNextMove = Boolean(nextMove) && !hasV2Summary && nextMove !== "MATCH" && nextMove !== "WAIT";
 
-  const labelStyle: React.CSSProperties = {
+  const unrepliedList = Array.isArray(unreplied)
+    ? unreplied.filter((msg: unknown): msg is string => typeof msg === "string" && msg.trim().length > 0)
+    : [];
+  const hasDetectedMeta = Boolean(
+    detectedMeta && (
+      (detectedMeta.platform && detectedMeta.platform !== "unknown") ||
+      (detectedMeta.deliveryStatus && detectedMeta.deliveryStatus !== "unknown") ||
+      detectedMeta.timestamp ||
+      detectedMeta.groupName ||
+      detectedMeta.isMessageRequest === true ||
+      (Array.isArray(detectedMeta.reactions) && detectedMeta.reactions.length > 0)
+    )
+  );
+
+  const ago = formatAgo(session.created_at);
+  const savedLabel = ago
+    ? ago === "Just now"
+      ? "Saved just now"
+      : `Saved ${ago}`
+    : formatDate(session.created_at) !== "Unknown date"
+      ? `Saved ${formatDate(session.created_at)}`
+      : "Saved session";
+
+  const chipBase: React.CSSProperties = {
+    borderRadius: 999,
+    padding: "3px 10px",
+    fontSize: 11.5,
     fontFamily: "'DM Sans', sans-serif",
-    fontSize: 11,
-    letterSpacing: "0.12em",
-    textTransform: "uppercase",
-    color: "rgba(26,18,8,0.55)",
+    fontWeight: 500,
+  };
+  const neutralChip: React.CSSProperties = {
+    ...chipBase,
+    backgroundColor: "#F5EFE6",
+    border: "1px solid #E8E0D4",
+    color: "rgba(26,18,8,0.65)",
   };
 
   return (
-    <div className="relative min-h-screen pb-[72px]" style={{ backgroundColor: "#F5EFE6" }}>
+    <div
+      className="relative min-h-screen"
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(72px + env(safe-area-inset-bottom))" }}
+    >
       <GrainOverlay />
-      <div className="relative z-10 px-5 pt-4 max-w-[430px] mx-auto">
-        <div className="flex items-center justify-between">
+      <div
+        className="relative z-10 max-w-[430px] mx-auto"
+        style={{ padding: "calc(16px + env(safe-area-inset-top)) clamp(16px, 5vw, 20px) 0" }}
+      >
+        <header className="flex items-center gap-3 mb-3">
           <button
             type="button"
             onClick={onBack}
             aria-label="Back to history"
-            className="cursor-pointer flex items-center justify-center"
-            style={{ color: "rgba(26,18,8,0.7)", width: 44, height: 44 }}
+            className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
+            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}
           >
-            <ArrowLeft size={21} />
+            <ChevronLeft size={20} color="#1A1208" />
           </button>
-          <p
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 16,
-              fontWeight: 600,
-              color: "#1A1208",
-            }}
-          >
-            {isTherapist ? "Therapy session" : "Session Replay"}
-          </p>
-          <div style={{ width: 21 }} />
-        </div>
+          <div className="min-w-0 flex-1">
+            <h1
+              style={{
+                fontFamily: "'Cormorant Garamond', Georgia, serif",
+                fontSize: 26,
+                fontWeight: 700,
+                lineHeight: 1.05,
+                letterSpacing: "-0.02em",
+                color: "#1A1208",
+              }}
+            >
+              {isTherapist ? "Therapy session" : "Session Replay"}
+            </h1>
+            <p
+              className="truncate"
+              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", marginTop: 2 }}
+            >
+              {savedLabel}
+            </p>
+          </div>
+        </header>
 
-        <div
-          className="mt-4"
-          style={{
-            backgroundColor: "#FDFAF5",
-            borderRadius: 20,
-            boxShadow: "0 2px 16px rgba(26,18,8,0.07)",
-            overflow: "hidden",
-          }}
-        >
+        <section style={{ ...SURFACE_CARD, overflow: "hidden" }}>
           <div className="flex">
-            <div style={{ width: 4, backgroundColor: accent }} />
-            <div className="p-4 flex-1">
-              <div className="flex items-center justify-between">
-                <span
-                  style={{
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 12,
-                    color: "#C8522A",
-                    fontWeight: 600,
-                  }}
-                >
-                  {toMode(session.mode)}
-                </span>
-                <span
-                  style={{
-                    fontFamily: "'JetBrains Mono', monospace",
-                    fontSize: 11,
-                    color: "rgba(26,18,8,0.45)",
-                  }}
-                >
-                  {formatAgo(session.created_at)}
+            {showRisk && <div style={{ width: 4, backgroundColor: riskTone.accent, flexShrink: 0 }} />}
+            <div className="min-w-0 flex-1" style={{ padding: "14px 16px" }}>
+              <div className="flex items-center gap-2" style={{ marginBottom: 8 }}>
+                {isTherapist ? (
+                  <MessageSquare size={14} strokeWidth={2} color="#C8522A" />
+                ) : (
+                  <Zap size={14} strokeWidth={2} color="#C8522A" />
+                )}
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#A8401C" }}>
+                  {mode}
                 </span>
               </div>
               <p
-                className="mt-1"
                 style={{
-                  fontFamily: "'Cormorant Garamond', serif",
-                  fontSize: 28,
+                  fontFamily: "'Cormorant Garamond', Georgia, serif",
+                  fontSize: 25,
                   fontStyle: "italic",
+                  fontWeight: 500,
                   color: "#1A1208",
-                  lineHeight: 1.05,
+                  lineHeight: 1.12,
+                  wordBreak: "break-word",
                 }}
               >
-                {session.headline || parsed.headline || session.persona_name || "Conversation replay"}
+                {getSessionHeadline(session)}
               </p>
-              <div className="mt-3 flex items-center gap-3">
-                {session.mode !== "therapist" && typeof session.ghost_risk === "number" && session.ghost_risk > 0 && (
-                  <span
-                    style={{
-                      borderRadius: 999,
-                      padding: "4px 10px",
-                      backgroundColor: "rgba(122,158,126,0.12)",
-                      color: accent,
-                      fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: 11,
-                    }}
-                  >
-                    {risk}% risk
-                  </span>
-                )}
-                {session.persona_name && (
-                  <span
-                    style={{
-                      fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 12,
-                      color: "rgba(26,18,8,0.55)",
-                    }}
-                  >
-                    Persona: {session.persona_name}
-                  </span>
-                )}
-              </div>
+              {(showRisk || session.persona_name) && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2" style={{ marginTop: 10 }}>
+                  {showRisk && (
+                    <span
+                      style={{
+                        borderRadius: 999,
+                        padding: "4px 10px",
+                        backgroundColor: riskTone.tint,
+                        color: riskTone.text,
+                        border: `1px solid ${riskTone.border}`,
+                        fontFamily: "'JetBrains Mono', monospace",
+                        fontSize: 11,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {riskTone.label} risk · {risk}%
+                    </span>
+                  )}
+                  {session.persona_name && (
+                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.58)" }}>
+                      Persona: {session.persona_name}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
-        </div>
+        </section>
 
         {isTherapist && (
           <>
-            {therapySummary && (
-              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-                <p style={{ ...labelStyle, marginBottom: 8 }}>Session summary</p>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", lineHeight: 1.55, whiteSpace: "pre-wrap" }}>
-                  {therapySummary}
-                </p>
-              </div>
-            )}
-
-            {therapyHasNotes && (
-              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-                <p style={{ ...labelStyle, marginBottom: 8 }}>Themes &amp; notes</p>
-                {therapyThemes.length > 0 && (
-                  <div className="flex flex-wrap gap-2 mb-3">
-                    {therapyThemes.map((theme, i) => (
-                      <span
-                        key={i}
-                        style={{
-                          borderRadius: 999,
-                          padding: "3px 10px",
-                          backgroundColor: "#F5EFE6",
-                          border: "1px solid #E8E0D4",
-                          color: "rgba(26,18,8,0.7)",
-                          fontFamily: "'DM Sans', sans-serif",
-                          fontSize: 11,
-                        }}
-                      >
-                        {theme}
-                      </span>
-                    ))}
+            {(therapySummary || therapyHasNotes) && (
+              <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+                {therapySummary && (
+                  <div>
+                    <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 8 }}>Session summary</p>
+                    <p style={{ ...BODY_TEXT_STYLE, whiteSpace: "pre-wrap" }}>{therapySummary}</p>
                   </div>
                 )}
-                <div className="space-y-1.5">
-                  {therapy?.emotionalState && (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
-                      <span style={{ color: "rgba(26,18,8,0.45)" }}>Emotional state: </span>
-                      {therapy.emotionalState}
-                    </p>
-                  )}
-                  {therapy?.relationshipDynamic && (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
-                      <span style={{ color: "rgba(26,18,8,0.45)" }}>Dynamic: </span>
-                      {therapy.relationshipDynamic}
-                    </p>
-                  )}
-                  {therapy?.attachmentStyle && therapy.attachmentStyle !== "unknown" && (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
-                      <span style={{ color: "rgba(26,18,8,0.45)" }}>Attachment style: </span>
-                      {therapy.attachmentStyle}
-                    </p>
-                  )}
-                  {therapy?.customNotes && (
-                    <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
-                      {therapy.customNotes}
-                    </p>
-                  )}
-                </div>
-              </div>
+                {therapySummary && therapyHasNotes && <div style={DIVIDER_STYLE} />}
+                {therapyHasNotes && (
+                  <div>
+                    <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 8 }}>Themes &amp; notes</p>
+                    {therapyThemes.length > 0 && (
+                      <div className="flex flex-wrap gap-2 mb-3">
+                        {therapyThemes.map((theme, i) => (
+                          <span
+                            key={i}
+                            style={{
+                              ...neutralChip,
+                              borderRadius: 999,
+                              padding: "3px 10px",
+                              fontSize: 11.5,
+                              fontFamily: "'DM Sans', sans-serif",
+                              color: "rgba(26,18,8,0.7)",
+                            }}
+                          >
+                            {theme}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      {therapy?.emotionalState && (
+                        <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
+                          <span style={{ color: "rgba(26,18,8,0.5)" }}>Emotional state: </span>
+                          {therapy.emotionalState}
+                        </p>
+                      )}
+                      {therapy?.relationshipDynamic && (
+                        <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
+                          <span style={{ color: "rgba(26,18,8,0.5)" }}>Dynamic: </span>
+                          {therapy.relationshipDynamic}
+                        </p>
+                      )}
+                      {therapy?.attachmentStyle && therapy.attachmentStyle !== "unknown" && (
+                        <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
+                          <span style={{ color: "rgba(26,18,8,0.5)" }}>Attachment style: </span>
+                          {therapy.attachmentStyle}
+                        </p>
+                      )}
+                      {therapy?.customNotes && (
+                        <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.72)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>
+                          {therapy.customNotes}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
             )}
 
             {therapyMessages.length > 0 && (
-              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+              <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
                 <div className="flex items-center gap-2 mb-3">
-                  <MessageSquare size={15} color="#C8522A" />
-                  <p style={labelStyle}>Conversation</p>
+                  <MessageSquare size={14} color="#C8522A" />
+                  <p style={SECTION_LABEL_STYLE}>Conversation</p>
                 </div>
                 <div className="space-y-3">
                   {therapyMessages.map((message, idx) => {
@@ -437,10 +689,9 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                           <p
                             style={{
                               fontFamily: "'DM Sans', sans-serif",
-                              fontSize: 10,
-                              letterSpacing: "0.08em",
-                              textTransform: "uppercase",
-                              color: "rgba(26,18,8,0.45)",
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              color: "rgba(26,18,8,0.5)",
                               marginBottom: 3,
                             }}
                           >
@@ -454,106 +705,92 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     );
                   })}
                 </div>
-              </div>
+              </section>
             )}
 
             {!therapyHasDetails && (
-              <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.55)" }}>
+              <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "rgba(26,18,8,0.58)" }}>
                   No messages or notes were saved for this therapy session.
                 </p>
-              </div>
+              </section>
             )}
           </>
         )}
 
         {screenshots.length > 0 && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
             <div className="flex items-center gap-2 mb-3">
-              <Image size={15} color="#C8522A" />
-              <p style={labelStyle}>
-                Uploaded screenshots
-              </p>
+              <Image size={14} color="#C8522A" />
+              <p style={SECTION_LABEL_STYLE}>Uploaded screenshots</p>
+              <span style={{ marginLeft: "auto", fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.52)" }}>
+                {screenshots.length}
+              </span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2.5">
               {screenshots.map((screenshot, idx) => (
-                <R2Image
+                <button
                   key={idx}
-                  srcOrKey={screenshot}
-                  alt={`Screenshot ${idx + 1}`}
-                  style={{
-                    width: "100%",
-                    aspectRatio: "9 / 16",
-                    objectFit: "cover",
-                    borderRadius: 12,
-                    border: "1px solid #E8E0D4",
+                  type="button"
+                  onClick={() => {
+                    haptics.light();
+                    setLightboxIndex(idx);
                   }}
-                />
+                  aria-label={`View screenshot ${idx + 1} larger`}
+                  className="cursor-pointer overflow-hidden transition-transform active:scale-[0.985]"
+                  style={{
+                    display: "block",
+                    width: "100%",
+                    padding: 0,
+                    aspectRatio: "9 / 16",
+                    borderRadius: 12,
+                    border: "1px solid rgba(26,18,8,0.09)",
+                    backgroundColor: "#F5EFE6",
+                  }}
+                >
+                  <R2Image
+                    srcOrKey={screenshot}
+                    alt={`Screenshot ${idx + 1}`}
+                    style={{ width: "100%", height: "100%", objectFit: "contain", display: "block" }}
+                  />
+                </button>
               ))}
             </div>
-          </div>
+          </section>
         )}
 
-        {goalNote && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>
-              Your goal / note
-            </p>
-            <p
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 14,
-                color: "#1A1208",
-                lineHeight: 1.55,
-              }}
-            >
-              {goalNote}
-            </p>
-          </div>
-        )}
-
-        {plainTheirMessage && (
-          <div className={goalNote ? "mt-3 p-4" : "mt-4 p-4"} style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>
-              Their message
-            </p>
-            <p
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 14,
-                color: "#1A1208",
-                lineHeight: 1.55,
-              }}
-            >
-              {plainTheirMessage}
-            </p>
-          </div>
-        )}
-
-        {yourDraft && (
-          <div className="mt-3 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>
-              Your draft
-            </p>
-            <p
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 14,
-                color: "rgba(26,18,8,0.75)",
-                fontStyle: "italic",
-                lineHeight: 1.55,
-              }}
-            >
-              "{yourDraft}"
-            </p>
-          </div>
+        {(goalNote || plainTheirMessage || yourDraft) && (
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            {goalNote && (
+              <div>
+                <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 6 }}>Your goal / note</p>
+                <p style={BODY_TEXT_STYLE}>{goalNote}</p>
+              </div>
+            )}
+            {goalNote && plainTheirMessage && <div style={DIVIDER_STYLE} />}
+            {plainTheirMessage && (
+              <div>
+                <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 6 }}>Their message</p>
+                <p style={BODY_TEXT_STYLE}>{plainTheirMessage}</p>
+              </div>
+            )}
+            {(goalNote || plainTheirMessage) && yourDraft && <div style={DIVIDER_STYLE} />}
+            {yourDraft && (
+              <div>
+                <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 6 }}>Your draft</p>
+                <p style={{ ...BODY_TEXT_STYLE, color: "rgba(26,18,8,0.72)", fontStyle: "italic" }}>
+                  &ldquo;{yourDraft}&rdquo;
+                </p>
+              </div>
+            )}
+          </section>
         )}
 
         {isQuick && nextMove && showNextMove && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
             <div className="flex items-center gap-2 mb-3">
-              <MessageSquareText size={15} color="#C8522A" />
-              <p style={labelStyle}>Next move</p>
+              <MessageSquareText size={14} color="#C8522A" />
+              <p style={SECTION_LABEL_STYLE}>Next move</p>
             </div>
             {(() => {
               const a = getActionLabel(nextMove);
@@ -573,7 +810,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     {a.label}
                   </span>
                   {typeof interestSignal === "number" && (
-                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)" }}>
+                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.58)" }}>
                       Interest: {interestSignal}/100
                     </span>
                   )}
@@ -582,119 +819,113 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             })()}
             {timing && (
               <div className="mt-3 flex items-start gap-2">
-                <Timer size={14} strokeWidth={1.8} color="rgba(26,18,8,0.4)" style={{ marginTop: 2, flexShrink: 0 }} />
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.65)", lineHeight: 1.5 }}>
+                <Timer size={14} strokeWidth={1.8} color="rgba(26,18,8,0.45)" style={{ marginTop: 2, flexShrink: 0 }} />
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.68)", lineHeight: 1.5 }}>
                   {timing}
                 </p>
               </div>
             )}
-          </div>
+          </section>
         )}
 
         {isQuick && waitReason && (
-          <div className="mt-3 p-4" style={{ backgroundColor: "#FEF3E2", borderRadius: 20, border: "1px solid rgba(212,168,83,0.25)" }}>
+          <section
+            className="mt-3"
+            style={{ backgroundColor: "#FEF3E2", borderRadius: 16, border: "1px solid rgba(212,168,83,0.28)", padding: "14px 16px" }}
+          >
             <div className="flex items-center gap-2 mb-2">
-              <Clock size={15} color="#D4A853" />
-              <p style={{ ...labelStyle, color: "#7A5400" }}>Don't reply yet</p>
+              <Clock size={14} color="#B8860B" />
+              <p style={{ ...SECTION_LABEL_STYLE, color: "#7A5400" }}>Don't reply yet</p>
             </div>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "rgba(26,18,8,0.72)", lineHeight: 1.5 }}>
               {waitReason}
             </p>
-          </div>
+          </section>
         )}
 
         {isQuick && showProTip && (
-          <div className="mt-3 p-4" style={{ backgroundColor: "#F5E8E0", borderRadius: 20 }}>
-            <p style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 17, fontStyle: "italic", color: "#1A1208", lineHeight: 1.45 }}>
-              "{proTipText}"
+          <section className="mt-3" style={{ backgroundColor: "#F5E8E0", borderRadius: 16, padding: "14px 16px" }}>
+            <p style={{ ...SECTION_LABEL_STYLE, color: "#A8401C", marginBottom: 6 }}>Pro tip</p>
+            <p style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 18, fontStyle: "italic", color: "#1A1208", lineHeight: 1.4 }}>
+              &ldquo;{proTipText}&rdquo;
             </p>
-          </div>
+          </section>
         )}
 
-        {isQuick && conversationContext && (
-          <div className="mt-3 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 6 }}>Conversation context</p>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.7)", lineHeight: 1.5 }}>
-              {conversationContext}
-            </p>
-          </div>
-        )}
-
-        {isQuick && Array.isArray(unreplied) && unreplied.length > 0 && (
-          <div className="mt-3 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>Messages to reply to</p>
-            <div className="space-y-2">
-              {unreplied.map((msg: string, i: number) => (
-                <div key={i} className="flex items-start gap-2">
-                  <CornerDownRight size={13} strokeWidth={2} color="#C8522A" style={{ marginTop: 3, flexShrink: 0 }} />
-                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.75)", lineHeight: 1.5 }}>
-                    "{msg}"
-                  </p>
+        {isQuick && (conversationContext || unrepliedList.length > 0) && (
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            {conversationContext && (
+              <div>
+                <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 6 }}>Conversation context</p>
+                <p style={MUTED_BODY_STYLE}>{conversationContext}</p>
+              </div>
+            )}
+            {conversationContext && unrepliedList.length > 0 && <div style={DIVIDER_STYLE} />}
+            {unrepliedList.length > 0 && (
+              <div>
+                <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 8 }}>Messages to reply to</p>
+                <div className="space-y-2">
+                  {unrepliedList.map((msg, i) => (
+                    <div key={i} className="flex items-start gap-2">
+                      <CornerDownRight size={13} strokeWidth={2} color="#C8522A" style={{ marginTop: 3, flexShrink: 0 }} />
+                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.75)", lineHeight: 1.5 }}>
+                        &ldquo;{msg}&rdquo;
+                      </p>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          </div>
+              </div>
+            )}
+          </section>
         )}
 
-        {isQuick && detectedMeta && (
-          <div className="mt-3 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>Detected from screenshots</p>
+        {isQuick && hasDetectedMeta && detectedMeta && (
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 8 }}>Detected from screenshots</p>
             <div className="flex flex-wrap gap-2">
               {detectedMeta.platform && detectedMeta.platform !== "unknown" && (
-                <span style={{ borderRadius: 999, padding: "3px 10px", backgroundColor: "#F5E8E0", color: "#C8522A", fontSize: 11, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
+                <span style={{ ...chipBase, backgroundColor: "#F5E8E0", color: "#A8401C" }}>
                   {detectedMeta.platform}
                 </span>
               )}
               {detectedMeta.deliveryStatus && detectedMeta.deliveryStatus !== "unknown" && (
-                <span style={{ borderRadius: 999, padding: "3px 10px", backgroundColor: "#F5EFE6", border: "1px solid #E8E0D4", color: "rgba(26,18,8,0.6)", fontSize: 11, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
-                  {detectedMeta.deliveryStatus === "read" ? "✓✓ read" : detectedMeta.deliveryStatus}
-                </span>
+                <span style={neutralChip}>{detectedMeta.deliveryStatus === "read" ? "✓✓ read" : detectedMeta.deliveryStatus}</span>
               )}
-              {detectedMeta.timestamp && (
-                <span style={{ borderRadius: 999, padding: "3px 10px", backgroundColor: "#F5EFE6", border: "1px solid #E8E0D4", color: "rgba(26,18,8,0.6)", fontSize: 11, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
-                  {detectedMeta.timestamp}
-                </span>
-              )}
-              {detectedMeta.groupName && (
-                <span style={{ borderRadius: 999, padding: "3px 10px", backgroundColor: "#F5EFE6", border: "1px solid #E8E0D4", color: "rgba(26,18,8,0.6)", fontSize: 11, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
-                  {detectedMeta.groupName}
-                </span>
-              )}
+              {detectedMeta.timestamp && <span style={neutralChip}>{detectedMeta.timestamp}</span>}
+              {detectedMeta.groupName && <span style={neutralChip}>{detectedMeta.groupName}</span>}
               {detectedMeta.isMessageRequest === true && (
-                <span style={{ borderRadius: 999, padding: "3px 10px", backgroundColor: "rgba(200,82,42,0.1)", color: "#C8522A", fontSize: 11, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
+                <span style={{ ...chipBase, backgroundColor: "rgba(200,82,42,0.1)", color: "#A8401C" }}>
                   message request
                 </span>
               )}
               {Array.isArray(detectedMeta.reactions) && detectedMeta.reactions.length > 0 && (
-                <span style={{ borderRadius: 999, padding: "3px 10px", backgroundColor: "#F5EFE6", border: "1px solid #E8E0D4", color: "rgba(26,18,8,0.6)", fontSize: 11, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
-                  {detectedMeta.reactions.join(" ")}
-                </span>
+                <span style={neutralChip}>{detectedMeta.reactions.join(" ")}</span>
               )}
             </div>
-          </div>
+          </section>
         )}
 
         {isQuick && draftAnalysis && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>Draft analysis</p>
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 8 }}>Draft analysis</p>
             {draftAnalysis.verdict && (
               <p
                 style={{
                   fontFamily: "'Cormorant Garamond', serif",
-                  fontSize: 17,
+                  fontSize: 18,
                   fontStyle: "italic",
                   color: "#1A1208",
-                  lineHeight: 1.45,
-                  marginBottom: 8,
+                  lineHeight: 1.4,
+                  marginBottom: 10,
                 }}
               >
-                "{draftAnalysis.verdict}"
+                &ldquo;{draftAnalysis.verdict}&rdquo;
               </p>
             )}
             {typeof draftAnalysis.confidenceScore === "number" && (
               <div className="mb-3">
                 <div className="flex items-center justify-between mb-1.5">
-                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)" }}>Confidence</span>
+                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.58)" }}>Confidence</span>
                   <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12, color: "#1A1208" }}>{draftAnalysis.confidenceScore}/100</span>
                 </div>
                 <div className="w-full overflow-hidden" style={{ height: 6, borderRadius: 100, backgroundColor: "#E8E0D4" }}>
@@ -703,11 +934,11 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
               </div>
             )}
             {Array.isArray(draftAnalysis.strengths) && draftAnalysis.strengths.length > 0 && (
-              <div className="mb-2">
-                <p style={{ fontSize: 11, color: "#7A9E7E", marginBottom: 5, fontFamily: "'DM Sans', sans-serif" }}>Strengths</p>
+              <div className="mb-2.5">
+                <p style={{ fontSize: 11.5, fontWeight: 600, color: "#58745A", marginBottom: 5, fontFamily: "'DM Sans', sans-serif" }}>Strengths</p>
                 <div className="flex flex-wrap gap-2">
                   {draftAnalysis.strengths.map((s: string, i: number) => (
-                    <span key={i} style={{ borderRadius: 999, padding: "3px 9px", backgroundColor: "rgba(122,158,126,0.12)", color: "#58745A", fontSize: 11, fontFamily: "'DM Sans', sans-serif" }}>
+                    <span key={i} style={{ ...chipBase, backgroundColor: "rgba(122,158,126,0.14)", color: "#58745A" }}>
                       {s}
                     </span>
                   ))}
@@ -716,49 +947,42 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             )}
             {Array.isArray(draftAnalysis.issues) && draftAnalysis.issues.length > 0 && (
               <div>
-                <p style={{ fontSize: 11, color: "#C8522A", marginBottom: 5, fontFamily: "'DM Sans', sans-serif" }}>Could improve</p>
+                <p style={{ fontSize: 11.5, fontWeight: 600, color: "#A8401C", marginBottom: 5, fontFamily: "'DM Sans', sans-serif" }}>Could improve</p>
                 <div className="flex flex-wrap gap-2">
                   {draftAnalysis.issues.map((s: string, i: number) => (
-                    <span key={i} style={{ borderRadius: 999, padding: "3px 9px", backgroundColor: "rgba(200,82,42,0.12)", color: "#C8522A", fontSize: 11, fontFamily: "'DM Sans', sans-serif" }}>
+                    <span key={i} style={{ ...chipBase, backgroundColor: "rgba(200,82,42,0.1)", color: "#A8401C" }}>
                       {s}
                     </span>
                   ))}
                 </div>
               </div>
             )}
-          </div>
+          </section>
         )}
 
         {vibeCheck && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>
-              Vibe check
-            </p>
-            <div className="grid grid-cols-2 gap-2 mb-3">
-              <div style={{ backgroundColor: "#FFFFFF", borderRadius: 12, padding: 10, border: "1px solid #E8E0D4" }}>
-                <p style={{ fontSize: 11, color: "rgba(26,18,8,0.5)", marginBottom: 4 }}>Energy</p>
-                <p style={{ fontSize: 14, color: "#1A1208", fontFamily: "'DM Sans', sans-serif", textTransform: "capitalize" }}>{vibeCheck.theirEnergy || "N/A"}</p>
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 10 }}>Vibe check</p>
+            <div className="grid grid-cols-2">
+              <div style={{ paddingRight: 12 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Energy</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, fontWeight: 500, color: "#1A1208", textTransform: "capitalize" }}>
+                  {vibeCheck.theirEnergy || "N/A"}
+                </p>
               </div>
-              <div style={{ backgroundColor: "#FFFFFF", borderRadius: 12, padding: 10, border: "1px solid #E8E0D4" }}>
-                <p style={{ fontSize: 11, color: "rgba(26,18,8,0.5)", marginBottom: 4 }}>Interest</p>
-                <p style={{ fontSize: 14, color: "#1A1208", fontFamily: "'DM Sans', sans-serif" }}>{vibeCheck.interestLevel ?? "N/A"}%</p>
+              <div style={{ paddingLeft: 12, borderLeft: "1px solid rgba(26,18,8,0.08)" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Interest</p>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, fontWeight: 500, color: "#1A1208" }}>
+                  {vibeCheck.interestLevel ?? "N/A"}%
+                </p>
               </div>
             </div>
             {Array.isArray(vibeCheck.greenFlags) && vibeCheck.greenFlags.length > 0 && (
-              <div className="mb-2">
-                <p style={{ fontSize: 11, color: "#7A9E7E", marginBottom: 6 }}>Green flags</p>
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(26,18,8,0.07)" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#58745A", marginBottom: 6 }}>Green flags</p>
                 <div className="flex flex-wrap gap-2">
                   {vibeCheck.greenFlags.map((flag: string, i: number) => (
-                    <span
-                      key={i}
-                      style={{
-                        borderRadius: 999,
-                        padding: "3px 9px",
-                        backgroundColor: "rgba(122,158,126,0.12)",
-                        color: "#58745A",
-                        fontSize: 11,
-                      }}
-                    >
+                    <span key={i} style={{ ...chipBase, backgroundColor: "rgba(122,158,126,0.14)", color: "#58745A" }}>
                       {flag}
                     </span>
                   ))}
@@ -766,37 +990,28 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
               </div>
             )}
             {Array.isArray(vibeCheck.redFlags) && vibeCheck.redFlags.length > 0 && (
-              <div>
-                <p style={{ fontSize: 11, color: "#C8522A", marginBottom: 6 }}>Red flags</p>
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(26,18,8,0.07)" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#A8401C", marginBottom: 6 }}>Red flags</p>
                 <div className="flex flex-wrap gap-2">
                   {vibeCheck.redFlags.map((flag: string, i: number) => (
-                    <span
-                      key={i}
-                      style={{
-                        borderRadius: 999,
-                        padding: "3px 9px",
-                        backgroundColor: "rgba(200,82,42,0.12)",
-                        color: "#C8522A",
-                        fontSize: 11,
-                      }}
-                    >
+                    <span key={i} style={{ ...chipBase, backgroundColor: "rgba(200,82,42,0.1)", color: "#A8401C" }}>
                       {flag}
                     </span>
                   ))}
                 </div>
               </div>
             )}
-          </div>
+          </section>
         )}
 
         {isQuick && suggestions && TONE_ORDER.some((t) => optionsForTone(t).length > 0) && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
             <div className="flex items-center gap-2 mb-3">
-              <Zap size={15} color="#C8522A" />
-              <p style={labelStyle}>Suggested replies</p>
+              <Zap size={14} color="#C8522A" />
+              <p style={SECTION_LABEL_STYLE}>Suggested replies</p>
             </div>
             {(((response as any)?.modelUsed || (response as any)?.siVersion)) && (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.4)", marginBottom: 8 }}>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, color: "rgba(26,18,8,0.48)", marginBottom: 8 }}>
                 {[friendlyModelName((response as any)?.modelUsed), (response as any)?.siVersion ? `SI ${(response as any).siVersion}` : null].filter(Boolean).join(" · ")}
               </p>
             )}
@@ -816,7 +1031,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                       borderRadius: 100,
                       padding: "7px 13px",
                       backgroundColor: isActive ? "#1A1208" : "transparent",
-                      color: isActive ? "#FFFFFF" : "rgba(26,18,8,0.55)",
+                      color: isActive ? "#FFFFFF" : "rgba(26,18,8,0.58)",
                       border: isActive ? "1px solid #1A1208" : "1px solid #E8E0D4",
                       fontFamily: "'DM Sans', sans-serif",
                       fontSize: 12,
@@ -844,22 +1059,22 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                         style={{
                           backgroundColor: "#FFFFFF",
                           border: "1px solid #E8E0D4",
-                          borderRadius: 14,
+                          borderRadius: 12,
                           padding: "12px 14px",
                         }}
                       >
                         {replyItem.originalMessage ? (
                           <div className="flex items-start gap-1.5 mb-2">
                             <CornerDownRight size={13} strokeWidth={2} color="rgba(26,18,8,0.35)" style={{ marginTop: 3, flexShrink: 0 }} />
-                            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.55)", lineHeight: 1.4 }}>
-                              "{replyItem.originalMessage}"
+                            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontStyle: "italic", color: "rgba(26,18,8,0.58)", lineHeight: 1.4 }}>
+                              &ldquo;{replyItem.originalMessage}&rdquo;
                             </span>
                           </div>
                         ) : null}
                         <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, color: "#1A1208", lineHeight: 1.5, paddingLeft: 12, borderLeft: "2px solid #C8522A" }}>
                           {replyItem.reply}
                         </p>
-                        <div className="mt-2 flex items-center gap-1.5" style={{ color: isCopied ? "#7A9E7E" : "rgba(26,18,8,0.4)", fontFamily: "'DM Sans', sans-serif", fontSize: 10, textTransform: "uppercase", fontWeight: 600, letterSpacing: "0.05em" }}>
+                        <div className="mt-2 flex items-center gap-1.5" style={{ color: isCopied ? "#58745A" : "rgba(26,18,8,0.45)", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600 }}>
                           {isCopied ? <Check size={13} /> : <Copy size={13} />}
                           <span>{isCopied ? "Copied" : "Copy"}</span>
                         </div>
@@ -874,14 +1089,14 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                     className="w-full text-left cursor-pointer transition-all active:scale-[0.99] mt-2"
                     style={{
                       backgroundColor: "#F5E8E0",
-                      border: "1px solid #E8E0D4",
-                      borderRadius: 14,
+                      border: "1px solid rgba(200,82,42,0.16)",
+                      borderRadius: 12,
                       padding: "12px 14px",
                     }}
                   >
                     <div className="flex items-center gap-1.5 mb-1.5">
                       <Link2 size={13} strokeWidth={2} color="#C8522A" />
-                      <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10, fontWeight: 600, letterSpacing: "0.1em", textTransform: "uppercase", color: "#C8522A" }}>
+                      <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#A8401C" }}>
                         Conversation hook
                       </span>
                     </div>
@@ -898,8 +1113,8 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
             )}
 
             {activeOptions.length > 1 && (
-              <div className="flex items-center justify-between mt-4 pt-3" style={{ borderTop: "1px solid #E8E0D4" }}>
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 500, color: "rgba(26,18,8,0.55)" }}>
+              <div className="flex items-center justify-between mt-4 pt-3" style={{ borderTop: "1px solid rgba(26,18,8,0.08)" }}>
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 500, color: "rgba(26,18,8,0.58)" }}>
                   Variation {(cursor % activeOptions.length) + 1} of {activeOptions.length}
                 </span>
                 <div className="flex gap-2">
@@ -912,7 +1127,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                       }));
                     }}
                     className="cursor-pointer flex items-center justify-center"
-                    style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4", color: "#C8522A" }}
+                    style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4", color: "#C8522A" }}
                   >
                     <ChevronLeft size={15} strokeWidth={2.5} />
                   </button>
@@ -925,18 +1140,18 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                       }));
                     }}
                     className="cursor-pointer flex items-center justify-center"
-                    style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4", color: "#C8522A" }}
+                    style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: "#F5E8E0", border: "1px solid #E8E0D4", color: "#C8522A" }}
                   >
                     <ChevronRight size={15} strokeWidth={2.5} />
                   </button>
                 </div>
               </div>
             )}
-          </div>
+          </section>
         )}
 
         {isQuick && summaryText && (
-          <div className="mt-4">
+          <div className="mt-3">
             <FriendSummaryCard
               summary={summaryText}
               shouldWait={Boolean((response as any)?.shouldWait ?? (parsed as any).shouldWait)}
@@ -946,10 +1161,8 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
         )}
 
         {!isTherapist && history.length > 0 && (
-          <div className="mt-4 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>
-              Practice turns
-            </p>
+          <section className="mt-3" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 8 }}>Practice turns</p>
             <div className="space-y-3">
               {history.map((turn: any, idx: number) => {
                 const predictedReply =
@@ -999,7 +1212,7 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                             >
                               {rewriteKeys.map((k) => (
                                 <div key={k} className="flex items-start gap-1.5">
-                                  <span style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.05em", fontWeight: 600, color: "#C8522A", fontFamily: "'DM Sans', sans-serif", marginTop: 2, flexShrink: 0, width: 38 }}>
+                                  <span style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.04em", fontWeight: 600, color: "#A8401C", fontFamily: "'DM Sans', sans-serif", marginTop: 2, flexShrink: 0, width: 38 }}>
                                     {k}
                                   </span>
                                   <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.65)", lineHeight: 1.4 }}>
@@ -1016,52 +1229,189 @@ function SessionDetail({ session, onBack }: { session: Session; onBack: () => vo
                 );
               })}
             </div>
-          </div>
+          </section>
         )}
 
         {analysis && (
-          <div className="mt-4 mb-8 p-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20 }}>
-            <p style={{ ...labelStyle, marginBottom: 8 }}>
-              Session analysis
-            </p>
-            <div className="grid grid-cols-3 gap-2 mb-3">
-              <div style={{ backgroundColor: "#FFFFFF", borderRadius: 12, padding: 10, border: "1px solid #E8E0D4" }}>
-                <p style={{ fontSize: 11, color: "rgba(26,18,8,0.5)" }}>Ghost risk</p>
-                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14, color: "#C8522A" }}>
+          <section className="mt-3 mb-2" style={{ ...SURFACE_CARD, padding: "14px 16px" }}>
+            <p style={{ ...SECTION_LABEL_STYLE, marginBottom: 10 }}>Session analysis</p>
+            <div className="grid grid-cols-3">
+              <div style={{ paddingRight: 10 }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Ghost risk</p>
+                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14.5, fontWeight: 500, color: "#A8401C" }}>
                   {analysis.ghostRisk ?? "N/A"}%
                 </p>
               </div>
-              <div style={{ backgroundColor: "#FFFFFF", borderRadius: 12, padding: 10, border: "1px solid #E8E0D4" }}>
-                <p style={{ fontSize: 11, color: "rgba(26,18,8,0.5)" }}>Vibe match</p>
-                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14, color: "#7A9E7E" }}>
+              <div style={{ paddingLeft: 10, paddingRight: 10, borderLeft: "1px solid rgba(26,18,8,0.08)" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Vibe match</p>
+                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14.5, fontWeight: 500, color: "#58745A" }}>
                   {analysis.vibeMatch ?? "N/A"}%
                 </p>
               </div>
-              <div style={{ backgroundColor: "#FFFFFF", borderRadius: 12, padding: 10, border: "1px solid #E8E0D4" }}>
-                <p style={{ fontSize: 11, color: "rgba(26,18,8,0.5)" }}>Effort</p>
-                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14, color: "#D4A853" }}>
+              <div style={{ paddingLeft: 10, borderLeft: "1px solid rgba(26,18,8,0.08)" }}>
+                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.52)", marginBottom: 2 }}>Effort</p>
+                <p style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 14.5, fontWeight: 500, color: "#8A6418" }}>
                   {analysis.effortBalance ?? "N/A"}%
                 </p>
               </div>
             </div>
-            {analysis.headline && (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208", marginBottom: 8 }}>
-                {analysis.headline}
-              </p>
-            )}
-            {Array.isArray(analysis.insights) && analysis.insights.length > 0 && (
-              <div className="space-y-1">
-                {analysis.insights.map((item: string, i: number) => (
-                  <p key={i} style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.65)" }}>
-                    • {item}
+            {(analysis.headline || (Array.isArray(analysis.insights) && analysis.insights.length > 0)) && (
+              <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid rgba(26,18,8,0.07)" }}>
+                {analysis.headline && (
+                  <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208", marginBottom: 8, lineHeight: 1.5, fontWeight: 500 }}>
+                    {analysis.headline}
                   </p>
-                ))}
+                )}
+                {Array.isArray(analysis.insights) && analysis.insights.length > 0 && (
+                  <div className="space-y-1.5">
+                    {analysis.insights.map((item: string, i: number) => (
+                      <p key={i} style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.68)", lineHeight: 1.45 }}>
+                        • {item}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
-          </div>
+          </section>
         )}
       </div>
-    </div >
+
+      <AnimatePresence>
+        {lightboxIndex !== null && activeScreenshot && (
+          <>
+            <motion.div
+              key="screenshot-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[110]"
+              style={{ backgroundColor: "rgba(26,18,8,0.6)", backdropFilter: "blur(8px)" }}
+              onClick={() => setLightboxIndex(null)}
+              aria-hidden="true"
+            />
+            <motion.div
+              key="screenshot-dialog"
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              transition={{ duration: 0.2 }}
+              className="fixed inset-0 z-[111] flex items-center justify-center px-4"
+              style={{ pointerEvents: "none" }}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={`Screenshot ${lightboxIndex + 1} of ${screenshots.length}`}
+                className="flex flex-col items-center"
+                style={{
+                  pointerEvents: "auto",
+                  width: "min(94vw, 424px)",
+                  maxHeight: "94dvh",
+                  backgroundColor: "#FDFAF5",
+                  borderRadius: 20,
+                  padding: 12,
+                  border: "1px solid rgba(26,18,8,0.09)",
+                  boxShadow: "0 20px 60px rgba(26,18,8,0.25)",
+                }}
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div
+                  className="flex items-center justify-center overflow-hidden"
+                  style={{
+                    width: "100%",
+                    minHeight: 180,
+                    maxHeight: "calc(94dvh - 86px)",
+                    borderRadius: 12,
+                    backgroundColor: "#F5EFE6",
+                  }}
+                >
+                  <R2Image
+                    srcOrKey={activeScreenshot}
+                    alt={`Screenshot ${lightboxIndex + 1}`}
+                    style={{
+                      display: "block",
+                      maxWidth: "min(90vw, 100%)",
+                      maxHeight: "min(80vh, calc(94dvh - 86px))",
+                      width: "auto",
+                      height: "auto",
+                      objectFit: "contain",
+                      borderRadius: 12,
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLightboxIndex(null)}
+                  className="cursor-pointer w-full"
+                  style={{
+                    marginTop: 10,
+                    height: 44,
+                    borderRadius: 100,
+                    backgroundColor: "#F5EFE6",
+                    border: "1px solid #E8E0D4",
+                    color: "#1A1208",
+                    fontFamily: "'DM Sans', sans-serif",
+                    fontSize: 13.5,
+                    fontWeight: 600,
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+            </motion.div>
+          </>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function HistorySessionShell({
+  onBack,
+  children,
+}: {
+  onBack: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className="relative min-h-screen"
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(72px + env(safe-area-inset-bottom))" }}
+    >
+      <GrainOverlay />
+      <div
+        className="relative z-10 max-w-[430px] mx-auto"
+        style={{ padding: "calc(16px + env(safe-area-inset-top)) clamp(16px, 5vw, 20px) 0" }}
+      >
+        <header className="flex items-center gap-3 mb-3">
+          <button
+            type="button"
+            onClick={onBack}
+            aria-label="Back to history"
+            className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
+            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}
+          >
+            <ChevronLeft size={20} color="#1A1208" />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h1
+              style={{
+                fontFamily: "'Cormorant Garamond', Georgia, serif",
+                fontSize: 26,
+                fontWeight: 700,
+                lineHeight: 1.05,
+                letterSpacing: "-0.02em",
+                color: "#1A1208",
+              }}
+            >
+              Session Replay
+            </h1>
+          </div>
+        </header>
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -1071,12 +1421,15 @@ export function HistoryScreen() {
   const { toast } = useToast();
   const { authUser, userId } = useAppContext();
   const [sessions, setSessions] = useState<Session[]>([]);
+  const sessionsRef = useRef<Session[]>([]);
+  sessionsRef.current = sessions;
   const [showFilter, setShowFilter] = useState(false);
   const [activeFilter, setActiveFilter] = useState<ModeFilter>("All");
   const [query, setQuery] = useState("");
-  const [showSearch, setShowSearch] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [refreshError, setRefreshError] = useState(false);
   const [legacyLoadError, setLegacyLoadError] = useState(false);
   const [reload, setReload] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -1085,13 +1438,16 @@ export function HistoryScreen() {
   const loadMoreRef = useRef(false);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
   const deletingKeyRef = useRef<string | null>(null);
+  const [deleteDialogMeta, setDeleteDialogMeta] = useState<DeleteDialogMeta | null>(null);
+  const [deleteError, setDeleteError] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
+  const [syncingPending, setSyncingPending] = useState(false);
   const listScrollRef = useRef(0);
   const wasShowingDetailRef = useRef(false);
-  const locationRef = useRef(location);
-  locationRef.current = location;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+  const filterButtonRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const sessionParam = useMemo(
     () => new URLSearchParams(location.search).get("session"),
@@ -1104,8 +1460,6 @@ export function HistoryScreen() {
         : null,
     [sessions, sessionParam]
   );
-  const deleteDialogMeta =
-    (location.state as { deleteDialog?: DeleteDialogMeta } | null)?.deleteDialog || null;
   const confirmDeleteKey = deleteDialogMeta?.key ?? null;
   const isDeletingDialog = Boolean(confirmDeleteKey && deletingKey === confirmDeleteKey);
 
@@ -1133,107 +1487,45 @@ export function HistoryScreen() {
   useEffect(() => {
     if (!authUser?.uid) return;
     let alive = true;
-    setLoading(true);
-    setLoadError(false);
+    const hasLoadedSessions = sessionsRef.current.length > 0;
+    if (hasLoadedSessions) {
+      setRefreshing(true);
+      setRefreshError(false);
+    } else {
+      setLoading(true);
+      setLoadError(false);
+    }
     setLegacyLoadError(false);
     const load = async () => {
       try {
         const [response, therapistResult] = await Promise.all([
           getSessions(userId || authUser.uid, 50, 0),
           getTherapistSessions(authUser.uid)
-            .then((sessions) => ({ sessions, ok: true as const }))
+            .then((therapistSessions) => ({ sessions: therapistSessions, ok: true as const }))
             .catch(() => ({ sessions: [] as any[], ok: false as const })),
         ]);
-        const therapistSessions = therapistResult.sessions || [];
-        // Normalize legacy Therapist rows into the Session shape so they render in the same list.
-        const therapistItems: Session[] = therapistSessions.map((ts: any): Session => {
-          const notes = (ts.clinical_notes as any) || {};
-          const rawMessages = Array.isArray(ts.messages)
-            ? ts.messages
-            : typeof ts.messages === "string"
-              ? (() => {
-                  try {
-                    const parsed = JSON.parse(ts.messages);
-                    return Array.isArray(parsed) ? parsed : [];
-                  } catch {
-                    return [];
-                  }
-                })()
-              : [];
-          const messages = rawMessages
-            .filter((m: any) => m && typeof m.content === "string" && m.content.trim())
-            .map((m: any) => ({
-              role: (m.role === "therapist" || m.role === "assistant" ? "therapist" : "user") as
-                | "therapist"
-                | "user",
-              content: m.content.trim(),
-              timestamp: typeof m.timestamp === "number" ? m.timestamp : undefined,
-            }));
-          const summaryText =
-            typeof ts.summary === "string" && ts.summary.trim()
-              ? ts.summary.trim()
-              : typeof notes.summary === "string" && notes.summary.trim()
-                ? notes.summary.trim()
-                : undefined;
-          const themes = Array.isArray(notes.keyThemes)
-            ? notes.keyThemes
-                .filter((theme: any) => typeof theme === "string" && theme.trim())
-                .map((theme: string) => theme.trim())
-            : [];
-          const userMsgs = messages
-            .filter((m) => m.role === "user")
-            .map((m) => ({ draft: m.content, result: { predictedReply: "" } }));
-          const interactionId = typeof ts.interaction_id === "string" ? ts.interaction_id.trim() : "";
-          const headline =
-            (summaryText ? summaryText.split(". ")[0] : undefined) ||
-            (themes.length ? themes[0] : undefined) ||
-            (notes.emotionalState ? `Therapist session — ${notes.emotionalState}` : undefined) ||
-            "Therapist session";
-          return {
-            id: typeof ts.id === "number" ? ts.id : 0,
-            mode: "therapist",
-            interaction_id: interactionId,
-            created_at: ts.created_at || ts.updated_at || "",
-            headline,
-            result: JSON.stringify({ history: userMsgs }),
-            parsedResult: {
-              history: userMsgs,
-              therapist: {
-                messages,
-                themes,
-                summary: summaryText,
-                emotionalState:
-                  typeof notes.emotionalState === "string" && notes.emotionalState.trim()
-                    ? notes.emotionalState.trim()
-                    : undefined,
-                relationshipDynamic:
-                  typeof notes.relationshipDynamic === "string" && notes.relationshipDynamic.trim()
-                    ? notes.relationshipDynamic.trim()
-                    : undefined,
-                attachmentStyle:
-                  typeof notes.attachmentStyle === "string" && notes.attachmentStyle.trim()
-                    ? notes.attachmentStyle.trim()
-                    : undefined,
-                customNotes:
-                  typeof notes.customNotes === "string" && notes.customNotes.trim()
-                    ? notes.customNotes.trim()
-                    : undefined,
-              },
-            },
-          };
-        });
+        const therapistItems = (therapistResult.sessions || []).map(normalizeLegacyTherapistSession);
         const combined = mergeSessions([], [...(response.sessions || []), ...therapistItems]);
         if (alive) {
           if (!therapistResult.ok) setLegacyLoadError(true);
           setSessions(combined);
           setHasMore(Boolean(response.pagination?.hasMore));
           setNextOffset(response.sessions?.length || 0);
+          setLoadError(false);
+          setRefreshError(false);
         }
       } catch {
-        if (alive) setLoadError(true);
+        if (alive) {
+          if (hasLoadedSessions) {
+            setRefreshError(true);
+          } else {
+            setLoadError(true);
+          }
+        }
       } finally {
         if (alive) {
           setLoading(false);
+          setRefreshing(false);
           setPendingCount(readPendingSessionCount(authUser.uid));
         }
       }
@@ -1242,8 +1534,20 @@ export function HistoryScreen() {
     return () => { alive = false; };
   }, [authUser?.uid, userId, reload]);
 
+  useEffect(() => {
+    if (!showFilter) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowFilter(false);
+        window.requestAnimationFrame(() => filterButtonRef.current?.focus());
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [showFilter]);
+
   const filterOptions = useMemo<ModeFilter[]>(() => {
-    const present = new Set(sessions.map((session) => toMode(session.mode)));
+    const present = new Set(sessions.map((session) => getSessionMode(session)));
     return ["All", ...MODE_FILTERS.filter((mode) => present.has(mode))];
   }, [sessions]);
 
@@ -1255,20 +1559,28 @@ export function HistoryScreen() {
     if (!loading && sessions.length === 0) {
       setQuery("");
       setActiveFilter("All");
-      setShowSearch(false);
       setShowFilter(false);
     }
   }, [loading, sessions.length]);
 
+  const searchIndex = useMemo(() => {
+    const index = new Map<string, string>();
+    for (const session of sessions) {
+      index.set(getSessionKey(session), getSessionSearchText(session));
+    }
+    return index;
+  }, [sessions]);
+
   const filtered = useMemo(() => {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return sessions.filter((session) => {
-      const mode = toMode(session.mode);
-      const matchesFilter = activeFilter === "All" || mode === activeFilter;
-      const text = session.headline || session.parsedResult?.headline || session.persona_name || mode;
-      const matchesQuery = !query.trim() || text.toLowerCase().includes(query.trim().toLowerCase());
-      return matchesFilter && matchesQuery;
+      const matchesFilter = activeFilter === "All" || getSessionMode(session) === activeFilter;
+      if (!matchesFilter) return false;
+      if (tokens.length === 0) return true;
+      const text = searchIndex.get(getSessionKey(session)) || "";
+      return tokens.every((token) => text.includes(token));
     });
-  }, [sessions, activeFilter, query]);
+  }, [sessions, activeFilter, query, searchIndex]);
 
   useEffect(() => {
     if (selectedSession) {
@@ -1284,19 +1596,16 @@ export function HistoryScreen() {
   }, [selectedSession, sessionParam]);
 
   useEffect(() => {
-    if (!loading && !loadError && sessionParam && !selectedSession) {
-      navigate({ pathname: "/history", search: "" }, { replace: true });
-    }
-  }, [loading, loadError, sessionParam, selectedSession, navigate]);
-
-  useEffect(() => {
     if (!confirmDeleteKey) return;
     const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusTimer = window.setTimeout(() => cancelDeleteRef.current?.focus(), 30);
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        if (!deletingKeyRef.current) navigate(-1);
+        if (!deletingKeyRef.current) {
+          setDeleteDialogMeta(null);
+          setDeleteError(false);
+        }
         return;
       }
       if (event.key !== "Tab") return;
@@ -1329,7 +1638,29 @@ export function HistoryScreen() {
       document.removeEventListener("keydown", handleKeyDown);
       if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus();
     };
-  }, [confirmDeleteKey, navigate]);
+  }, [confirmDeleteKey]);
+
+  const reloadSessions = () => setReload((value) => value + 1);
+
+  const focusFilterTrigger = () => window.requestAnimationFrame(() => filterButtonRef.current?.focus());
+
+  const selectFilter = (opt: ModeFilter) => {
+    setActiveFilter(opt);
+    setShowFilter(false);
+    haptics.light();
+    focusFilterTrigger();
+  };
+
+  const clearActiveFilter = () => {
+    setActiveFilter("All");
+    haptics.light();
+    focusFilterTrigger();
+  };
+
+  const toggleFilterPanel = () => {
+    haptics.light();
+    setShowFilter((prev) => !prev);
+  };
 
   const loadMore = async () => {
     if (!authUser?.uid || loadMoreRef.current) return;
@@ -1344,6 +1675,29 @@ export function HistoryScreen() {
     finally { loadMoreRef.current = false; setLoadingMore(false); }
   };
 
+  const retryPendingSessions = async () => {
+    if (!authUser?.uid || syncingPending) return;
+    setSyncingPending(true);
+    try {
+      await flushPendingSessions();
+    } finally {
+      setSyncingPending(false);
+      setPendingCount(readPendingSessionCount(authUser.uid));
+      reloadSessions();
+    }
+  };
+
+  const goBack = () => {
+    const idx = typeof window !== "undefined"
+      ? (window.history.state as { idx?: number } | null)?.idx
+      : undefined;
+    if (typeof idx === "number" && idx > 0) {
+      navigate(-1);
+    } else {
+      navigate("/chat", { replace: true });
+    }
+  };
+
   const openSession = (session: Session) => {
     listScrollRef.current = window.scrollY;
     navigate(
@@ -1353,7 +1707,9 @@ export function HistoryScreen() {
   };
 
   const closeSession = () => {
-    if ((location.state as { fromHistoryList?: boolean } | null)?.fromHistoryList) {
+    const fromList = Boolean((location.state as { fromHistoryList?: boolean } | null)?.fromHistoryList);
+    const idx = (window.history.state as { idx?: number } | null)?.idx;
+    if (fromList && typeof idx === "number" && idx > 0) {
       navigate(-1);
     } else {
       navigate({ pathname: "/history", search: "" }, { replace: true });
@@ -1366,25 +1722,20 @@ export function HistoryScreen() {
       return;
     }
     haptics.medium();
-    const meta: DeleteDialogMeta = {
+    setDeleteError(false);
+    setDeleteDialogMeta({
       key: getSessionKey(session),
       id: session.id,
       mode: session.mode,
       interactionId: session.interaction_id,
       headline: getSessionHeadline(session),
-    };
-    const currentState =
-      location.state && typeof location.state === "object"
-        ? (location.state as Record<string, unknown>)
-        : {};
-    navigate(location.pathname + location.search, {
-      state: { ...currentState, deleteDialog: meta },
     });
   };
 
   const dismissDeleteDialog = () => {
     if (deletingKeyRef.current) return;
-    navigate(-1);
+    setDeleteDialogMeta(null);
+    setDeleteError(false);
   };
 
   const handleDelete = async (meta: DeleteDialogMeta) => {
@@ -1392,6 +1743,7 @@ export function HistoryScreen() {
     const key = meta.key;
     deletingKeyRef.current = key;
     setDeletingKey(key);
+    setDeleteError(false);
     try {
       if (meta.mode === "therapist") {
         const interactionId = typeof meta.interactionId === "string" ? meta.interactionId.trim() : "";
@@ -1402,211 +1754,381 @@ export function HistoryScreen() {
         await deleteSession(meta.id);
       }
       setSessions((prev) => sortSessionsNewestFirst(prev.filter((item) => getSessionKey(item) !== key)));
+      setDeleteDialogMeta(null);
       toast("Session deleted", "info");
     } catch {
+      setDeleteError(true);
       toast("Could not delete session", "error");
     } finally {
       deletingKeyRef.current = null;
       setDeletingKey(null);
-      const currentDialog = (locationRef.current.state as { deleteDialog?: DeleteDialogMeta } | null)?.deleteDialog;
-      if (currentDialog?.key === key) {
-        navigate(-1);
-      }
     }
   };
 
   const trimmedQuery = query.trim();
   const hasActiveSearchOrFilter = Boolean(trimmedQuery) || activeFilter !== "All";
   const showScopeHint =
-    !loading && hasMore && sessions.length > 0 && (showSearch || hasActiveSearchOrFilter);
-  const sessionCountLabel = hasActiveSearchOrFilter
+    !loading && hasMore && sessions.length > 0 && hasActiveSearchOrFilter;
+  const loadedCountLabel = hasActiveSearchOrFilter
     ? `${filtered.length} of ${sessions.length} loaded`
     : `${sessions.length} session${sessions.length === 1 ? "" : "s"}${hasMore ? " loaded" : ""}`;
+  const sessionCountLabel =
+    activeFilter !== "All" ? `${loadedCountLabel} · ${activeFilter}` : loadedCountLabel;
 
   if (selectedSession) {
     return <SessionDetail session={selectedSession} onBack={closeSession} />;
   }
 
-  return (
-    <div className="relative min-h-screen pb-[72px]" style={{ backgroundColor: "#F5EFE6" }}>
-      <GrainOverlay />
-      <div className="relative z-10 px-5 pt-4 max-w-[430px] mx-auto">
-        <div className="flex items-center justify-between">
-          <p
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 22,
-              fontWeight: 600,
-              color: "#1A1208",
-            }}
+  if (sessionParam) {
+    const isLoadingSession = loading && !loadError;
+    return (
+      <HistorySessionShell onBack={closeSession}>
+        {isLoadingSession ? (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-busy="true"
+            style={{ ...SURFACE_CARD, padding: 16 }}
           >
-            History
-          </p>
-          <div className="flex items-center justify-end">
-            <div className="flex items-center">
+            <span className="sr-only">Loading session...</span>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+              <span style={{ display: "block", width: 84, height: 10, borderRadius: 999, backgroundColor: "#EFE7DC" }} />
+              <span style={{ display: "block", width: 58, height: 10, borderRadius: 999, backgroundColor: "#EFE7DC" }} />
+            </div>
+            <span style={{ display: "block", width: "78%", height: 20, borderRadius: 6, backgroundColor: "#EFE7DC", marginBottom: 16 }} />
+            <span style={{ display: "block", width: "100%", height: 12, borderRadius: 6, backgroundColor: "#EFE7DC", marginBottom: 8 }} />
+            <span style={{ display: "block", width: "62%", height: 12, borderRadius: 6, backgroundColor: "#EFE7DC", marginBottom: 18 }} />
+            <span style={{ display: "block", width: "100%", height: 84, borderRadius: 12, backgroundColor: "#F5EFE6" }} />
+          </div>
+        ) : (
+          <div className="mt-6 flex flex-col items-center text-center px-4">
+            <div
+              className="flex items-center justify-center"
+              style={{ width: 56, height: 56, borderRadius: "50%", backgroundColor: "#F5E8E0" }}
+            >
+              <MessageSquare size={26} strokeWidth={1.5} color="#C8522A" />
+            </div>
+            <p
+              style={{
+                fontFamily: "'Cormorant Garamond', Georgia, serif",
+                fontSize: 24,
+                fontWeight: 700,
+                color: "#1A1208",
+                marginTop: 12,
+                lineHeight: 1.1,
+              }}
+            >
+              Session not found or removed
+            </p>
+            <p
+              style={{
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13.5,
+                color: "rgba(26,18,8,0.55)",
+                lineHeight: 1.5,
+                marginTop: 6,
+                maxWidth: 280,
+              }}
+            >
+              {loadError
+                ? "We couldn’t load your history right now. Your sessions are still saved."
+                : "This session may have been deleted, or it isn’t in the latest loaded history."}
+            </p>
+            <button
+              type="button"
+              onClick={closeSession}
+              className="cursor-pointer"
+              style={{
+                marginTop: 16,
+                minHeight: 44,
+                padding: "0 20px",
+                borderRadius: 100,
+                backgroundColor: "#1A1208",
+                border: "none",
+                color: "#FFFFFF",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13.5,
+                fontWeight: 600,
+              }}
+            >
+              Back to history
+            </button>
+          </div>
+        )}
+      </HistorySessionShell>
+    );
+  }
+
+  return (
+    <div
+      className="relative min-h-screen"
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(72px + env(safe-area-inset-bottom))" }}
+    >
+      <GrainOverlay />
+      <div
+        className="relative z-10 max-w-[430px] mx-auto"
+        style={{ padding: "calc(16px + env(safe-area-inset-top)) clamp(16px, 5vw, 20px) 0" }}
+      >
+        <header className="flex items-center gap-3 mb-3">
+          <button
+            type="button"
+            onClick={goBack}
+            aria-label="Back to Chat"
+            className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
+            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}
+          >
+            <ChevronLeft size={20} color="#1A1208" />
+          </button>
+          <div className="min-w-0 flex-1">
+            <h1
+              style={{
+                fontFamily: "'Cormorant Garamond', Georgia, serif",
+                fontSize: 30,
+                fontWeight: 700,
+                lineHeight: 1.05,
+                color: "#1A1208",
+                letterSpacing: "-0.02em",
+              }}
+            >
+              History
+            </h1>
+            <p
+              className="truncate"
+              style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", marginTop: 1 }}
+            >
+              Saved chats and sessions
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                haptics.light();
+                reloadSessions();
+              }}
+              disabled={loading || refreshing}
+              aria-label={loading || refreshing ? "Refreshing history" : "Refresh history"}
+              className="cursor-pointer flex items-center justify-center shrink-0 transition-colors active:scale-95"
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 20,
+                backgroundColor: "#FDFAF5",
+                border: "1px solid #E8E0D4",
+                opacity: loading || refreshing ? 0.65 : 1,
+              }}
+            >
+              <RefreshCw
+                size={17}
+                strokeWidth={1.9}
+                color="#1A1208"
+                className={loading || refreshing ? "animate-spin" : undefined}
+              />
+            </button>
+            {sessions.length > 0 && (
+              <button
+                ref={filterButtonRef}
+                type="button"
+                onClick={toggleFilterPanel}
+                aria-label="Filter sessions by mode"
+                aria-expanded={showFilter}
+                aria-controls="history-filter-panel"
+                className="relative cursor-pointer flex items-center justify-center shrink-0 transition-colors active:scale-95"
+                style={{
+                  width: 40,
+                  height: 40,
+                  borderRadius: 20,
+                  backgroundColor: activeFilter !== "All" || showFilter ? "#F5E8E0" : "#FDFAF5",
+                  border: activeFilter !== "All" || showFilter ? "1px solid rgba(200,82,42,0.35)" : "1px solid #E8E0D4",
+                }}
+              >
+                <SlidersHorizontal
+                  size={17}
+                  strokeWidth={1.9}
+                  color={activeFilter !== "All" || showFilter ? "#A8401C" : "#1A1208"}
+                />
+                {activeFilter !== "All" && (
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      top: 8,
+                      right: 8,
+                      width: 6,
+                      height: 6,
+                      borderRadius: "50%",
+                      backgroundColor: "#C8522A",
+                    }}
+                  />
+                )}
+              </button>
+            )}
+          </div>
+        </header>
+
+        {sessions.length > 0 && (
+          <div
+            className="flex items-center gap-2 px-3.5 bg-[#FDFAF5] border border-[#E8E0D4] focus-within:border-[#C8522A] transition-colors"
+            style={{ height: 44, borderRadius: 14 }}
+          >
+            <Search size={16} strokeWidth={1.9} color="rgba(26,18,8,0.45)" className="shrink-0" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search loaded sessions…"
+              aria-label="Search loaded sessions"
+              className="flex-1 min-w-0 outline-none bg-transparent text-[14px] text-[#1A1208] placeholder:text-[rgba(26,18,8,0.42)]"
+              style={{ fontFamily: "'DM Sans', sans-serif" }}
+            />
+            {query && (
               <button
                 type="button"
                 onClick={() => {
-                  haptics.light();
-                  setReload((value) => value + 1);
+                  setQuery("");
+                  searchInputRef.current?.focus();
                 }}
-                disabled={loading}
-                aria-label={loading ? "Refreshing history" : "Refresh history"}
-                className="cursor-pointer flex items-center justify-center"
-                style={{ width: 44, height: 44, opacity: loading ? 0.4 : 1 }}
+                aria-label="Clear search"
+                className="cursor-pointer shrink-0 flex items-center justify-center rounded-full"
+                style={{ width: 30, height: 30, border: "none", backgroundColor: "rgba(26,18,8,0.06)", color: "rgba(26,18,8,0.55)" }}
               >
-                <RefreshCw size={19} strokeWidth={1.8} color="rgba(26,18,8,0.55)" />
+                <X size={14} strokeWidth={2.2} />
               </button>
-              {sessions.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      haptics.light();
-                      if (showSearch) {
-                        setQuery("");
-                        setShowSearch(false);
-                      } else {
-                        setShowSearch(true);
-                      }
-                    }}
-                    aria-label={showSearch ? "Close search" : "Search sessions"}
-                    aria-expanded={showSearch}
-                    className="cursor-pointer flex items-center justify-center"
-                    style={{ width: 44, height: 44 }}
-                  >
-                    <Search size={20} strokeWidth={1.8} color={showSearch ? "#C8522A" : "rgba(26,18,8,0.55)"} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowFilter((prev) => !prev);
-                      haptics.light();
-                    }}
-                    aria-label="Filter sessions by mode"
-                    aria-expanded={showFilter}
-                    className="cursor-pointer flex items-center justify-center"
-                    style={{ width: 44, height: 44 }}
-                  >
-                    <SlidersHorizontal
-                      size={20}
-                      strokeWidth={1.8}
-                      color={activeFilter !== "All" ? "#C8522A" : "rgba(26,18,8,0.55)"}
-                    />
-                  </button>
-                </>
-              )}
-            </div>
+            )}
           </div>
-        </div>
-        {!loading && sessions.length > 0 && (
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", marginTop: 4, textAlign: "right" }}>
-            {sessionCountLabel}
-          </p>
-        )}
-        {showScopeHint && (
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.45)", marginTop: 2, textAlign: "right" }}>
-            Search and filters cover loaded sessions only.
-          </p>
         )}
 
-        <AnimatePresence>
-          {showSearch && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: "auto" }}
-              exit={{ opacity: 0, height: 0 }}
-              transition={{ duration: 0.2 }}
-              className="overflow-hidden"
+        {activeFilter !== "All" && (
+          <div className="mt-2.5 flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={clearActiveFilter}
+              aria-label={`Clear ${activeFilter} filter`}
+              className="cursor-pointer inline-flex items-center gap-1.5 transition-transform active:scale-[0.98]"
+              style={{
+                height: 32,
+                padding: "0 9px 0 12px",
+                borderRadius: 999,
+                backgroundColor: "#F5E8E0",
+                border: "1px solid rgba(200,82,42,0.28)",
+                color: "#A8401C",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 12.5,
+                fontWeight: 600,
+              }}
             >
-              <div
-                className="mt-2 flex items-center gap-2 bg-[#FDFAF5] rounded-[100px] border border-[#E8E0D4] px-3 h-[40px] transition-all duration-300 focus-within:border-[#C8522A] focus-within:ring-[3px] focus-within:ring-[#C8522A]/20 shadow-sm"
-              >
-                <Search size={16} strokeWidth={1.8} color="rgba(26,18,8,0.4)" />
-                <input
-                  autoFocus
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search loaded sessions..."
-                  aria-label="Search loaded sessions"
-                  className="flex-1 outline-none bg-transparent text-[14px] text-[#1A1208]"
-                  style={{ fontFamily: "'DM Sans', sans-serif" }}
-                />
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => setQuery("")}
-                    aria-label="Clear search"
-                    className="cursor-pointer flex items-center justify-center"
-                    style={{ width: 32, height: 32 }}
-                  >
-                    <X size={14} strokeWidth={2} color="rgba(26,18,8,0.4)" />
-                  </button>
-                )}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+              <span>{activeFilter}</span>
+              <X size={13} strokeWidth={2.3} />
+            </button>
+          </div>
+        )}
 
         <AnimatePresence>
-          {showFilter && (
+          {showFilter && sessions.length > 0 && (
             <motion.div
-              initial={{ opacity: 0, y: -8 }}
+              id="history-filter-panel"
+              initial={{ opacity: 0, y: -6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.2 }}
-              className="mt-2"
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18 }}
+              className="mt-2.5"
               style={{
                 backgroundColor: "#FDFAF5",
-                borderRadius: 18,
+                borderRadius: 16,
                 padding: "12px 14px",
-                boxShadow: "0 4px 20px rgba(26,18,8,0.08)",
+                border: "1px solid rgba(26,18,8,0.09)",
+                boxShadow: "0 6px 24px rgba(26,18,8,0.06)",
               }}
             >
               <p
                 style={{
                   fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 11,
-                  fontWeight: 500,
-                  letterSpacing: "0.12em",
-                  color: "rgba(26,18,8,0.45)",
-                  textTransform: "uppercase",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: "rgba(26,18,8,0.52)",
                   marginBottom: 10,
                 }}
               >
-                FILTER BY MODE
+                Filter by mode
               </p>
               <div className="flex flex-wrap gap-2">
-                {filterOptions.map((opt) => (
-                  <button
-                    key={opt}
-                    type="button"
-                    onClick={() => {
-                      setActiveFilter(opt);
-                      setShowFilter(false);
-                      haptics.light();
-                    }}
-                    className="cursor-pointer"
-                    style={{
-                      borderRadius: 100,
-                      padding: "6px 14px",
-                      backgroundColor: activeFilter === opt ? "#C8522A" : "transparent",
-                      color: activeFilter === opt ? "#FFFFFF" : "rgba(26,18,8,0.6)",
-                      border:
-                        activeFilter === opt ? "1px solid #C8522A" : "1px solid #E8E0D4",
-                      fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 13,
-                      fontWeight: 500,
-                    }}
-                  >
-                    {opt}
-                  </button>
-                ))}
+                {filterOptions.map((opt) => {
+                  const isActive = activeFilter === opt;
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      aria-pressed={isActive}
+                      onClick={() => selectFilter(opt)}
+                      className="cursor-pointer inline-flex items-center gap-1.5"
+                      style={{
+                        minHeight: 40,
+                        padding: "0 14px",
+                        borderRadius: 100,
+                        backgroundColor: isActive ? "#C8522A" : "#F5EFE6",
+                        color: isActive ? "#FFFFFF" : "rgba(26,18,8,0.68)",
+                        border: isActive ? "1px solid #C8522A" : "1px solid #E8E0D4",
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 13,
+                        fontWeight: isActive ? 600 : 500,
+                        transition: "background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease",
+                      }}
+                    >
+                      {isActive && <Check size={14} strokeWidth={2.4} />}
+                      {opt}
+                    </button>
+                  );
+                })}
               </div>
             </motion.div>
           )}
         </AnimatePresence>
+
+        {!loading && sessions.length > 0 && (
+          <div className="mt-2.5 flex flex-col items-end gap-0.5">
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", margin: 0 }}>
+              {sessionCountLabel}
+            </p>
+            {showScopeHint && (
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.45)", margin: 0 }}>
+                Search and filters cover loaded sessions only.
+              </p>
+            )}
+          </div>
+        )}
+
+        {refreshError && !loading && sessions.length > 0 && (
+          <div
+            role="alert"
+            className="mt-3 flex items-center justify-between gap-3"
+            style={{ backgroundColor: "#FBECE6", border: "1px solid rgba(200,82,42,0.24)", borderRadius: 14, padding: "10px 12px" }}
+          >
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C", margin: 0, lineHeight: 1.4 }}>
+              Couldn’t refresh — showing loaded sessions.
+            </p>
+            <button
+              type="button"
+              onClick={reloadSessions}
+              disabled={refreshing}
+              className="cursor-pointer shrink-0 inline-flex items-center justify-center"
+              style={{
+                minHeight: 40,
+                padding: "0 14px",
+                borderRadius: 10,
+                border: "1px solid rgba(200,82,42,0.25)",
+                backgroundColor: "#FDFAF5",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: "#A8401C",
+                opacity: refreshing ? 0.6 : 1,
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {legacyLoadError && !loading && (
           <div
@@ -1614,14 +2136,24 @@ export function HistoryScreen() {
             className="mt-3 flex items-center justify-between gap-3"
             style={{ backgroundColor: "#FEF3E2", border: "1px solid rgba(212,168,83,0.35)", borderRadius: 14, padding: "10px 12px" }}
           >
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#7A5400", margin: 0 }}>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#7A5400", margin: 0, lineHeight: 1.4 }}>
               Couldn’t load older therapy sessions.
             </p>
             <button
               type="button"
-              onClick={() => setReload((value) => value + 1)}
+              onClick={reloadSessions}
               className="cursor-pointer shrink-0 inline-flex items-center justify-center"
-              style={{ minHeight: 44, padding: "0 14px", borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208" }}
+              style={{
+                minHeight: 40,
+                padding: "0 14px",
+                borderRadius: 10,
+                border: "1px solid #E8E0D4",
+                backgroundColor: "#FDFAF5",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: "#1A1208",
+              }}
             >
               Retry
             </button>
@@ -1631,29 +2163,44 @@ export function HistoryScreen() {
         {pendingCount > 0 && !loading && (
           <div
             role="status"
-            className="mt-3"
+            className="mt-3 flex items-center justify-between gap-3"
             style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 14, padding: "10px 12px" }}
           >
             <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.65)", margin: 0, lineHeight: 1.45 }}>
               {pendingCount} Quick result{pendingCount === 1 ? "" : "s"} waiting to sync — we’ll retry automatically.
             </p>
+            <button
+              type="button"
+              onClick={() => void retryPendingSessions()}
+              disabled={syncingPending}
+              className="cursor-pointer shrink-0 inline-flex items-center justify-center"
+              style={{
+                minHeight: 40,
+                padding: "0 14px",
+                borderRadius: 10,
+                border: "1px solid #E8E0D4",
+                backgroundColor: "#F5EFE6",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: "#1A1208",
+                opacity: syncingPending ? 0.6 : 1,
+              }}
+            >
+              {syncingPending ? "Syncing…" : "Retry now"}
+            </button>
           </div>
         )}
 
-        <div className="mt-4 flex flex-col gap-2" aria-busy={loading}>
-          {loading ? (
-            <div role="status" aria-live="polite" className="flex flex-col gap-2">
+        <div className="mt-4 flex flex-col gap-2.5" aria-busy={loading || refreshing}>
+          {loading && sessions.length === 0 ? (
+            <div role="status" aria-live="polite" className="flex flex-col gap-2.5">
               <span className="sr-only">Loading sessions...</span>
               {[0, 1, 2].map((item) => (
                 <div
                   key={item}
                   aria-hidden="true"
-                  style={{
-                    backgroundColor: "#FDFAF5",
-                    borderRadius: 18,
-                    padding: 16,
-                    boxShadow: "0 2px 16px rgba(26,18,8,0.07)",
-                  }}
+                  style={{ ...SURFACE_CARD, padding: 16 }}
                 >
                   <div className="flex items-center justify-between" style={{ marginBottom: 12 }}>
                     <span style={{ display: "block", width: 88, height: 10, borderRadius: 999, backgroundColor: "#EFE7DC" }} />
@@ -1664,41 +2211,56 @@ export function HistoryScreen() {
                 </div>
               ))}
             </div>
-          ) : loadError ? (
-            <div role="alert" style={{ padding: 20, backgroundColor: "#FDFAF5", borderRadius: 16 }}>
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", margin: 0 }}>
+          ) : loadError && sessions.length === 0 ? (
+            <div role="alert" style={{ ...SURFACE_CARD, padding: 20 }}>
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", margin: 0, lineHeight: 1.5 }}>
                 Couldn’t load your history. Your sessions are still saved.
               </p>
               <button
                 type="button"
-                onClick={() => setReload((value) => value + 1)}
+                onClick={reloadSessions}
                 className="cursor-pointer"
-                style={{ marginTop: 12, minHeight: 44, padding: "0 18px", borderRadius: 20, backgroundColor: "#A8401C", color: "white", border: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}
+                style={{
+                  marginTop: 12,
+                  minHeight: 44,
+                  padding: "0 18px",
+                  borderRadius: 100,
+                  backgroundColor: "#A8401C",
+                  color: "white",
+                  border: "none",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 14,
+                  fontWeight: 600,
+                }}
               >
                 Try again
               </button>
             </div>
           ) : filtered.length === 0 ? (
-            <div className="flex flex-col mt-2">
+            <div className="flex flex-col mt-1">
               <div
-                className="flex flex-col items-center justify-center py-8 px-6"
+                className="flex flex-col items-center justify-center px-5"
                 style={{
                   backgroundColor: "#FDFAF5",
-                  borderRadius: 20,
-                  border: "1px dashed rgba(26,18,8,0.15)",
+                  borderRadius: 16,
+                  border: "1px dashed rgba(26,18,8,0.16)",
+                  padding: "28px 20px",
                 }}
               >
-                <div className="mb-3 flex items-center justify-center" style={{ width: 56, height: 56, borderRadius: "50%", backgroundColor: "rgba(200,82,42,0.14)" }}>
-                  <MessageSquare size={28} strokeWidth={1.5} color="#C8522A" />
+                <div
+                  className="mb-3 flex items-center justify-center"
+                  style={{ width: 56, height: 56, borderRadius: "50%", backgroundColor: "#F5E8E0" }}
+                >
+                  <MessageSquare size={26} strokeWidth={1.5} color="#C8522A" />
                 </div>
                 <p
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 16,
+                    fontSize: 15.5,
                     fontWeight: 600,
                     color: "#1A1208",
                     marginBottom: 6,
-                    textAlign: "center"
+                    textAlign: "center",
                   }}
                 >
                   {hasActiveSearchOrFilter
@@ -1710,10 +2272,11 @@ export function HistoryScreen() {
                 <p
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 14,
-                    color: "rgba(26,18,8,0.5)",
+                    fontSize: 13.5,
+                    color: "rgba(26,18,8,0.55)",
                     textAlign: "center",
-                    marginBottom: 16,
+                    marginBottom: hasActiveSearchOrFilter ? 0 : 16,
+                    lineHeight: 1.5,
                   }}
                 >
                   {hasActiveSearchOrFilter
@@ -1736,10 +2299,10 @@ export function HistoryScreen() {
                       margin: "0 auto",
                       padding: "12px 20px",
                       fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 15,
+                      fontSize: 14.5,
                       fontWeight: 600,
                       cursor: "pointer",
-                      boxShadow: "0 4px 12px rgba(200,82,42,0.2)",
+                      boxShadow: "0 4px 12px rgba(200,82,42,0.18)",
                     }}
                   >
                     Start your first session →
@@ -1750,144 +2313,147 @@ export function HistoryScreen() {
           ) : (
             filtered.map((session) => {
               const risk = getRisk(session);
-              const mode = toMode(session.mode);
-              const accent = getAccentColor(risk);
+              const mode = getSessionMode(session);
               const screenshots = getScreenshots(session);
               const headline = getSessionHeadline(session);
               const key = getSessionKey(session);
               const canDelete = isSessionDeletable(session);
-              const isTherapistSession = session.mode === "therapist";
+              const isTherapistSession = mode === "Therapist";
               const isDeleting = deletingKey === key;
+              const showRisk = !isTherapistSession && risk > 0;
+              const riskTone = getRiskTone(risk);
               return (
                 <div
                   key={key}
-                  style={{
-                    backgroundColor: "#FDFAF5",
-                    borderRadius: 18,
-                    boxShadow: "0 2px 16px rgba(26, 18, 8, 0.07)",
-                    width: "100%",
-                  }}
+                  className="relative"
+                  style={{ ...SURFACE_CARD, overflow: "hidden" }}
                 >
-                  <div className="flex">
-                    <div style={{ width: 4, borderRadius: "18px 0 0 18px", backgroundColor: accent, flexShrink: 0 }} />
-                    <div className="p-3 flex-1 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => openSession(session)}
-                        aria-label={`Open session: ${headline}`}
-                        className="block w-full text-left cursor-pointer"
-                        style={{ background: "none", border: "none", padding: 0, color: "inherit" }}
+                  {showRisk && (
+                    <span
+                      aria-hidden="true"
+                      style={{
+                        position: "absolute",
+                        left: 0,
+                        top: 0,
+                        bottom: 0,
+                        width: 4,
+                        backgroundColor: riskTone.accent,
+                      }}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openSession(session)}
+                    aria-label={`Open session: ${headline}`}
+                    className="block w-full text-left cursor-pointer transition-colors active:bg-[#F5EFE6]"
+                    style={{ background: "none", border: "none", padding: 0, color: "inherit" }}
+                  >
+                    <span
+                      className="flex flex-col"
+                      style={{ padding: "10px 16px 13px", paddingLeft: showRisk ? 19 : 16 }}
+                    >
+                      <span
+                        className="flex items-center justify-between gap-2"
+                        style={{ minHeight: 22, paddingRight: 32 }}
                       >
-                        <span className="flex items-center justify-between">
-                          <span className="flex items-center gap-2">
-                            {isTherapistSession ? (
-                              <MessageSquare size={15} color="#C8522A" />
-                            ) : (
-                              <Zap size={15} color="#C8522A" />
-                            )}
-                            <span
-                              style={{
-                                fontFamily: "'DM Sans', sans-serif",
-                                fontSize: 14,
-                                fontWeight: 500,
-                                color: "#1A1208",
-                              }}
-                            >
-                              {mode}
-                            </span>
-                          </span>
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {isTherapistSession ? (
+                            <MessageSquare size={14} strokeWidth={2} color="#C8522A" className="shrink-0" />
+                          ) : (
+                            <Zap size={14} strokeWidth={2} color="#C8522A" className="shrink-0" />
+                          )}
                           <span
+                            className="truncate"
                             style={{
-                              fontFamily: "'JetBrains Mono', monospace",
-                              fontSize: 11,
-                              color: "rgba(26,18,8,0.45)",
-                              fontWeight: 500,
+                              fontFamily: "'DM Sans', sans-serif",
+                              fontSize: 13.5,
+                              fontWeight: 600,
+                              color: "#1A1208",
                             }}
                           >
-                            {formatAgo(session.created_at)}
+                            {mode}
                           </span>
                         </span>
                         <span
-                          className="mt-1 line-clamp-1"
+                          className="shrink-0"
                           style={{
-                            fontFamily: "'Cormorant Garamond', serif",
-                            fontSize: 20,
-                            fontStyle: "italic",
-                            color: "#1A1208",
-                            lineHeight: 1.2,
-                          }}
-                        >
-                          {headline}
-                        </span>
-                        <span className="mt-2 flex items-center justify-between">
-                          <span className="flex items-center gap-3">
-                            {!isTherapistSession && risk > 0 && (
-                              <span
-                                style={{
-                                  borderRadius: 999,
-                                  padding: "2px 8px",
-                                  backgroundColor: "rgba(122,158,126,0.1)",
-                                  color: accent,
-                                  fontFamily: "'JetBrains Mono', monospace",
-                                  fontSize: 10,
-                                  fontWeight: 600,
-                                  border: `1px solid ${accent}20`
-                                }}
-                              >
-                                {risk}% risk
-                              </span>
-                            )}
-                            {screenshots.length > 0 && (
-                              <span className="flex items-center gap-1 opacity-40">
-                                <Image size={12} />
-                                <span style={{ fontSize: 10, fontFamily: "'DM Sans', sans-serif" }}>{screenshots.length}</span>
-                              </span>
-                            )}
-                          </span>
-                          <ChevronRight size={16} color="rgba(26,18,8,0.2)" />
-                        </span>
-                      </button>
-                      <div className="flex items-center gap-3 mt-2 pt-2" style={{ borderTop: "1px solid rgba(26,18,8,0.06)" }}>
-                        <button
-                          type="button"
-                          className="cursor-pointer shrink-0 flex items-center justify-center"
-                          onClick={() => openDeleteDialog(session)}
-                          aria-label={canDelete ? `Delete session: ${headline}` : `Delete unavailable for session: ${headline}`}
-                          disabled={!canDelete || isDeleting}
-                          style={{
-                            border: "none",
-                            background: "none",
-                            color: "rgba(26,18,8,0.3)",
-                            padding: 0,
-                            width: 44,
-                            height: 44,
-                            opacity: !canDelete ? 0.25 : isDeleting ? 0.4 : 1,
-                            cursor: !canDelete ? "not-allowed" : "pointer",
-                          }}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                        <span className="flex-1" />
-                        <button
-                          type="button"
-                          onClick={() => openSession(session)}
-                          className="cursor-pointer flex items-center"
-                          style={{
-                            minHeight: 44,
-                            background: "none",
-                            border: "none",
-                            padding: "0 2px",
-                            fontFamily: "'DM Sans', sans-serif",
-                            fontSize: 13,
+                            fontFamily: "'JetBrains Mono', monospace",
+                            fontSize: 11,
+                            color: "rgba(26,18,8,0.56)",
                             fontWeight: 500,
-                            color: "#C8522A",
                           }}
                         >
-                          View →
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                          {formatAgo(session.created_at) || formatDate(session.created_at)}
+                        </span>
+                      </span>
+                      <span
+                        className="line-clamp-2"
+                        style={{
+                          marginTop: 12,
+                          fontFamily: "'Cormorant Garamond', Georgia, serif",
+                          fontSize: 20,
+                          fontStyle: "italic",
+                          fontWeight: 500,
+                          color: "#1A1208",
+                          lineHeight: 1.22,
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {headline}
+                      </span>
+                      {(showRisk || screenshots.length > 0) && (
+                        <span className="flex items-center gap-2.5" style={{ marginTop: 10 }}>
+                          {showRisk && (
+                            <span
+                              style={{
+                                borderRadius: 999,
+                                padding: "3px 8px",
+                                backgroundColor: riskTone.tint,
+                                color: riskTone.text,
+                                fontFamily: "'JetBrains Mono', monospace",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                border: `1px solid ${riskTone.border}`,
+                                lineHeight: 1.2,
+                              }}
+                            >
+                              {riskTone.label} risk · {risk}%
+                            </span>
+                          )}
+                          {screenshots.length > 0 && (
+                            <span className="inline-flex items-center gap-1" style={{ color: "rgba(26,18,8,0.55)" }}>
+                              <Image size={12} strokeWidth={2} />
+                              <span style={{ fontSize: 11.5, fontFamily: "'DM Sans', sans-serif", fontWeight: 500 }}>
+                                {screenshots.length}
+                              </span>
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openDeleteDialog(session)}
+                    aria-label={canDelete ? `Delete session: ${headline}` : `Delete unavailable for session: ${headline}`}
+                    title={canDelete ? "Delete session" : "This legacy session can’t be deleted"}
+                    disabled={!canDelete || isDeleting}
+                    className="absolute cursor-pointer flex items-center justify-center transition-colors active:bg-[#F5EFE6]"
+                    style={{
+                      top: 0,
+                      right: 0,
+                      width: 44,
+                      height: 44,
+                      border: "none",
+                      background: "none",
+                      borderRadius: 14,
+                      color: canDelete ? "rgba(26,18,8,0.55)" : "rgba(26,18,8,0.25)",
+                      opacity: isDeleting ? 0.4 : 1,
+                      cursor: canDelete ? "pointer" : "not-allowed",
+                    }}
+                  >
+                    <Trash2 size={16} strokeWidth={1.8} />
+                  </button>
                 </div>
               );
             })
@@ -1901,9 +2467,9 @@ export function HistoryScreen() {
               style={{
                 minHeight: 44,
                 padding: "10px 18px",
-                borderRadius: 16,
+                borderRadius: 14,
                 border: "1px solid #D8CCBC",
-                marginTop: 8,
+                marginTop: 4,
                 backgroundColor: "transparent",
                 fontFamily: "'DM Sans', sans-serif",
                 fontSize: 13,
@@ -1946,7 +2512,14 @@ export function HistoryScreen() {
                 aria-describedby="delete-session-desc"
                 aria-busy={isDeletingDialog}
                 tabIndex={-1}
-                style={{ backgroundColor: "#FDFAF5", borderRadius: 24, padding: 20, boxShadow: "0 20px 60px rgba(26,18,8,0.15)", outline: "none" }}
+                style={{
+                  backgroundColor: "#FDFAF5",
+                  borderRadius: 20,
+                  padding: 20,
+                  border: "1px solid rgba(26,18,8,0.09)",
+                  boxShadow: "0 20px 60px rgba(26,18,8,0.18)",
+                  outline: "none",
+                }}
               >
                 <div className="flex items-center gap-3 mb-3">
                   <div style={{ width: 40, height: 40, borderRadius: "50%", backgroundColor: "#F5E8E0", display: "flex", alignItems: "center", justifyContent: "center" }}>
@@ -1956,9 +2529,27 @@ export function HistoryScreen() {
                     Delete Session?
                   </p>
                 </div>
-                <p id="delete-session-desc" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", lineHeight: 1.5, marginBottom: 20 }}>
+                <p id="delete-session-desc" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", lineHeight: 1.5, marginBottom: deleteError ? 12 : 20 }}>
                   This session will be permanently removed from your history.
                 </p>
+                {deleteError && (
+                  <p
+                    role="alert"
+                    style={{
+                      fontFamily: "'DM Sans', sans-serif",
+                      fontSize: 12.5,
+                      color: "#A8401C",
+                      backgroundColor: "#FBECE6",
+                      border: "1px solid rgba(200,82,42,0.2)",
+                      borderRadius: 10,
+                      padding: "8px 10px",
+                      marginBottom: 14,
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    Couldn’t delete this session. Check your connection and try again.
+                  </p>
+                )}
                 <div className="flex gap-3">
                   <button
                     ref={cancelDeleteRef}
@@ -1971,7 +2562,7 @@ export function HistoryScreen() {
                       borderRadius: 100,
                       backgroundColor: "transparent",
                       border: "1px solid #E8E0D4",
-                      color: "rgba(26,18,8,0.6)",
+                      color: "rgba(26,18,8,0.65)",
                       fontFamily: "'DM Sans', sans-serif",
                       fontSize: 14,
                       cursor: isDeletingDialog ? "not-allowed" : "pointer",
@@ -1998,7 +2589,7 @@ export function HistoryScreen() {
                       opacity: isDeletingDialog ? 0.7 : 1,
                     }}
                   >
-                    {isDeletingDialog ? "Deleting..." : "Delete"}
+                    {isDeletingDialog ? "Deleting..." : deleteError ? "Retry" : "Delete"}
                   </button>
                 </div>
               </div>
@@ -2006,6 +2597,6 @@ export function HistoryScreen() {
           </>
         )}
       </AnimatePresence>
-    </div >
+    </div>
   );
 }

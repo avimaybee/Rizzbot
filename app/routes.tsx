@@ -61,11 +61,34 @@ function LazyScreen({ children }: { children: React.ReactNode }) {
   );
 }
 
+const RETURN_PATH_KEY = "rizzbot_auth_return_to";
+
+/** Only allow same-origin, non-auth return destinations. */
+const getSafeReturnPath = (value: unknown): string | null =>
+  typeof value === "string" &&
+  value.startsWith("/") &&
+  !value.startsWith("//") &&
+  !value.startsWith("/auth")
+    ? value
+    : null;
+
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { authUser, authLoading } = useAppContext();
   const location = useLocation();
   if (authLoading) return <ScreenFallback />;
-  if (!authUser) return <Navigate to="/auth" replace state={{ from: location.pathname }} />;
+  if (!authUser) {
+    const from = getSafeReturnPath(
+      `${location.pathname}${location.search}${location.hash}`
+    );
+    if (from) {
+      try {
+        sessionStorage.setItem(RETURN_PATH_KEY, from);
+      } catch {
+        // Storage unavailable — router state still carries the path.
+      }
+    }
+    return <Navigate to="/auth" replace state={{ from }} />;
+  }
   return children;
 }
 

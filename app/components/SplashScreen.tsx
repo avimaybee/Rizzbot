@@ -29,8 +29,13 @@ export function SplashScreen() {
 
   return (
     <div
-      className="relative flex flex-col items-center justify-center min-h-screen px-5"
-      style={{ backgroundColor: "#F5EFE6" }}
+      className="relative flex flex-col items-center justify-center px-5"
+      style={{
+        backgroundColor: "#F5EFE6",
+        minHeight: "100dvh",
+        paddingTop: "calc(24px + env(safe-area-inset-top, 0px))",
+        paddingBottom: "calc(24px + env(safe-area-inset-bottom, 0px))",
+      }}
     >
       <GrainOverlay />
       <MicroIllustrations />
@@ -150,10 +155,11 @@ export function SplashScreen() {
             fontFamily: "'DM Sans', sans-serif",
             fontSize: 12,
             fontWeight: 400,
+            lineHeight: 1.5,
             color: "rgba(26, 18, 8, 0.45)",
           }}
         >
-          By continuing, you agree to our Terms & Conditions
+          Private to your account. Built to help you reply clearly.
         </motion.p>
       </div>
     </div>

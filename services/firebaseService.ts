@@ -138,6 +138,18 @@ const POPUP_FALLBACK_CODES = new Set([
   'auth/unsupported-persistence-type',
 ]);
 
+const IN_APP_BROWSER_PATTERN =
+  /Instagram|FBAN|FBAV|FB_IAB|Messenger|Line\/|TikTok|Bytedance|Snapchat|MicroMessenger|WhatsApp/i;
+
+/**
+ * Detect embedded in-app browsers (Instagram, Facebook, TikTok, etc.).
+ * Google blocks OAuth sign-in inside these webviews.
+ */
+export const isInAppBrowser = (): boolean => {
+  if (typeof navigator === 'undefined') return false;
+  return IN_APP_BROWSER_PATTERN.test(navigator.userAgent || '');
+};
+
 const shouldUseRedirectForGoogle = (): boolean => {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
@@ -147,8 +159,7 @@ const shouldUseRedirectForGoogle = (): boolean => {
   const isStandalone =
     (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) ||
     (navigator as Navigator & { standalone?: boolean }).standalone === true;
-  const isInAppBrowser = /Instagram|FBAN|FBAV|FB_IAB|Messenger|Line\/|TikTok|Bytedance|Snapchat|MicroMessenger|WhatsApp/i.test(ua);
-  return isMobile || isStandalone || isInAppBrowser;
+  return isMobile || isStandalone || isInAppBrowser();
 };
 
 /**

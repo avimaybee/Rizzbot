@@ -35,13 +35,14 @@ const primaryButtonStyle: React.CSSProperties = {
   height: 48,
   borderRadius: 999,
   border: "none",
-  backgroundColor: "#C8522A",
+  backgroundColor: "#A8401C",
   color: "#FFFFFF",
   fontFamily: "'DM Sans', sans-serif",
   fontSize: 14,
   fontWeight: 600,
   cursor: "pointer",
   padding: "0 28px",
+  boxShadow: "0 4px 14px rgba(168, 64, 28, 0.22)",
 };
 
 const secondaryButtonStyle: React.CSSProperties = {
@@ -49,7 +50,7 @@ const secondaryButtonStyle: React.CSSProperties = {
   borderRadius: 999,
   border: "1px solid #E8E0D4",
   backgroundColor: "transparent",
-  color: "rgba(26, 18, 8, 0.7)",
+  color: "rgba(26, 18, 8, 0.72)",
   fontFamily: "'DM Sans', sans-serif",
   fontSize: 14,
   fontWeight: 600,
@@ -86,15 +87,20 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     const chunkFailed = isChunkLoadError(error);
     const title = chunkFailed ? "That screen didn't load." : "That screen crashed.";
     const message = chunkFailed
-      ? "A part of the app failed to load. Check your connection and reload to try again."
+      ? "This screen may have changed or your connection dropped. Reload to try again."
       : signedIn
         ? "Your saved history is safe. Reload to try again, or head back to chat."
         : "Something went wrong on this screen. Reload to try again.";
 
     return (
       <div
-        className="min-h-screen flex items-center justify-center px-5"
-        style={{ backgroundColor: "#F5EFE6" }}
+        role="alert"
+        className="min-h-[100svh] flex items-center justify-center"
+        style={{
+          backgroundColor: "#F5EFE6",
+          padding:
+            "calc(24px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left))",
+        }}
       >
         <div className="text-center" style={{ maxWidth: 340 }}>
           <p
@@ -112,7 +118,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               marginTop: 8,
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 14,
-              color: "rgba(26,18,8,0.6)",
+              color: "rgba(26,18,8,0.62)",
               lineHeight: 1.6,
             }}
           >

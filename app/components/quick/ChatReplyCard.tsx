@@ -196,9 +196,16 @@ export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLin
 
     return (
       <section aria-label="Revised reply" className="mt-3 rounded-[20px] bg-[#FDFAF5] border border-[#E8E0D4] p-4">
-        <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", textTransform: "uppercase", color: "rgba(26,18,8,0.55)", marginBottom: 8 }}>
-          Revised reply
-        </p>
+        <div className="flex items-center justify-between gap-2" style={{ marginBottom: 8 }}>
+          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", textTransform: "uppercase", color: "rgba(26,18,8,0.55)", margin: 0 }}>
+            Revised reply
+          </p>
+          {variations.length > 1 && (
+            <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.45)", whiteSpace: "nowrap" }}>
+              {variationIdx + 1} / {variations.length}
+            </span>
+          )}
+        </div>
         {revisedOption ? (
           <>
             <ReplyHeroCard
@@ -226,12 +233,12 @@ export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLin
               }}
             />
             {(onQuoteBubble || onRefine) && (
-              <div className="mt-3 pt-2.5 flex items-center gap-2 border-t border-[#E8E0D4]">
+              <div className="mt-3 pt-2.5 flex flex-wrap items-center gap-2 border-t border-[#E8E0D4]">
                 {onQuoteBubble && (
                   <button
                     type="button"
                     onClick={() => quoteRevision(revisedText)}
-                    className="cursor-pointer inline-flex items-center gap-1.5 transition-colors hover:bg-[#F5E8E0]"
+                    className="cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
                     style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", padding: "0 13px" }}
                   >
                     <Reply size={13} strokeWidth={2.2} color="#C8522A" />
@@ -242,8 +249,8 @@ export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLin
                   <button
                     type="button"
                     onClick={() => refineRevision()}
-                    className="cursor-pointer inline-flex items-center transition-colors hover:bg-[#F5E8E0]"
-                    style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#9E3B1A", padding: "0 8px" }}
+                    className="cursor-pointer inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
+                    style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#9E3B1A", padding: "0 10px" }}
                   >
                     Refine
                   </button>
@@ -374,13 +381,13 @@ export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLin
             setCursor((p) => ({ ...p, [resolvedTone]: (cur + dir + options.length) % options.length }));
           }}
         />
-        <div className="mt-3 pt-2.5 flex items-center gap-2 border-t border-[#E8E0D4]">
+        <div className="mt-3 pt-2.5 flex flex-wrap items-center gap-2 border-t border-[#E8E0D4]">
           {onQuoteBubble && (
             <button
               type="button"
               onClick={() => quoteActiveOption()}
               disabled={!selected}
-              className="cursor-pointer inline-flex items-center gap-1.5 transition-colors hover:bg-[#F5E8E0] disabled:opacity-40 disabled:cursor-not-allowed"
+              className="cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
               style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", padding: "0 13px" }}
             >
               <Reply size={13} strokeWidth={2.2} color="#C8522A" />
@@ -392,8 +399,8 @@ export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLin
               type="button"
               onClick={() => refineActiveOption()}
               disabled={!selected}
-              className="cursor-pointer inline-flex items-center transition-colors hover:bg-[#F5E8E0] disabled:opacity-40 disabled:cursor-not-allowed"
-              style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#9E3B1A", padding: "0 8px" }}
+              className="cursor-pointer inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+              style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#9E3B1A", padding: "0 10px" }}
             >
               Refine
             </button>
@@ -406,12 +413,12 @@ export function ChatReplyCard({ turnId, card, onRefine, onQuoteBubble, onCopyLin
               void copyText(text, `copyall-${resolvedTone}-${cur}`);
             }}
             disabled={!selected}
-            className="cursor-pointer inline-flex items-center gap-1.5 transition-colors ml-auto hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98] ml-auto max-[379px]:ml-0 max-[379px]:w-full hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
             style={{
               height: 38,
               borderRadius: 10,
               border: "none",
-              backgroundColor: copiedKey === `copyall-${resolvedTone}-${cur}` ? "#58745A" : "#1A1208",
+              backgroundColor: copiedKey === `copyall-${resolvedTone}-${cur}` ? "#58745A" : "#A8401C",
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 13,
               fontWeight: 600,

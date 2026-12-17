@@ -56,7 +56,7 @@ function ToastItem({
   onDismiss,
 }: Toast & { onDismiss: (id: string) => void }) {
   const [paused, setPaused] = useState(false);
-  const duration = type === "error" ? 5000 : message.length > 80 ? 4500 : 3000;
+  const duration = type === "error" ? 6500 : message.length > 80 ? 4500 : 3000;
 
   useEffect(() => {
     if (paused) return;
@@ -65,9 +65,9 @@ function ToastItem({
   }, [id, onDismiss, duration, paused]);
 
   const icons = {
-    success: <Check size={18} className="text-[#48634c]" />,
-    error: <AlertCircle size={18} className="text-[#A8401C]" />,
-    info: <Info size={18} className="text-[#C8522A]" />,
+    success: <Check size={17} strokeWidth={2.4} className="text-[#48634c]" />,
+    error: <AlertCircle size={17} strokeWidth={2.2} className="text-[#A8401C]" />,
+    info: <Info size={17} strokeWidth={2.2} className="text-[#C8522A]" />,
   };
 
   const iconBg = {
@@ -76,19 +76,32 @@ function ToastItem({
     info: "bg-[#F5E8E0]",
   };
 
+  const borderColor = {
+    success: "#D3DED3",
+    error: "#EBC9BE",
+    info: "#E8E0D4",
+  };
+
+  // The stack container is pointer-events-none so empty space stays click-through;
+  // each card opts back in to receive hover/tap and keep its timer paused on hover.
   return (
     <div
       role={type === "error" ? "alert" : "status"}
       aria-live={type === "error" ? "assertive" : "polite"}
       aria-atomic="true"
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== "touch") setPaused(true);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== "touch") setPaused(false);
+      }}
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
-      className="flex items-center gap-3 p-4 rounded-xl shadow-lg animate-in fade-in slide-in-from-top-2 pointer-events-none"
+      className="pointer-events-auto animate-in fade-in slide-in-from-top-2 flex items-center gap-3 rounded-2xl py-3 pl-3.5 pr-1.5"
       style={{
         backgroundColor: "#FDFAF5",
-        border: "1px solid #E8E0D4",
+        border: `1px solid ${borderColor[type]}`,
+        boxShadow: "0 10px 28px rgba(26, 18, 8, 0.12), 0 2px 6px rgba(26, 18, 8, 0.06)",
         color: "#1A1208",
         fontFamily: "'DM Sans', sans-serif",
       }}
@@ -96,14 +109,14 @@ function ToastItem({
       <div className={`shrink-0 w-8 h-8 rounded-full ${iconBg[type]} flex items-center justify-center`}>
         {icons[type]}
       </div>
-      <p className="flex-1 text-sm font-medium">{message}</p>
+      <p className="flex-1 text-sm font-medium leading-snug">{message}</p>
       <button
         type="button"
         onClick={() => onDismiss(id)}
         aria-label="Dismiss notification"
-        className="shrink-0 -my-2 -mr-2 flex h-11 w-11 items-center justify-center rounded-lg pointer-events-auto text-[#1A1208]/40 hover:text-[#1A1208]"
+        className="shrink-0 flex h-11 w-11 items-center justify-center rounded-xl text-[#1A1208]/65 transition-colors hover:bg-[#F5EFE6] hover:text-[#1A1208] active:bg-[#EDE5D8]"
       >
-        <X size={16} />
+        <X size={16} strokeWidth={2.2} />
       </button>
     </div>
   );

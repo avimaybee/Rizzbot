@@ -54,6 +54,14 @@ function cleanJson(text: string): any {
   return cleanJsonObject(text);
 }
 
+// Passive learning must never overwrite style values the user already has saved;
+// model-parsed values only fill fields that are missing or blank.
+function existingStyleOrParsed(existingValue: unknown, parsedValue: unknown, fallback: string): string {
+  if (typeof existingValue === "string" && existingValue.trim()) return existingValue;
+  if (typeof parsedValue === "string" && parsedValue.trim()) return parsedValue.trim();
+  return fallback;
+}
+
 async function callVoiceModel(
   apiKey: string,
   uid: string,
@@ -200,20 +208,20 @@ export async function onRequest(context: any) {
 
     const shouldUpdateProfile = fresh.length >= 2 || (!existing?.cadence_notes && merged.length >= 3);
     const profile = {
-      emoji_usage: parsed.emoji_usage || existing?.emoji_usage || "minimal",
-      capitalization: parsed.capitalization || existing?.capitalization || "lowercase",
-      punctuation: parsed.punctuation || existing?.punctuation || "minimal",
-      average_length: parsed.averageLength || existing?.average_length || "short",
+      emoji_usage: existingStyleOrParsed(existing?.emoji_usage, parsed.emoji_usage, "minimal"),
+      capitalization: existingStyleOrParsed(existing?.capitalization, parsed.capitalization, "lowercase"),
+      punctuation: existingStyleOrParsed(existing?.punctuation, parsed.punctuation, "minimal"),
+      average_length: existingStyleOrParsed(existing?.average_length, parsed.averageLength, "short"),
       slang_level: existing?.slang_level || "casual",
       signature_patterns: existing?.signature_patterns || "[]",
-      preferred_tone: parsed.preferredTone || existing?.preferred_tone || "chill",
+      preferred_tone: existingStyleOrParsed(existing?.preferred_tone, parsed.preferredTone, "chill"),
       raw_samples: existing?.raw_samples || null,
       ai_summary: existing?.ai_summary || null,
       favorite_emojis: existing?.favorite_emojis || null,
       response_speed: existing?.response_speed || "normal",
       flirt_level: existing?.flirt_level || "subtle",
       humor_style: existing?.humor_style || "playful",
-      energy: parsed.energy || existing?.energy || "medium",
+      energy: existingStyleOrParsed(existing?.energy, parsed.energy, "medium"),
       learned_samples: JSON.stringify(merged),
       cadence_notes: typeof parsed.cadenceNotes === "string" && parsed.cadenceNotes.trim() ? parsed.cadenceNotes.trim() : (existing?.cadence_notes || ""),
       sample_count: merged.length,

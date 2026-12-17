@@ -105,7 +105,7 @@ function WellbeingDialog({
             fontSize: 11,
             letterSpacing: "0.15em",
             textTransform: "uppercase",
-            color: "rgba(26,18,8,0.45)",
+            color: "rgba(26,18,8,0.48)",
           }}
         >
           Wellbeing
@@ -128,7 +128,7 @@ function WellbeingDialog({
             marginTop: 12,
             fontFamily: "'DM Sans', sans-serif",
             fontSize: 14,
-            color: "rgba(26,18,8,0.6)",
+            color: "rgba(26,18,8,0.62)",
             lineHeight: 1.6,
           }}
         >
@@ -143,12 +143,13 @@ function WellbeingDialog({
               height: 48,
               borderRadius: 999,
               border: "none",
-              backgroundColor: "#C8522A",
+              backgroundColor: "#A8401C",
               color: "#FFFFFF",
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 14,
               fontWeight: 600,
               cursor: "pointer",
+              boxShadow: "0 4px 14px rgba(168, 64, 28, 0.2)",
             }}
           >
             I am good, continue
@@ -161,7 +162,7 @@ function WellbeingDialog({
               borderRadius: 999,
               border: "1px solid #E8E0D4",
               backgroundColor: "transparent",
-              color: "rgba(26,18,8,0.65)",
+              color: "rgba(26,18,8,0.7)",
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 14,
               fontWeight: 500,
@@ -253,7 +254,7 @@ function AppRouter() {
 
   return (
     <div className="app-shell">
-      <ErrorBoundary label="router">
+      <ErrorBoundary label="router" signedIn={Boolean(authUser)}>
         <RouterProvider key={authUser?.uid || "signed-out"} router={router} />
       </ErrorBoundary>
       <WellbeingModal />

@@ -49,7 +49,7 @@ const slides = [
     eyebrow: "MEMORY & STYLE",
     title: "Learns how you\nactually text",
     titleAccent: "actually text",
-    body: "Kai picks up your natural texting cadence from screenshots and remembers the backstory — with Incognito mode whenever you want zero trace.",
+    body: "Kai picks up your natural texting cadence from screenshots and remembers the backstory. Incognito chats aren't saved — your saved memory can still be used.",
     researchNote: "Editable & clearable anytime in Settings.",
     cta: "Let's go →",
   },
@@ -90,8 +90,13 @@ export function OnboardingScreen() {
 
   return (
     <div
-      className="relative min-h-screen flex flex-col"
-      style={{ backgroundColor: "#F5EFE6" }}
+      className="relative flex flex-col"
+      style={{
+        backgroundColor: "#F5EFE6",
+        minHeight: "100dvh",
+        paddingTop: "env(safe-area-inset-top, 0px)",
+        paddingBottom: "env(safe-area-inset-bottom, 0px)",
+      }}
     >
       <GrainOverlay />
 
@@ -125,7 +130,7 @@ export function OnboardingScreen() {
       </div>
 
       {/* Slide content */}
-      <div className="relative z-10 flex-1 flex flex-col items-center justify-center px-6 max-w-[430px] mx-auto w-full">
+      <div className="relative z-10 flex-1 flex flex-col items-center justify-center px-6 py-4 max-w-[430px] mx-auto w-full">
         <AnimatePresence mode="wait">
           <motion.div
             key={index}
@@ -193,31 +198,21 @@ export function OnboardingScreen() {
               {slide.body}
             </p>
 
-            {/* Good to know */}
+            {/* Quiet supporting note */}
             {slide.researchNote && (
-              <div
-                className="mt-5 px-4 py-3 rounded-2xl flex items-start gap-3 text-left"
+              <p
+                className="mt-3"
                 style={{
-                  backgroundColor: "rgba(200, 82, 42, 0.05)",
-                  border: "1px solid rgba(200, 82, 42, 0.1)",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 12.5,
+                  fontWeight: 400,
+                  color: "rgba(26, 18, 8, 0.55)",
+                  lineHeight: 1.5,
                   maxWidth: 300,
                 }}
               >
-                <div style={{ color: "#C8522A", marginTop: 2, flexShrink: 0 }}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
-                </div>
-                <p
-                  style={{
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 12,
-                    fontWeight: 500,
-                    color: "rgba(26,18,8,0.7)",
-                    lineHeight: 1.4,
-                  }}
-                >
-                  <span className="font-bold text-[#C8522A]">Good to know:</span> {slide.researchNote}
-                </p>
-              </div>
+                {slide.researchNote}
+              </p>
             )}
           </motion.div>
         </AnimatePresence>

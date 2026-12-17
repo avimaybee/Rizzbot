@@ -465,19 +465,73 @@ export async function saveTherapistSession(
   return res.json();
 }
 
+export interface TherapistSessionsPage {
+  sessions: TherapistSession[];
+  pagination: {
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+  };
+}
+
+const parseJsonField = (value: any, fallback: any) => {
+  if (typeof value !== 'string') return value ?? fallback;
+  try { return JSON.parse(value); } catch { return fallback; }
+};
+
+const normalizeTherapistSession = (s: any): TherapistSession => ({
+  ...s,
+  messages: parseJsonField(s.messages, []),
+  clinical_notes: parseJsonField(s.clinical_notes, {}),
+});
+
 /**
- * Get all therapist sessions for a user
+ * Get a page of legacy therapist sessions for a user.
  */
-export async function getTherapistSessions(firebaseUid: string): Promise<TherapistSession[]> {
-  const res = await authenticatedFetch(`/api/therapist_sessions?anon_id=${firebaseUid}`);
+export async function getTherapistSessionsPage(
+  firebaseUid: string,
+  limit = 20,
+  offset = 0
+): Promise<TherapistSessionsPage> {
+  const params = new URLSearchParams({
+    anon_id: firebaseUid,
+    limit: String(limit),
+    offset: String(offset),
+  });
+  const res = await authenticatedFetch(`/api/therapist_sessions?${params}`);
   if (!res.ok) throw new Error(`Failed to get therapist sessions: ${res.statusText}`);
   const data = await res.json();
+  const sessions = (data.sessions || []).map(normalizeTherapistSession);
+  const total = Number(data.pagination?.total) || 0;
+  return {
+    sessions,
+    pagination: {
+      total,
+      limit: Number(data.pagination?.limit) || limit,
+      offset: Number(data.pagination?.offset) || offset,
+      hasMore:
+        typeof data.pagination?.hasMore === 'boolean'
+          ? data.pagination.hasMore
+          : offset + sessions.length < total,
+    },
+  };
+}
 
-  return (data.sessions || []).map((s: any) => ({
-    ...s,
-    messages: typeof s.messages === 'string' ? JSON.parse(s.messages) : s.messages,
-    clinical_notes: typeof s.clinical_notes === 'string' ? JSON.parse(s.clinical_notes) : s.clinical_notes
-  }));
+/**
+ * Get all therapist sessions for a user by walking every page.
+ */
+export async function getTherapistSessions(firebaseUid: string): Promise<TherapistSession[]> {
+  const pageSize = 100;
+  const all: TherapistSession[] = [];
+  let offset = 0;
+  for (let page = 0; page < 100; page++) {
+    const { sessions, pagination } = await getTherapistSessionsPage(firebaseUid, pageSize, offset);
+    all.push(...sessions);
+    if (!pagination.hasMore || sessions.length === 0) break;
+    offset += sessions.length;
+  }
+  return all;
 }
 
 /**

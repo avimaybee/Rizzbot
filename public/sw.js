@@ -1,6 +1,10 @@
 /* Rizzbot service worker — build-time precache with network-first navigation.
  * API calls are never intercepted or cached (they carry auth tokens).
  * PRECACHE_URLS and CACHE_NAME are injected by vite.config.ts at build time.
+ *
+ * The new worker deliberately does NOT call skipWaiting(): it waits for open
+ * tabs to close before activating and pruning the previous cache, so tabs
+ * still running the old shell can lazy-load their old hashed chunks.
  */
 const PRECACHE_URLS = /* @precache */ ["/index.html"];
 const CACHE_NAME = /* @version */ "rizzbot-dev";
@@ -12,7 +16,6 @@ self.addEventListener("install", (event) => {
       .then((cache) =>
         cache.addAll(PRECACHE_URLS.map((url) => new Request(url, { cache: "reload" })))
       )
-      .then(() => self.skipWaiting())
   );
 });
 

@@ -1,6 +1,3 @@
-/* ── Fonts ── */
-@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,700;0,800;1,400;1,700;1,800&family=DM+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500&display=swap');
-
 /* ── Tailwind v4 ── */
 @import 'tailwindcss' source(none);
 @source './app/**/*.{js,ts,jsx,tsx}';
@@ -20,12 +17,12 @@
   --card-foreground: #1A1208;
   --popover: #FFFFFF;
   --popover-foreground: #1A1208;
-  --primary: #C8522A;
+  --primary: #A8401C; /* filled actions use deep terracotta; #C8522A stays the brand accent */
   --primary-foreground: #FFFFFF;
   --secondary: #F5E8E0;
   --secondary-foreground: #C8522A;
   --muted: #E8E0D4;
-  --muted-foreground: rgba(26, 18, 8, 0.55);
+  --muted-foreground: rgba(26, 18, 8, 0.62);
   --accent: #F5E8E0;
   --accent-foreground: #C8522A;
   --destructive: #d4183d;
@@ -100,8 +97,8 @@
   --color-elevated: #FFFFFF;
   --color-divider: #E8E0D4;
   --color-ink: #1A1208;
-  --color-ink-secondary: rgba(26, 18, 8, 0.55);
-  --color-ink-tertiary: rgba(26, 18, 8, 0.35);
+  --color-ink-secondary: rgba(26, 18, 8, 0.62);
+  --color-ink-tertiary: rgba(26, 18, 8, 0.48);
   --color-terracotta: #C8522A;
   --color-terracotta-hover: #A8401C;
   --color-terracotta-tint: #F5E8E0;
@@ -115,7 +112,7 @@
   --font-data: 'JetBrains Mono', monospace;
 }
 
-/* ── Scrollbar hiding ── */
+/* Opt-in scrollbar hiding for horizontal rails; regular scroll areas keep native scrollbars. */
 @utility scrollbar-hide {
   -ms-overflow-style: none;
   scrollbar-width: none;
@@ -124,7 +121,7 @@
   }
 }
 
-* {
+@utility no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
   &::-webkit-scrollbar {
@@ -194,6 +191,17 @@
     font-size: var(--text-base);
     font-weight: var(--font-weight-normal);
     line-height: 1.5;
+  }
+
+  ::placeholder {
+    color: rgba(26, 18, 8, 0.62);
+    opacity: 1;
+  }
+
+  /* Keyboard-only focus ring for interactive controls; inputs keep their own field styling. */
+  :where(a, button, [role="button"], summary, [tabindex]):focus-visible {
+    outline: 2px solid rgba(200, 82, 42, 0.6);
+    outline-offset: 2px;
   }
 }
 

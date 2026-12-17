@@ -42,8 +42,8 @@ const DEFAULT_APP_SETTINGS: AppSettingsWire = {
   threadCount: 0,
 };
 
-const SETTINGS_LOAD_ERROR_COPY = "Couldn't load settings — showing defaults";
-const SETTINGS_REFRESH_ERROR_COPY = "Couldn't refresh settings. Try again.";
+const SETTINGS_LOAD_ERROR_COPY = "Couldn’t load settings. Try again.";
+const SETTINGS_REFRESH_ERROR_COPY = "Couldn’t refresh settings. Try again.";
 
 interface AppContextValue {
   authUser: AuthUser | null;
@@ -55,6 +55,9 @@ interface AppContextValue {
   settingsLoaded: boolean;
   settingsLoadError: string | null;
   refreshAppSettings: () => Promise<boolean>;
+  updateSettingsCounts: (
+    patch: Partial<Pick<AppSettingsWire, "memoryCount" | "memoryCap" | "threadCount">>
+  ) => void;
   saveAppSettings: (
     patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
   ) => Promise<boolean>;
@@ -274,9 +277,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [syncHapticsCache]);
 
   const fetchAndApplySettings = useCallback(async (uid: string, epoch: number): Promise<boolean> => {
+    const saveRevision = settingsSaveRevision.current;
     try {
       const next = await getAppSettings();
       if (settingsEpochRef.current !== epoch || getCurrentUser()?.uid !== uid) return false;
+      // A save started while this GET was in flight owns the state (its PUT response
+      // carries fresh settings and counts), so don't let the stale GET overwrite it.
+      if (settingsSaveRevision.current !== saveRevision) return true;
       applyServerSettings(next);
       settingsLoadedRef.current = true;
       setSettingsLoaded(true);
@@ -285,6 +292,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       return true;
     } catch {
       if (settingsEpochRef.current !== epoch || getCurrentUser()?.uid !== uid) return false;
+      // A newer save handles its own error/rollback path; suppress this stale failure.
+      if (settingsSaveRevision.current !== saveRevision) return true;
       if (!settingsLoadedRef.current) {
         setSettingsLoadError(SETTINGS_LOAD_ERROR_COPY);
       } else {
@@ -499,6 +508,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return fetchAndApplySettings(authUser.uid, settingsEpochRef.current);
   }, [authUser, fetchAndApplySettings]);
 
+  /** Keep count-based UI (Settings badge, destructive-row enablement) in sync after local/server mutations. */
+  const updateSettingsCounts = useCallback(
+    (patch: Partial<Pick<AppSettingsWire, "memoryCount" | "memoryCap" | "threadCount">>) => {
+      if (!activeUidRef.current || getCurrentUser()?.uid !== activeUidRef.current) return;
+      const next = { ...appSettingsRef.current, ...patch };
+      appSettingsRef.current = next;
+      confirmedSettingsRef.current = { ...confirmedSettingsRef.current, ...patch };
+      setAppSettings(next);
+    },
+    []
+  );
+
   const saveAppSettings = useCallback(
     async (
       patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
@@ -565,6 +586,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       settingsLoaded,
       settingsLoadError,
       refreshAppSettings,
+      updateSettingsCounts,
       saveAppSettings,
       saveUserProfile,
       applyLearnedProfile,
@@ -585,6 +607,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       settingsLoaded,
       settingsLoadError,
       refreshAppSettings,
+      updateSettingsCounts,
       saveAppSettings,
       saveUserProfile,
       applyLearnedProfile,

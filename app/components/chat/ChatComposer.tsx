@@ -52,6 +52,20 @@ function isLikelyImageFile(file: File): boolean {
   return IMAGE_EXT_RE.test(file.name);
 }
 
+function micStartErrorMessage(err: unknown): string {
+  const name = err && typeof err === "object" ? (err as { name?: string }).name : undefined;
+  if (name === "NotAllowedError" || name === "SecurityError") return "Mic blocked. Allow microphone in browser settings, then try again.";
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") return "No microphone found. Connect one and try again.";
+  if (name === "NotReadableError" || name === "TrackStartError") return "Microphone is busy in another app. Close it and try again.";
+  if (name === "NotSupportedError") return "Voice input is not supported in this browser.";
+  return "Could not access microphone. Check permissions and try again.";
+}
+
+function formatVoiceTime(totalSeconds: number): string {
+  const safe = Math.max(0, totalSeconds);
+  return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, "0")}`;
+}
+
 export function ChatComposer(props: ChatComposerProps) {
   const { draft, onDraftChange, attachments, onAttachmentsChange, sending, preparing, onSend } = props;
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -98,6 +112,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending && !preparing && !optimizing && !recording && !transcribing && !capturedBlob;
   const showCount = draft.length >= 10_500;
   const showVoiceBar = recording || transcribing || requestingMic || Boolean(capturedBlob);
+  const nearVoiceLimit = recording && recordingTime >= MAX_VOICE_SEC - 20;
+  const voiceRemainingLabel = formatVoiceTime(MAX_VOICE_SEC - Math.min(recordingTime, MAX_VOICE_SEC));
 
   const updateDraft = (value: string) => {
     const withinLimit = value.length <= MAX_CHARS;
@@ -335,6 +351,11 @@ export function ChatComposer(props: ChatComposerProps) {
     autoStopTriggeredRef.current = false;
     haptics.light();
     try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        const unsupported = new Error("Voice input is not supported in this browser.");
+        unsupported.name = "NotSupportedError";
+        throw unsupported;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!mountedRef.current || cancelledRef.current) { stream.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = stream;
@@ -425,9 +446,9 @@ export function ChatComposer(props: ChatComposerProps) {
         };
         rafRef.current = requestAnimationFrame(tick);
       } catch { /* visual level optional */ }
-    } catch {
+    } catch (err) {
       cleanupAudioHardware();
-      if (!cancelledRef.current) setVoiceError("Microphone access is off. You can still type.");
+      if (!cancelledRef.current) setVoiceError(micStartErrorMessage(err));
     } finally {
       startingRecordingRef.current = false;
       if (mountedRef.current) setRequestingMic(false);
@@ -526,7 +547,7 @@ export function ChatComposer(props: ChatComposerProps) {
             style={{ overflow: "hidden" }}
             className="mb-1.5"
           >
-          <div className="flex items-center justify-between px-0.5 mb-1.5">
+          <div className="flex items-center justify-between gap-2 px-0.5 mb-1.5">
             <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.55)" }}>
               {attachments.length} / {MAX_QUICK_SCREENSHOTS} image{attachments.length > 1 ? "s" : ""} attached
             </span>
@@ -534,8 +555,8 @@ export function ChatComposer(props: ChatComposerProps) {
               <button
                 type="button"
                 onClick={() => onAttachmentsChange([])}
-                className="cursor-pointer hover:text-[#1A1208] transition-colors"
-                style={{ background: "none", border: "none", padding: 0, fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.48)" }}
+                className="cursor-pointer shrink-0 inline-flex items-center rounded-full transition-colors hover:bg-[#EFE6DA]"
+                style={{ height: 26, padding: "0 10px", border: "none", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.68)" }}
               >
                 Clear all
               </button>
@@ -591,22 +612,28 @@ export function ChatComposer(props: ChatComposerProps) {
       </AnimatePresence>
       {props.skippedNote && (
         <div role="status" className="flex items-center justify-between gap-2 mb-1.5 px-1">
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", margin: 0 }}>{props.skippedNote}</p>
-          <button type="button" onClick={() => props.onSkippedNoteChange(null)} className="cursor-pointer shrink-0" style={{ background: "none", border: "none", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.5)" }}>Dismiss</button>
+          <p style={{ flex: 1, minWidth: 0, fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "#A8401C", margin: 0, overflowWrap: "anywhere" }}>{props.skippedNote}</p>
+          <button
+            type="button"
+            onClick={() => props.onSkippedNoteChange(null)}
+            className="cursor-pointer shrink-0 inline-flex items-center rounded-full transition-colors hover:bg-[#EFE6DA]"
+            style={{ height: 26, padding: "0 10px", border: "none", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "rgba(26,18,8,0.68)" }}
+          >
+            Dismiss
+          </button>
         </div>
       )}
       <div
         onClick={(e) => {
-          const tag = (e.target as HTMLElement)?.tagName;
-          if (tag !== "BUTTON" && tag !== "INPUT" && tag !== "TEXTAREA") {
-            props.textareaRef.current?.focus();
-          }
+          const target = e.target instanceof Element ? e.target : null;
+          if (target?.closest("button, input, textarea, select, a, label, [role='button'], [contenteditable='true']")) return;
+          props.textareaRef.current?.focus();
         }}
         className="transition-colors duration-150 border border-[#E4D9CB] focus-within:border-[#C8522A]/45"
         style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: "6px 8px" }}
       >
         <AnimatePresence initial={false}>
-          {props.refineLabel && !props.quoteReply && (
+          {props.refineLabel && (
             <motion.div
               key="refine-strip"
               initial={{ opacity: 0, height: 0, marginBottom: 0 }}
@@ -692,40 +719,40 @@ export function ChatComposer(props: ChatComposerProps) {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
               transition={{ duration: 0.14 }}
-              className="flex items-center gap-2.5 px-1"
+              className="@container flex items-center gap-2 @max-[300px]:gap-1.5 px-1"
             >
             <span className="sr-only" role="status" aria-live="polite">
               {transcribing ? "Transcribing audio" : requestingMic ? "Starting microphone" : recording ? "Recording audio" : "Audio clip ready"}
             </span>
             {transcribing ? (
-              <div className="flex items-center gap-2 flex-1">
+              <div className="flex items-center gap-2 flex-1 min-w-0">
                 <span className="w-4 h-4 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.65)" }}>
+                <span className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.65)" }}>
                   Transcribing audio…
                 </span>
               </div>
             ) : requestingMic ? (
-              <div className="flex items-center gap-2 flex-1">
+              <div className="flex items-center gap-2 flex-1 min-w-0">
                 <span className="w-4 h-4 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
-                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.65)" }}>
+                <span className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.65)" }}>
                   Starting microphone…
                 </span>
               </div>
             ) : recording ? (
-              <div className="flex items-center gap-2.5 flex-1 min-w-0">
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
+              <div className="flex items-center gap-2 @max-[300px]:gap-1.5 flex-1 min-w-0">
+                <span className={nearVoiceLimit ? "relative hidden @[300px]:flex h-2.5 w-2.5 shrink-0" : "relative flex h-2.5 w-2.5 shrink-0"}>
                   <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#C8522A] opacity-75" />
                   <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#C8522A]" />
                 </span>
-                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 13, fontWeight: 600, color: recordingTime >= MAX_VOICE_SEC - 20 ? "#C8522A" : "#1A1208" }}>
-                  {`${Math.floor(recordingTime / 60)}:${String(recordingTime % 60).padStart(2, "0")}`}
+                <span className="shrink-0 tabular-nums" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 13, fontWeight: 600, color: nearVoiceLimit ? "#C8522A" : "#1A1208" }}>
+                  {formatVoiceTime(recordingTime)}
                 </span>
-                {recordingTime >= MAX_VOICE_SEC - 20 && (
-                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#C8522A" }}>
-                    · max 5:00
+                {nearVoiceLimit && (
+                  <span className="shrink-0 whitespace-nowrap" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#C8522A" }}>
+                    {voiceRemainingLabel} left
                   </span>
                 )}
-                <div className="flex items-center gap-0.5 h-5" aria-hidden="true">
+                <div className={`${nearVoiceLimit ? "hidden @[325px]:flex" : "hidden @[290px]:flex"} items-center gap-0.5 h-5 shrink-0`} aria-hidden="true">
                   {[0.45, 0.8, 1, 0.7, 0.5].map((m, idx) => (
                     <span
                       key={idx}
@@ -742,16 +769,21 @@ export function ChatComposer(props: ChatComposerProps) {
                 </div>
               </div>
             ) : (
-              <span className="flex-1 truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.7)" }}>
-                Audio clip ready
-              </span>
+              <>
+                <span className="hidden flex-1 truncate @max-[300px]:inline" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.7)" }}>
+                  Clip ready
+                </span>
+                <span className="flex-1 truncate @max-[300px]:hidden" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.7)" }}>
+                  Audio clip ready
+                </span>
+              </>
             )}
-            <button type="button" onClick={cancelRecording} className="cursor-pointer transition-colors hover:bg-[#F5EFE6]" style={{ height: 44, padding: "0 13px", borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
+            <button type="button" onClick={cancelRecording} className="cursor-pointer shrink-0 transition-colors hover:bg-[#F5EFE6] px-3 @max-[300px]:px-2.5" style={{ height: 44, borderRadius: 12, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)" }}>
               {transcribing || requestingMic ? "Cancel" : "Discard"}
             </button>
             {!transcribing && !requestingMic && (
-              <button type="button" onClick={transcribeRecording} className="cursor-pointer flex items-center gap-1.5 transition-transform active:scale-95" style={{ height: 44, padding: "0 15px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>
-                {recording && <Square size={11} fill="#fff" />}
+              <button type="button" onClick={transcribeRecording} className="cursor-pointer shrink-0 flex items-center gap-1.5 px-3 @max-[300px]:px-2.5 transition-transform active:scale-95" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600 }}>
+                {recording && <Square size={11} fill="#fff" className="hidden @[300px]:block" />}
                 Transcribe
               </button>
             )}
@@ -842,7 +874,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 }}
                 placeholder={attachments.length > 0 ? "Add context or ask what to reply…" : "Message Kai…"}
                 rows={1}
-                className="border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0"
+                className="border-0 outline-none ring-0 focus:outline-none focus:ring-0 focus-visible:outline-none focus-visible:ring-0 placeholder:text-[#7D6F61]"
                 style={{ flex: 1, minWidth: 0, resize: "none", overflowY: "auto", background: "transparent", border: "none", outline: "none", boxShadow: "none", padding: "10px 6px", fontFamily: "'DM Sans', sans-serif", fontSize: 16, color: "#1A1208", minHeight: 44, maxHeight: 160, lineHeight: "24px" }}
               />
               {sending && props.onStop ? (
@@ -880,14 +912,25 @@ export function ChatComposer(props: ChatComposerProps) {
         {optimizing && (
           <div role="status" className="flex items-center gap-2 px-1.5 pt-1.5">
             <span className="w-3.5 h-3.5 rounded-full animate-spin shrink-0" style={{ border: "2px solid rgba(200,82,42,0.2)", borderTopColor: "#C8522A" }} />
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.6)" }}>Optimizing images…</span>
+            <span className="min-w-0" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "rgba(26,18,8,0.62)" }}>Optimizing images…</span>
           </div>
         )}
-        {textError && <p role="alert" className="text-sm text-[#A8401C] px-1.5 pt-1">Keep your message to 12,000 characters.</p>}
+        {textError && (
+          <p role="alert" className="px-1.5 pt-1.5" style={{ margin: 0, fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 500, lineHeight: 1.4, color: "#A8401C" }}>
+            Keep your message to 12,000 characters.
+          </p>
+        )}
         {voiceError && (
           <div role="alert" className="flex items-center justify-between gap-2 px-1.5 pt-1.5">
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", fontWeight: 500 }}>{voiceError}</span>
-            <button type="button" onClick={() => { setVoiceError(null); setCapturedBlob(null); }} className="cursor-pointer shrink-0" style={{ background: "none", border: "none", fontSize: 12, color: "rgba(26,18,8,0.5)", fontWeight: 600 }}>Dismiss</button>
+            <span className="min-w-0 flex-1" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "#A8401C", fontWeight: 500, overflowWrap: "anywhere" }}>{voiceError}</span>
+            <button
+              type="button"
+              onClick={() => setVoiceError(null)}
+              className="cursor-pointer shrink-0 inline-flex items-center rounded-full transition-colors hover:bg-[#EFE6DA]"
+              style={{ height: 28, padding: "0 11px", border: "none", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.68)", fontWeight: 600 }}
+            >
+              Dismiss
+            </button>
           </div>
         )}
       </div>

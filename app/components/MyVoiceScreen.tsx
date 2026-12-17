@@ -1,7 +1,9 @@
 import { optimizeImageFile } from "../utils/imageOptimize";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useLocation, useNavigate } from "react-router";
 import {
+  ChevronLeft,
+  ChevronRight,
   Image as ImageIcon,
   Loader2,
   MessageCircle,
@@ -10,7 +12,6 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
-  ChevronLeft,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { GrainOverlay } from "./GrainOverlay";
@@ -62,6 +63,9 @@ const questions: QuizQuestion[] = [
     options: ["Let it fade", "Talk later message", "Stop replying", "Send clear wrap-up"],
   },
 ];
+
+const SAMPLE_SLOTS = 6;
+const MAX_SCREENSHOTS = 5;
 
 const normalizePreferredTone = (tone: unknown): UserStyleProfile["preferredTone"] => {
   switch (tone) {
@@ -169,13 +173,75 @@ const profileKey = (profile: UserStyleProfile): string =>
     sampleCount: profile.sampleCount ?? 0,
   });
 
+const padSampleSeed = (rawSamples?: string[]): string[] => {
+  const seed = (rawSamples || []).slice(0, SAMPLE_SLOTS);
+  while (seed.length < SAMPLE_SLOTS) seed.push("");
+  return seed;
+};
+
+const sampleTextsMatchSeed = (sampleTexts: string[], seed: string[]): boolean => {
+  const seedTrimmed = padSampleSeed(seed).map((text) => text.trim());
+  return sampleTexts.length === seedTrimmed.length && sampleTexts.every((text, index) => text.trim() === seedTrimmed[index]);
+};
+
+// Merge edited manual samples into the saved rawSamples list: edited slots replace the
+// first six saved samples (deduped, order kept); untouched slots keep rawSamples as-is,
+// and samples beyond the editable slots are preserved.
+const mergeSampleTexts = (baseRawSamples: string[] | undefined, sampleTexts: string[], seed: string[]): string[] => {
+  const base = baseRawSamples || [];
+  if (sampleTextsMatchSeed(sampleTexts, seed)) return base;
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: string) => {
+    const trimmed = value.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) return;
+    seen.add(key);
+    merged.push(trimmed);
+  };
+  sampleTexts.slice(0, SAMPLE_SLOTS).forEach(push);
+  base.slice(SAMPLE_SLOTS).forEach(push);
+  return merged;
+};
+
+const getFreshSamples = (samples: string[], seed: string[]): string[] =>
+  samples
+    .slice(0, SAMPLE_SLOTS)
+    .map((text, i) => ({ text: text.trim(), seeded: (seed[i] || "").trim() }))
+    .filter(({ text, seeded }) => text && text !== seeded)
+    .map(({ text }) => text);
+
 const toDataUrl = async (file: File): Promise<string> => (await optimizeImageFile(file)).preview;
+
+const cardStyle: CSSProperties = {
+  backgroundColor: "#FDFAF5",
+  borderRadius: 16,
+  border: "1px solid rgba(26,18,8,0.09)",
+  padding: 14,
+};
+
+const cardTitleStyle: CSSProperties = {
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 13,
+  fontWeight: 600,
+  color: "#1A1208",
+};
+
+const cardSubStyle: CSSProperties = {
+  fontFamily: "'DM Sans', sans-serif",
+  fontSize: 12,
+  lineHeight: 1.45,
+  color: "rgba(26,18,8,0.52)",
+};
+
+const selectClassName =
+  "h-11 w-full min-w-0 rounded-xl border border-[#E8E0D4] bg-white px-2.5 text-[13px] text-[#1A1208] outline-none transition-all duration-200 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15";
 
 export function MyVoiceScreen() {
   const navigate = useNavigate();
   const location = useLocation();
   const { toast } = useToast();
-  const { userProfile, saveUserProfile } = useAppContext();
+  const { userProfile, saveUserProfile, appSettings } = useAppContext();
   const normalizedUserProfile = useMemo(
     () => (userProfile ? { ...userProfile, preferredTone: normalizePreferredTone(userProfile.preferredTone) } : null),
     [userProfile]
@@ -183,30 +249,30 @@ export function MyVoiceScreen() {
 
   const draftEditedRef = useRef(false);
   const samplesEditedRef = useRef(false);
-  const initialSampleSeedRef = useRef<string[]>((normalizedUserProfile?.rawSamples || []).slice(0, 6));
+  const initialSampleSeedRef = useRef<string[]>(padSampleSeed(normalizedUserProfile?.rawSamples));
   const analysisAbortRef = useRef<AbortController | null>(null);
   const quizReturnRef = useRef<"intro" | "result">("intro");
+  const shotsProcessingRef = useRef(false);
 
   const [mode, setMode] = useState<"intro" | "quiz" | "result">(() => (normalizedUserProfile ? "result" : "intro"));
   const [currentQ, setCurrentQ] = useState(0);
   const [selectedOption, setSelectedOption] = useState<number | null>(null);
   const [answers, setAnswers] = useState<number[]>([]);
+  const [dictatedAnswers, setDictatedAnswers] = useState<string[]>(() => Array(questions.length).fill(""));
   const [profileDraft, setProfileDraft] = useState<UserStyleProfile>(() => normalizedUserProfile || defaultProfile);
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(() =>
     normalizedUserProfile ? profileKey(normalizedUserProfile) : null
   );
   const [analysisResult, setAnalysisResult] = useState<StyleExtractionResponse | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
-  const [sampleTexts, setSampleTexts] = useState<string[]>(() => {
-    const seed = [...initialSampleSeedRef.current];
-    while (seed.length < 6) seed.push("");
-    return seed;
-  });
+  const [sampleTexts, setSampleTexts] = useState<string[]>(() => [...initialSampleSeedRef.current]);
   const [screenshots, setScreenshots] = useState<string[]>([]);
+  const [analyzedShots, setAnalyzedShots] = useState<string[]>([]);
+  const [processingShots, setProcessingShots] = useState(false);
+  const [previewShot, setPreviewShot] = useState<number | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [dictating, setDictating] = useState(false);
-  const [dictatedText, setDictatedText] = useState("");
   const [showLearnedSamples, setShowLearnedSamples] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
@@ -223,15 +289,28 @@ export function MyVoiceScreen() {
   }, []);
 
   useEffect(() => {
+    if (previewShot === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPreviewShot(null);
+      } else if (event.key === "ArrowRight") {
+        setPreviewShot((cur) => (cur === null ? cur : cur < screenshots.length - 1 ? cur + 1 : cur));
+      } else if (event.key === "ArrowLeft") {
+        setPreviewShot((cur) => (cur === null ? cur : cur > 0 ? cur - 1 : cur));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewShot, screenshots.length]);
+
+  useEffect(() => {
     if (!normalizedUserProfile) return;
     if (!draftEditedRef.current) setProfileDraft(normalizedUserProfile);
     setSavedSnapshot((prev) => (prev === null ? profileKey(normalizedUserProfile) : prev));
     if (!samplesEditedRef.current) {
-      const seed = (normalizedUserProfile.rawSamples || []).slice(0, 6);
+      const seed = padSampleSeed(normalizedUserProfile.rawSamples);
       initialSampleSeedRef.current = seed;
-      const nextSamples = [...seed];
-      while (nextSamples.length < 6) nextSamples.push("");
-      setSampleTexts(nextSamples);
+      setSampleTexts([...seed]);
     }
     setMode((prev) => (prev === "intro" ? "result" : prev));
   }, [normalizedUserProfile]);
@@ -240,6 +319,7 @@ export function MyVoiceScreen() {
   const Icon = question.icon;
   const totalQuestions = questions.length;
   const isLast = currentQ === totalQuestions - 1;
+  const dictatedText = dictatedAnswers[currentQ] || "";
   const hasAnswer = selectedOption !== null || dictatedText.trim().length > 0;
 
   const computedProfile = useMemo(() => {
@@ -247,14 +327,20 @@ export function MyVoiceScreen() {
     return normalizedUserProfile || defaultProfile;
   }, [mode, profileDraft, normalizedUserProfile]);
 
-  const isDirty = mode === "result" && (savedSnapshot === null || profileKey(profileDraft) !== savedSnapshot);
+  const profileDirty = mode === "result" && (savedSnapshot === null || profileKey(profileDraft) !== savedSnapshot);
+  const samplesDirty = mode === "result" && !sampleTextsMatchSeed(sampleTexts, initialSampleSeedRef.current);
+  const analyzedShotSet = useMemo(() => new Set(analyzedShots), [analyzedShots]);
+  const pendingScreenshots = screenshots.filter((shot) => !analyzedShotSet.has(shot));
+  const hasPendingScreenshots = pendingScreenshots.length > 0;
+  const hasUnsavedEdits = profileDirty || samplesDirty;
+  const hasUnsavedWork = hasUnsavedEdits || hasPendingScreenshots;
 
   const goBack = () => {
     if (location.key !== "default") navigate(-1);
     else navigate("/settings");
   };
 
-  const buildQuizProfile = (nextAnswers: number[], samples: string[]): UserStyleProfile => {
+  const buildQuizProfile = (nextAnswers: number[]): UserStyleProfile => {
     const mapped = profileFromAnswers(nextAnswers);
     const base = normalizedUserProfile || defaultProfile;
     const answered = (index: number) => typeof nextAnswers[index] === "number";
@@ -271,7 +357,7 @@ export function MyVoiceScreen() {
       learnedSamples: base.learnedSamples,
       cadenceNotes: base.cadenceNotes,
       sampleCount: base.sampleCount,
-      rawSamples: samplesEditedRef.current ? samples.filter((sample) => sample.trim()) : base.rawSamples || [],
+      rawSamples: mergeSampleTexts(base.rawSamples, sampleTexts, initialSampleSeedRef.current),
     };
   };
 
@@ -281,7 +367,7 @@ export function MyVoiceScreen() {
     setCurrentQ(0);
     setSelectedOption(null);
     setAnswers([]);
-    setDictatedText("");
+    setDictatedAnswers(Array(questions.length).fill(""));
     setDictating(false);
     setAnalysisResult(null);
     setAnalysisError(null);
@@ -289,7 +375,7 @@ export function MyVoiceScreen() {
   };
 
   const requestRetake = () => {
-    if (isDirty) {
+    if (profileDirty) {
       setConfirmState({
         title: "Retake quiz?",
         message: "Your unsaved changes to My Voice will be lost.",
@@ -305,10 +391,15 @@ export function MyVoiceScreen() {
   };
 
   const requestBack = () => {
-    if (isDirty) {
+    if (hasUnsavedWork) {
       setConfirmState({
         title: "Leave without saving?",
-        message: "Your edits to My Voice will be discarded.",
+        message:
+          hasUnsavedEdits && hasPendingScreenshots
+            ? "Your unsaved edits and uploaded screenshots will be discarded."
+            : hasUnsavedEdits
+              ? "Your edits to My Voice will be discarded."
+              : "Your uploaded screenshots haven’t been analyzed and will be discarded.",
         confirmLabel: "Discard & leave",
         onConfirm: () => {
           setConfirmState(null);
@@ -325,17 +416,11 @@ export function MyVoiceScreen() {
     if (selectedOption === null && !trimmedDictation) return;
     const nextAnswers = [...answers];
     if (selectedOption !== null) nextAnswers[currentQ] = selectedOption;
-    const nextSamples = [...sampleTexts];
-    if (trimmedDictation) {
-      nextSamples[currentQ] = trimmedDictation;
-      samplesEditedRef.current = true;
-    }
+    else delete nextAnswers[currentQ];
     setAnswers(nextAnswers);
-    if (trimmedDictation) setSampleTexts(nextSamples);
-    setDictatedText("");
     setDictating(false);
     if (isLast) {
-      setProfileDraft(buildQuizProfile(nextAnswers, nextSamples));
+      setProfileDraft(buildQuizProfile(nextAnswers));
       draftEditedRef.current = true;
       setAnalysisResult(null);
       setAnalysisError(null);
@@ -351,7 +436,6 @@ export function MyVoiceScreen() {
       const prevQ = currentQ - 1;
       setCurrentQ(prevQ);
       setSelectedOption(answers[prevQ] ?? null);
-      setDictatedText("");
       setDictating(false);
       return;
     }
@@ -363,10 +447,10 @@ export function MyVoiceScreen() {
         setConfirmState(null);
         analysisAbortRef.current?.abort(new Error("Analysis canceled."));
         setDictating(false);
-        setDictatedText("");
         setCurrentQ(0);
         setSelectedOption(null);
         setAnswers([]);
+        setDictatedAnswers(Array(questions.length).fill(""));
         setMode(quizReturnRef.current);
       },
     });
@@ -374,60 +458,76 @@ export function MyVoiceScreen() {
 
   const handleFileUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    const remaining = Math.max(0, 5 - screenshots.length);
+    if (shotsProcessingRef.current) return;
+    const allFiles = Array.from(files);
+    const remaining = Math.max(0, MAX_SCREENSHOTS - screenshots.length);
     if (remaining === 0) {
       toast("Maximum 5 screenshots reached", "info");
       return;
     }
-    const allFiles = Array.from(files);
     const selected = allFiles.slice(0, remaining);
+    const extra = allFiles.length - selected.length;
+    shotsProcessingRef.current = true;
+    setProcessingShots(true);
     try {
-      const encoded = await Promise.all(selected.map((file) => toDataUrl(file)));
-      setScreenshots((prev) => [...prev, ...encoded].slice(0, 5));
-      const added = encoded.length;
-      const label = `screenshot${added === 1 ? "" : "s"}`;
-      if (allFiles.length > remaining) {
-        toast(`Added ${added} of ${allFiles.length} ${label} (max 5)`, "success");
-      } else {
-        toast(`Added ${added} ${label} (max 5)`, "success");
+      const results = await Promise.allSettled(selected.map((file) => toDataUrl(file)));
+      const encoded = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+      const failed = results.length - encoded.length;
+      if (encoded.length > 0) {
+        setScreenshots((prev) => [...prev, ...encoded].slice(0, MAX_SCREENSHOTS));
       }
+      if (encoded.length === 0) {
+        toast(
+          selected.length === 1
+            ? "Couldn’t process that screenshot. Try another image."
+            : "Couldn’t process those screenshots. Try different images.",
+          "error"
+        );
+        return;
+      }
+      const added = encoded.length;
+      const notes: string[] = [];
+      if (failed > 0) notes.push(`${failed} failed`);
+      if (extra > 0) notes.push("max 5");
+      toast(
+        `Added ${added} screenshot${added === 1 ? "" : "s"}${notes.length ? ` · ${notes.join(" · ")}` : ""}`,
+        failed > 0 ? "info" : "success"
+      );
     } catch {
       toast("Could not process screenshot", "error");
+    } finally {
+      shotsProcessingRef.current = false;
+      setProcessingShots(false);
     }
   };
 
+  const removeScreenshot = (index: number) => {
+    setScreenshots((prev) => prev.filter((_, i) => i !== index));
+    setPreviewShot((cur) => {
+      if (cur === null) return null;
+      if (cur === index) return null;
+      if (cur > index) return cur - 1;
+      return cur;
+    });
+  };
+
+  const freshQuizSamples = getFreshSamples(sampleTexts, initialSampleSeedRef.current);
+  const dictatedQuizSamples = dictatedAnswers.map((text) => text.trim()).filter(Boolean);
+  const canAnalyzeInQuiz = screenshots.length > 0 || freshQuizSamples.length > 0 || dictatedQuizSamples.length > 0;
   const canAnalyze =
-    sampleTexts.some((t) => t.trim()) ||
-    screenshots.length > 0 ||
-    dictatedText.trim().length > 0;
-
-  const getFreshQuizSamples = (nextSamples: string[]): string[] =>
-    nextSamples
-      .map((text, i) => ({ text: text.trim(), seeded: (initialSampleSeedRef.current[i] || "").trim() }))
-      .filter(({ text, seeded }) => text && text !== seeded)
-      .map(({ text }) => text);
-
-  const quizSamplesWithDictation = [...sampleTexts];
-  if (dictatedText.trim()) quizSamplesWithDictation[currentQ] = dictatedText.trim();
-  const canAnalyzeInQuiz = screenshots.length > 0 || getFreshQuizSamples(quizSamplesWithDictation).length > 0;
+    mode === "quiz"
+      ? canAnalyzeInQuiz
+      : screenshots.length > 0 || sampleTexts.some((text) => text.trim().length > 0);
 
   const analyzeWithAI = async () => {
     if (isAnalyzing) return;
-    const trimmedDictation = dictatedText.trim();
-    const nextSamples = [...sampleTexts];
-    if (trimmedDictation) {
-      nextSamples[currentQ] = trimmedDictation;
-      setSampleTexts(nextSamples);
-      samplesEditedRef.current = true;
-    }
-    setDictatedText("");
-    setDictating(false);
     const inQuiz = mode === "quiz";
     const cleanSamples = inQuiz
-      ? getFreshQuizSamples(nextSamples)
-      : nextSamples.map((t) => t.trim()).filter(Boolean);
+      ? [...new Set([...freshQuizSamples, ...dictatedQuizSamples])]
+      : [...new Set(sampleTexts.map((text) => text.trim()).filter(Boolean))];
+    setDictating(false);
     if (cleanSamples.length === 0 && screenshots.length === 0) {
-      if (inQuiz) setAnalysisError("Add a text sample or screenshot first.");
+      setAnalysisError("Add a text sample or screenshot first.");
       return;
     }
     const controller = new AbortController();
@@ -449,10 +549,11 @@ export function MyVoiceScreen() {
         throw new Error("Couldn’t read enough style from those samples. Try adding more.");
       }
       setAnalysisResult(result);
+      setAnalyzedShots(screenshots);
       const extracted = mapExtractionToProfile(result, cleanSamples);
       const base = profileDraft;
       const mergedRawSamples = inQuiz
-        ? [...new Set([...(base.rawSamples || []), ...(extracted.rawSamples || [])])]
+        ? mergeSampleTexts(base.rawSamples, sampleTexts, initialSampleSeedRef.current)
         : extracted.rawSamples && extracted.rawSamples.length > 0
           ? extracted.rawSamples
           : base.rawSamples || [];
@@ -487,13 +588,22 @@ export function MyVoiceScreen() {
   };
 
   const handleSave = async () => {
-    if (saving) return;
+    if (saving || !hasUnsavedEdits) return;
+    const mergedSamples = mergeSampleTexts(profileDraft.rawSamples, sampleTexts, initialSampleSeedRef.current);
+    const nextProfile: UserStyleProfile = { ...profileDraft, rawSamples: mergedSamples };
     setSaving(true);
     try {
-      await saveUserProfile(computedProfile);
-      setSavedSnapshot(profileKey(computedProfile));
+      await saveUserProfile(nextProfile);
+      const nextSeed = padSampleSeed(mergedSamples);
+      initialSampleSeedRef.current = nextSeed;
       draftEditedRef.current = false;
       samplesEditedRef.current = false;
+      setProfileDraft(nextProfile);
+      setSampleTexts([...nextSeed]);
+      setSavedSnapshot(profileKey(nextProfile));
+      setScreenshots([]);
+      setAnalyzedShots([]);
+      setPreviewShot(null);
       toast("Voice profile saved", "success");
       goBack();
     } catch (error) {
@@ -517,10 +627,19 @@ export function MyVoiceScreen() {
     draftEditedRef.current = true;
     setProfileDraft((prev) => {
       const learned = prev.learnedSamples || [];
+      const remaining = learned.filter((_, i) => i !== index);
+      if (remaining.length === 0) {
+        return {
+          ...prev,
+          learnedSamples: remaining,
+          sampleCount: 0,
+          cadenceNotes: undefined,
+        };
+      }
       return {
         ...prev,
-        learnedSamples: learned.filter((_, i) => i !== index),
-        sampleCount: Math.max(0, (prev.sampleCount ?? learned.length) - 1),
+        learnedSamples: remaining,
+        sampleCount: Math.max(remaining.length, (prev.sampleCount ?? learned.length) - 1),
       };
     });
   };
@@ -531,51 +650,58 @@ export function MyVoiceScreen() {
       aria-modal="true"
       aria-labelledby="myvoice-confirm-title"
       className="fixed inset-0 z-[200] flex items-center justify-center px-6"
-      style={{ backgroundColor: "rgba(26,18,8,0.35)" }}
+      style={{ backgroundColor: "rgba(26,18,8,0.38)", backdropFilter: "blur(2px)" }}
       onClick={() => setConfirmState(null)}
     >
       <div
-        className="w-full max-w-[340px]"
+        className="w-full max-w-[332px]"
         style={{
           backgroundColor: "#FDFAF5",
-          borderRadius: 20,
+          borderRadius: 16,
           padding: 20,
-          border: "1px solid #E8E0D4",
-          boxShadow: "0 8px 30px rgba(26,18,8,0.18)",
+          border: "1px solid rgba(26,18,8,0.09)",
+          boxShadow: "0 12px 36px rgba(26,18,8,0.2)",
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <p
+        <h2
           id="myvoice-confirm-title"
-          style={{ fontFamily: "'Cormorant Garamond', serif", fontSize: 22, fontWeight: 700, color: "#1A1208" }}
+          style={{
+            fontFamily: "'Cormorant Garamond', Georgia, serif",
+            fontSize: 24,
+            fontWeight: 700,
+            lineHeight: 1.1,
+            letterSpacing: "-0.01em",
+            color: "#1A1208",
+          }}
         >
           {confirmState.title}
-        </p>
+        </h2>
         <p
           style={{
             fontFamily: "'DM Sans', sans-serif",
-            fontSize: 13.5,
-            color: "rgba(26,18,8,0.65)",
+            fontSize: 13,
+            color: "rgba(26,18,8,0.6)",
             lineHeight: 1.5,
-            marginTop: 6,
+            marginTop: 8,
           }}
         >
           {confirmState.message}
         </p>
-        <div className="mt-4 flex gap-2">
+        <div className="mt-5 flex gap-2">
           <button
             type="button"
             onClick={() => setConfirmState(null)}
-            className="cursor-pointer flex-1"
+            className="cursor-pointer flex-1 fade-press"
             style={{
               height: 44,
-              borderRadius: 100,
+              borderRadius: 12,
               border: "1px solid #E8E0D4",
-              backgroundColor: "transparent",
+              backgroundColor: "#FDFAF5",
               color: "#1A1208",
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 14,
-              fontWeight: 600,
+              fontWeight: 500,
             }}
           >
             Cancel
@@ -583,10 +709,10 @@ export function MyVoiceScreen() {
           <button
             type="button"
             onClick={confirmState.onConfirm}
-            className="cursor-pointer flex-1"
+            className="cursor-pointer flex-1 fade-press"
             style={{
               height: 44,
-              borderRadius: 100,
+              borderRadius: 12,
               border: "none",
               backgroundColor: "#C8522A",
               color: "#FFFFFF",
@@ -604,7 +730,10 @@ export function MyVoiceScreen() {
 
   if (mode === "intro") {
     return (
-      <div className="relative min-h-screen flex flex-col justify-center items-center px-5 pb-[calc(84px+env(safe-area-inset-bottom))]" style={{ backgroundColor: "#F5EFE6" }}>
+      <div
+        className="relative min-h-screen flex flex-col justify-center items-center px-5 pb-[calc(84px+env(safe-area-inset-bottom))]"
+        style={{ backgroundColor: "#F5EFE6", paddingTop: "max(16px, env(safe-area-inset-top))" }}
+      >
         <GrainOverlay />
         <div className="relative z-10 w-full max-w-[430px] mx-auto text-center flex flex-col items-center">
           <div className="flex items-center justify-center mb-5" style={{ width: 60, height: 60, borderRadius: 30, backgroundColor: "#F5E8E0" }}>
@@ -614,7 +743,7 @@ export function MyVoiceScreen() {
             Find Your Voice
           </h1>
           <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, color: "rgba(26,18,8,0.6)", lineHeight: 1.5, marginBottom: 24, maxWidth: 280 }}>
-            Take a quick 6-question quiz so Kai and Quick Mode match how you actually text.
+            Take a quick 6-question quiz so Kai matches how you actually text.
           </p>
           <button
             onClick={() => startQuiz("intro")}
@@ -628,7 +757,7 @@ export function MyVoiceScreen() {
               fontSize: 16,
               fontWeight: 600,
               border: "none",
-              boxShadow: "0 4px 14px rgba(200,82,42,0.25)"
+              boxShadow: "0 4px 14px rgba(200,82,42,0.25)",
             }}
           >
             Start Quiz
@@ -663,7 +792,10 @@ export function MyVoiceScreen() {
     return (
       <div className="relative min-h-screen flex flex-col pb-[calc(84px+env(safe-area-inset-bottom))]" style={{ backgroundColor: "#F5EFE6" }}>
         <GrainOverlay />
-        <div className="relative z-10 flex flex-col flex-1 max-w-[430px] mx-auto w-full px-5 pt-4">
+        <div
+          className="relative z-10 flex flex-col flex-1 max-w-[430px] mx-auto w-full px-5"
+          style={{ paddingTop: "max(16px, env(safe-area-inset-top))" }}
+        >
           <div className="relative flex items-center justify-center w-full min-h-[44px]">
             <button
               onClick={handleBack}
@@ -756,8 +888,8 @@ export function MyVoiceScreen() {
                           toast("Didn't catch any words. Try again.", "error");
                           return;
                         }
-                        setDictatedText(text);
-                        toast(`Dictation saved as text sample ${currentQ + 1}`, "success");
+                        setDictatedAnswers((prev) => prev.map((value, i) => (i === currentQ ? text : value)));
+                        toast(`Dictation added to answer ${currentQ + 1} of ${totalQuestions}`, "success");
                       }}
                     />
                   </div>
@@ -881,14 +1013,9 @@ export function MyVoiceScreen() {
                 onClick={() => {
                   const nextAnswers = [...answers];
                   if (selectedOption !== null) nextAnswers[currentQ] = selectedOption;
-                  const nextSamples = [...sampleTexts];
-                  if (dictatedText.trim()) {
-                    nextSamples[currentQ] = dictatedText.trim();
-                    samplesEditedRef.current = true;
-                  }
+                  else delete nextAnswers[currentQ];
                   setDictating(false);
-                  setDictatedText("");
-                  setProfileDraft(buildQuizProfile(nextAnswers, nextSamples));
+                  setProfileDraft(buildQuizProfile(nextAnswers));
                   draftEditedRef.current = true;
                   setAnalysisError(null);
                   setMode("result");
@@ -918,391 +1045,431 @@ export function MyVoiceScreen() {
     );
   }
 
+  const learnedSamples = computedProfile.learnedSamples || [];
+  const sampleCount = computedProfile.sampleCount ?? learnedSamples.length;
+  const autoLearnOn = appSettings.autoLearnVoice;
+  const hasCadence = Boolean(computedProfile.cadenceNotes) && sampleCount > 0;
+  const favoriteEmojis = computedProfile.favoriteEmojis || [];
+  const signaturePatterns = computedProfile.signaturePatterns || [];
+  const hasTraitsCard = favoriteEmojis.length > 0 || signaturePatterns.length > 0;
+
+  const learnedSummary =
+    sampleCount > 0
+      ? `${sampleCount} message${sampleCount === 1 ? "" : "s"} from chat screenshots · Auto-learn ${autoLearnOn ? "on" : "off"}`
+      : autoLearnOn
+        ? "Auto-learn is on — screenshots you share in chats will show up here."
+        : "Auto-learn is off — turn it on in Settings to learn from chat screenshots.";
+
+  const tuneFields: Array<{
+    key: string;
+    label: string;
+    value: string;
+    onChange: (value: string) => void;
+    options: Array<[string, string]>;
+  }> = [
+    {
+      key: "emoji",
+      label: "Emoji use",
+      value: computedProfile.emojiUsage,
+      onChange: (value) => updateProfile({ emojiUsage: value as UserStyleProfile["emojiUsage"] }),
+      options: [
+        ["none", "None"],
+        ["minimal", "Minimal"],
+        ["moderate", "Moderate"],
+        ["heavy", "Heavy"],
+      ],
+    },
+    {
+      key: "length",
+      label: "Message length",
+      value: computedProfile.averageLength,
+      onChange: (value) => updateProfile({ averageLength: value as UserStyleProfile["averageLength"] }),
+      options: [
+        ["short", "Short"],
+        ["medium", "Medium"],
+        ["long", "Long"],
+      ],
+    },
+    {
+      key: "tone",
+      label: "Tone",
+      value: computedProfile.preferredTone,
+      onChange: (value) => updateProfile({ preferredTone: value as UserStyleProfile["preferredTone"] }),
+      options: [
+        ["chill", "Chill"],
+        ["playful", "Playful"],
+        ["direct", "Direct"],
+        ["sweet", "Sweet"],
+      ],
+    },
+    {
+      key: "speed",
+      label: "Reply speed",
+      value: computedProfile.responseSpeed || "normal",
+      onChange: (value) => updateProfile({ responseSpeed: value as UserStyleProfile["responseSpeed"] }),
+      options: [
+        ["slow", "Slow"],
+        ["normal", "Normal"],
+        ["instant", "Instant"],
+      ],
+    },
+    {
+      key: "flirt",
+      label: "Flirt level",
+      value: computedProfile.flirtLevel || "subtle",
+      onChange: (value) => updateProfile({ flirtLevel: value as UserStyleProfile["flirtLevel"] }),
+      options: [
+        ["none", "None"],
+        ["subtle", "Subtle"],
+        ["moderate", "Moderate"],
+        ["bold", "Bold"],
+      ],
+    },
+    {
+      key: "humor",
+      label: "Humor",
+      value: computedProfile.humorStyle || "playful",
+      onChange: (value) => updateProfile({ humorStyle: value as UserStyleProfile["humorStyle"] }),
+      options: [
+        ["dry", "Dry"],
+        ["playful", "Playful"],
+        ["sarcastic", "Sarcastic"],
+        ["wholesome", "Wholesome"],
+      ],
+    },
+    {
+      key: "energy",
+      label: "Energy",
+      value: computedProfile.energy || "medium",
+      onChange: (value) => updateProfile({ energy: value as UserStyleProfile["energy"] }),
+      options: [
+        ["low", "Low"],
+        ["medium", "Medium"],
+        ["high", "High"],
+      ],
+    },
+  ];
+
+  const saveStatus = saving
+    ? "Saving…"
+    : hasUnsavedEdits
+      ? "Unsaved changes"
+      : isAnalyzing
+        ? "Analyzing samples…"
+        : hasPendingScreenshots
+          ? "Screenshots not applied yet"
+          : "All changes saved";
+  const saveHint = saving
+    ? undefined
+    : hasPendingScreenshots
+      ? hasUnsavedEdits
+        ? `${pendingScreenshots.length} screenshot${pendingScreenshots.length === 1 ? "" : "s"} still need${pendingScreenshots.length === 1 ? "s" : ""} AI analysis`
+        : "Use AI analysis to apply them"
+      : undefined;
+
   return (
-    <div className="relative min-h-screen pb-[calc(168px+env(safe-area-inset-bottom))]" style={{ backgroundColor: "#F5EFE6" }}>
+    <div
+      className="relative min-h-screen"
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(84px + env(safe-area-inset-bottom))" }}
+    >
       <GrainOverlay />
-      <div className="relative z-10 px-5 pt-4 max-w-[430px] mx-auto">
-        <div className="relative flex items-center justify-center w-full min-h-[44px]">
+      <div
+        className="relative z-10 px-5 max-w-[430px] mx-auto"
+        style={{ paddingTop: "max(16px, env(safe-area-inset-top))" }}
+      >
+        <header className="flex items-center gap-3">
           <button
             type="button"
             onClick={requestBack}
-            className="absolute left-0 cursor-pointer flex items-center justify-center hover-scale fade-press"
-            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", zIndex: 10 }}
+            className="cursor-pointer flex items-center justify-center shrink-0 transition-transform active:scale-95"
+            style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4" }}
             aria-label="Back"
             title="Back"
           >
-            <ChevronLeft size={22} color="#1A1208" />
+            <ChevronLeft size={20} color="#1A1208" />
           </button>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 22, fontWeight: 600, color: "#1A1208" }}>
-            My Voice
-          </p>
+          <div className="flex-1 min-w-0">
+            <h1
+              style={{
+                fontFamily: "'Cormorant Garamond', Georgia, serif",
+                fontSize: 30,
+                fontWeight: 700,
+                lineHeight: 1.05,
+                color: "#1A1208",
+                letterSpacing: "-0.02em",
+              }}
+            >
+              My Voice
+            </h1>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)", marginTop: 1 }}>
+              Your texting style
+            </p>
+          </div>
           <button
             type="button"
             onClick={requestRetake}
-            className="absolute right-0 cursor-pointer fade-press"
+            className="shrink-0 cursor-pointer fade-press"
             style={{
               minHeight: 44,
               padding: "0 4px",
               border: "none",
               background: "none",
-              color: "rgba(26,18,8,0.55)",
+              color: "rgba(26,18,8,0.58)",
               fontFamily: "'DM Sans', sans-serif",
-              fontSize: 13,
-              fontWeight: 500,
+              fontSize: 12.5,
+              fontWeight: 600,
             }}
           >
             Retake quiz
           </button>
-        </div>
-
-        <div className="mt-6">
-          <p
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 13,
-              letterSpacing: "0.15em",
-              color: "rgba(26, 18, 8, 0.55)",
-              textTransform: "uppercase",
-            }}
-          >
-            Your style
-          </p>
-          {(computedProfile.sampleCount ?? 0) > 0 ? (
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#7A9E7E", marginTop: 4 }}>
-              Learned from {computedProfile.sampleCount} of your real texts across Quick Mode screenshots
-            </p>
-          ) : (
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.45)", marginTop: 4 }}>
-              Auto-learns as you use Quick Mode — every screenshot you upload sharpens Your Style automatically.
-            </p>
-          )}
-          <p
-            style={{
-              fontFamily: "'Cormorant Garamond', serif",
-              fontSize: 44,
-              fontWeight: 800,
-              color: "#1A1208",
-              lineHeight: 1,
-              marginTop: 4,
-            }}
-          >
-            DNA
-          </p>
-          <div style={{ width: 48, height: 3, backgroundColor: "#C8522A", borderRadius: 100, marginTop: 6 }} />
-        </div>
+        </header>
 
         <div
           className="mt-4"
           style={{
             backgroundColor: "#F5E8E0",
-            borderRadius: 20,
-            padding: "20px 16px",
-            boxShadow: "0 2px 16px rgba(26, 18, 8, 0.07)",
+            borderRadius: 16,
+            padding: "16px 16px",
+            border: "1px solid rgba(200,82,42,0.1)",
           }}
         >
           <p
             className="text-center"
             style={{
-              fontFamily: "'Cormorant Garamond', serif",
+              fontFamily: "'Cormorant Garamond', Georgia, serif",
               fontSize: 18,
               fontStyle: "italic",
               color: "#1A1208",
-              lineHeight: 1.55,
+              lineHeight: 1.5,
             }}
           >
             "{computedProfile.aiSummary || "Your voice profile is ready."}"
           </p>
           {analysisResult && typeof analysisResult.confidence === "number" && Number.isFinite(analysisResult.confidence) && (
-            <div className="mt-3 flex items-center justify-center gap-2">
-              <Sparkles size={14} color="#C8522A" />
-              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#C8522A" }}>
+            <div className="mt-3 flex items-center justify-center gap-1.5">
+              <Sparkles size={13} color="#C8522A" />
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#A8401C" }}>
                 AI confidence {Math.round(analysisResult.confidence)}%
               </span>
             </div>
           )}
         </div>
 
-        {computedProfile.cadenceNotes && (
-          <div className="mt-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: "16px", border: "1px solid #E8E0D4" }}>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, letterSpacing: "0.12em", color: "rgba(26,18,8,0.55)", textTransform: "uppercase" }}>
-              Your observed texting cadence
-            </p>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "#1A1208", lineHeight: 1.6, marginTop: 6 }}>
+        <div className="mt-3" style={cardStyle}>
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <p style={cardTitleStyle}>Learned from your chats</p>
+              <p style={{ ...cardSubStyle, marginTop: 2 }}>{learnedSummary}</p>
+            </div>
+            {learnedSamples.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowLearnedSamples((value) => !value)}
+                aria-expanded={showLearnedSamples}
+                className="shrink-0 cursor-pointer fade-press"
+                style={{
+                  minHeight: 40,
+                  padding: "0 6px",
+                  margin: "-8px -6px 0 0",
+                  border: "none",
+                  background: "none",
+                  color: "#C8522A",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                }}
+              >
+                {showLearnedSamples ? "Hide" : "Show"}
+              </button>
+            )}
+          </div>
+          {showLearnedSamples && learnedSamples.length > 0 && (
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              {learnedSamples.map((sample, idx) => (
+                <div
+                  key={`${idx}-${sample}`}
+                  className="flex items-start gap-2"
+                  style={{ backgroundColor: "#F5EFE6", borderRadius: 10, padding: "8px 8px 8px 10px" }}
+                >
+                  <p
+                    className="flex-1 min-w-0"
+                    style={{
+                      fontFamily: "'DM Sans', sans-serif",
+                      fontSize: 12.5,
+                      color: "#1A1208",
+                      lineHeight: 1.45,
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {sample}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => deleteLearnedSample(idx)}
+                    aria-label={`Delete learned sample ${idx + 1}`}
+                    title="Delete sample"
+                    className="cursor-pointer flex items-center justify-center shrink-0"
+                    style={{
+                      width: 44,
+                      height: 44,
+                      margin: "-10px -8px -10px 0",
+                      border: "none",
+                      background: "none",
+                    }}
+                  >
+                    <Trash2 size={14} color="rgba(26,18,8,0.5)" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {hasCadence && (
+          <div className="mt-3" style={cardStyle}>
+            <p style={cardTitleStyle}>Your texting cadence</p>
+            <p
+              style={{
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13,
+                color: "#1A1208",
+                lineHeight: 1.55,
+                marginTop: 4,
+              }}
+            >
               {computedProfile.cadenceNotes}
             </p>
           </div>
         )}
 
-        {((computedProfile.learnedSamples?.length ?? 0) > 0 || (computedProfile.sampleCount ?? 0) > 0) && (
-          <div className="mt-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: 14, border: "1px solid #E8E0D4" }}>
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <p
+        <div className="mt-3" style={cardStyle}>
+          <p style={cardTitleStyle}>Fine-tune profile</p>
+          <div className="mt-2.5 grid grid-cols-2 gap-x-2 gap-y-2.5">
+            {tuneFields.map((field) => (
+              <label key={field.key} className="block min-w-0">
+                <span
+                  className="block mb-1"
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 11,
-                    letterSpacing: "0.12em",
-                    textTransform: "uppercase",
-                    color: "rgba(26,18,8,0.55)",
-                  }}
-                >
-                  Learned from Quick Mode
-                </p>
-                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.5)", marginTop: 2 }}>
-                  {computedProfile.sampleCount ?? computedProfile.learnedSamples?.length ?? 0} sample
-                  {(computedProfile.sampleCount ?? computedProfile.learnedSamples?.length ?? 0) === 1 ? "" : "s"} from your chats
-                </p>
-              </div>
-              {(computedProfile.learnedSamples?.length ?? 0) > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowLearnedSamples((value) => !value)}
-                  aria-expanded={showLearnedSamples}
-                  className="cursor-pointer fade-press shrink-0"
-                  style={{
-                    minHeight: 40,
-                    padding: "0 8px",
-                    border: "none",
-                    background: "none",
-                    color: "#C8522A",
-                    fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 12.5,
+                    fontSize: 12,
                     fontWeight: 600,
+                    color: "rgba(26,18,8,0.62)",
                   }}
                 >
-                  {showLearnedSamples ? "Hide" : "Show"}
-                </button>
-              )}
-            </div>
-            {showLearnedSamples && (computedProfile.learnedSamples?.length ?? 0) > 0 && (
-              <div className="mt-2 flex flex-col gap-2">
-                {(computedProfile.learnedSamples || []).map((sample, idx) => (
-                  <div
-                    key={`${idx}-${sample}`}
-                    className="flex items-start gap-2"
-                    style={{ backgroundColor: "#F5EFE6", borderRadius: 10, padding: "8px 10px" }}
-                  >
-                    <p
-                      className="flex-1"
-                      style={{
-                        fontFamily: "'DM Sans', sans-serif",
-                        fontSize: 12.5,
-                        color: "#1A1208",
-                        lineHeight: 1.45,
-                        wordBreak: "break-word",
-                      }}
-                    >
-                      {sample}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => deleteLearnedSample(idx)}
-                      aria-label={`Delete learned sample ${idx + 1}`}
-                      title="Delete sample"
-                      className="cursor-pointer flex items-center justify-center shrink-0"
-                      style={{
-                        width: 44,
-                        height: 44,
-                        margin: "-10px -10px -10px 0",
-                        border: "none",
-                        background: "none",
-                      }}
-                    >
-                      <Trash2 size={14} color="rgba(26,18,8,0.5)" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            {showLearnedSamples && (computedProfile.learnedSamples?.length ?? 0) === 0 && (
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.5)", marginTop: 8 }}>
-                No individual samples stored.
-              </p>
-            )}
-          </div>
-        )}
-
-        <div
-          className="mt-4"
-          style={{
-            backgroundColor: "#FDFAF5",
-            borderRadius: 24,
-            boxShadow: "0 2px 16px rgba(26, 18, 8, 0.07)",
-            padding: "14px 14px 8px",
-          }}
-        >
-          <p
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 11,
-              letterSpacing: "0.12em",
-              textTransform: "uppercase",
-              color: "rgba(26,18,8,0.55)",
-              marginBottom: 8,
-            }}
-          >
-            Fine-tune profile
-          </p>
-          <div className="grid grid-cols-2 gap-2">
-            <select
-              value={computedProfile.emojiUsage}
-              onChange={(e) => updateProfile({ emojiUsage: e.target.value as UserStyleProfile["emojiUsage"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="none">emoji: none</option>
-              <option value="minimal">emoji: minimal</option>
-              <option value="moderate">emoji: moderate</option>
-              <option value="heavy">emoji: heavy</option>
-            </select>
-            <select
-              value={computedProfile.averageLength}
-              onChange={(e) => updateProfile({ averageLength: e.target.value as UserStyleProfile["averageLength"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="short">length: short</option>
-              <option value="medium">length: medium</option>
-              <option value="long">length: long</option>
-            </select>
-            <select
-              value={computedProfile.preferredTone}
-              onChange={(e) => updateProfile({ preferredTone: e.target.value as UserStyleProfile["preferredTone"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="chill">tone: chill</option>
-              <option value="playful">tone: playful</option>
-              <option value="direct">tone: direct</option>
-              <option value="sweet">tone: sweet</option>
-            </select>
-            <select
-              value={computedProfile.responseSpeed || "normal"}
-              onChange={(e) => updateProfile({ responseSpeed: e.target.value as UserStyleProfile["responseSpeed"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="slow">speed: slow</option>
-              <option value="normal">speed: normal</option>
-              <option value="instant">speed: instant</option>
-            </select>
-            <select
-              value={computedProfile.flirtLevel || "subtle"}
-              onChange={(e) => updateProfile({ flirtLevel: e.target.value as UserStyleProfile["flirtLevel"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="none">flirt: none</option>
-              <option value="subtle">flirt: subtle</option>
-              <option value="moderate">flirt: moderate</option>
-              <option value="bold">flirt: bold</option>
-            </select>
-            <select
-              value={computedProfile.humorStyle || "playful"}
-              onChange={(e) => updateProfile({ humorStyle: e.target.value as UserStyleProfile["humorStyle"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="dry">humor: dry</option>
-              <option value="playful">humor: playful</option>
-              <option value="sarcastic">humor: sarcastic</option>
-              <option value="wholesome">humor: wholesome</option>
-            </select>
-            <select
-              value={computedProfile.energy || "medium"}
-              onChange={(e) => updateProfile({ energy: e.target.value as UserStyleProfile["energy"] })}
-              className="h-[40px] rounded-[10px] border border-[#E8E0D4] px-[10px] text-[13px] text-[#1A1208] bg-[#FFFFFF] outline-none transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20"
-            >
-              <option value="low">energy: low</option>
-              <option value="medium">energy: medium</option>
-              <option value="high">energy: high</option>
-            </select>
+                  {field.label}
+                </span>
+                <select
+                  value={field.value}
+                  onChange={(e) => field.onChange(e.target.value)}
+                  className={selectClassName}
+                  style={{ fontFamily: "'DM Sans', sans-serif" }}
+                >
+                  {field.options.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
           </div>
         </div>
 
-        {computedProfile.favoriteEmojis && computedProfile.favoriteEmojis.length > 0 && (
-          <div className="mt-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: 14 }}>
-            <p
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 11,
-                letterSpacing: "0.12em",
-                textTransform: "uppercase",
-                color: "rgba(26,18,8,0.55)",
-                marginBottom: 8,
-              }}
-            >
-              Favorite emojis
-            </p>
-            <div className="flex gap-3">
-              {computedProfile.favoriteEmojis.map((emoji, i) => (
-                <span key={i} style={{ fontSize: 24 }}>{emoji}</span>
-              ))}
-            </div>
+        {hasTraitsCard && (
+          <div className="mt-3" style={cardStyle}>
+            {favoriteEmojis.length > 0 && (
+              <div>
+                <p style={cardTitleStyle}>Favorite emojis</p>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {favoriteEmojis.map((emoji, i) => (
+                    <span
+                      key={i}
+                      className="flex items-center justify-center"
+                      style={{
+                        width: 34,
+                        height: 34,
+                        fontSize: 19,
+                        borderRadius: 10,
+                        backgroundColor: "#F5EFE6",
+                      }}
+                    >
+                      {emoji}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {signaturePatterns.length > 0 && (
+              <div className={favoriteEmojis.length > 0 ? "mt-3 pt-3" : undefined} style={favoriteEmojis.length > 0 ? { borderTop: "1px solid rgba(26,18,8,0.07)" } : undefined}>
+                <p style={cardTitleStyle}>Signature patterns</p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {signaturePatterns.map((pattern, i) => (
+                    <span
+                      key={`${pattern}-${i}`}
+                      style={{
+                        borderRadius: 999,
+                        padding: "4px 10px",
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: "#A8401C",
+                        backgroundColor: "#F5E8E0",
+                      }}
+                    >
+                      {pattern}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {computedProfile.signaturePatterns.length > 0 && (
-          <div className="mt-4" style={{ backgroundColor: "#FDFAF5", borderRadius: 20, padding: 14 }}>
-            <p
-              style={{
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 11,
-                letterSpacing: "0.12em",
-                textTransform: "uppercase",
-                color: "rgba(26,18,8,0.55)",
-                marginBottom: 8,
-              }}
-            >
-              Signature patterns
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {computedProfile.signaturePatterns.map((pattern, i) => (
-                <span
-                  key={`${pattern}-${i}`}
+        <div className="mt-3" style={cardStyle}>
+          <p style={cardTitleStyle}>Refine with AI</p>
+          <p style={{ ...cardSubStyle, marginTop: 2 }}>
+            Add real texts or chat screenshots, then run analysis.
+          </p>
+
+          <div className="mt-3 space-y-2.5">
+            {sampleTexts.map((sample, idx) => (
+              <div key={idx}>
+                <label
+                  htmlFor={`myvoice-sample-${idx}`}
+                  className="block mb-1"
                   style={{
-                    borderRadius: 999,
-                    padding: "4px 10px",
+                    fontFamily: "'DM Sans', sans-serif",
                     fontSize: 12,
-                    color: "#C8522A",
-                    backgroundColor: "#F5E8E0",
+                    fontWeight: 600,
+                    color: "rgba(26,18,8,0.62)",
                   }}
                 >
-                  {pattern}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="mt-5" style={{ backgroundColor: "#FDFAF5", borderRadius: 24, padding: 16 }}>
-          <p
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 11,
-              letterSpacing: "0.12em",
-              textTransform: "uppercase",
-              color: "rgba(26,18,8,0.55)",
-              marginBottom: 8,
-            }}
-          >
-            Refine with AI extraction
-          </p>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.5)", marginBottom: 8 }}>
-            Manual samples — only used when you run AI analysis
-          </p>
-
-          <div className="space-y-2">
-            {sampleTexts.map((sample, idx) => (
-              <textarea
-                key={idx}
-                value={sample}
-                onChange={(e) => {
-                  samplesEditedRef.current = true;
-                  setSampleTexts((prev) => prev.map((value, i) => (i === idx ? e.target.value : value)));
-                }}
-                placeholder={`Text sample ${idx + 1}`}
-                className="w-full min-h-[48px] rounded-[12px] border border-[#E8E0D4] p-3 text-[13px] text-[#1A1208] outline-none resize-y transition-all duration-300 focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/20 shadow-sm"
-                style={{ fontFamily: "'DM Sans', sans-serif" }}
-              />
+                  Text sample {idx + 1}
+                </label>
+                <textarea
+                  id={`myvoice-sample-${idx}`}
+                  value={sample}
+                  onChange={(e) => {
+                    samplesEditedRef.current = true;
+                    const value = e.target.value;
+                    setSampleTexts((prev) => prev.map((item, i) => (i === idx ? value : item)));
+                  }}
+                  placeholder="Paste a message you’ve sent…"
+                  rows={2}
+                  className="w-full min-h-[56px] rounded-xl border border-[#E8E0D4] bg-white p-2.5 text-[13px] leading-relaxed text-[#1A1208] outline-none resize-y transition-all duration-200 placeholder:text-[rgba(26,18,8,0.35)] focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15"
+                  style={{ fontFamily: "'DM Sans', sans-serif" }}
+                />
+              </div>
             ))}
           </div>
 
-          <div className="mt-3">
+          <div className="mt-4">
+            <div className="flex items-baseline justify-between gap-2 mb-2">
+              <p style={{ ...cardTitleStyle, fontSize: 12.5 }}>Chat screenshots</p>
+              <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.45)" }}>
+                {screenshots.length}/{MAX_SCREENSHOTS}
+              </span>
+            </div>
             <input
               ref={fileInputRef}
               type="file"
@@ -1311,92 +1478,81 @@ export function MyVoiceScreen() {
               style={{ display: "none" }}
               onChange={(e) => {
                 const input = e.currentTarget;
-                void handleFileUpload(input.files).finally(() => {
+                const files = input.files;
+                void handleFileUpload(files).finally(() => {
                   input.value = "";
                 });
               }}
             />
             <button
+              type="button"
               onClick={() => fileInputRef.current?.click()}
+              disabled={processingShots}
+              className="w-full cursor-pointer fade-press flex items-center justify-center gap-2"
               style={{
-                width: "100%",
                 height: 44,
-                borderRadius: 999,
-                border: "1px solid #E8E0D4",
-                backgroundColor: "transparent",
+                borderRadius: 12,
+                border: "1px dashed rgba(26,18,8,0.18)",
+                backgroundColor: "#F5EFE6",
                 color: "#1A1208",
                 fontFamily: "'DM Sans', sans-serif",
                 fontSize: 13,
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 8,
+                fontWeight: 600,
+                opacity: processingShots ? 0.7 : 1,
+                cursor: processingShots ? "default" : "pointer",
               }}
             >
-              <ImageIcon size={14} color="#C8522A" />
-              Upload chat screenshots
+              {processingShots ? (
+                <Loader2 size={15} color="#C8522A" className="animate-spin" />
+              ) : (
+                <ImageIcon size={15} color="#C8522A" />
+              )}
+              {processingShots ? "Processing screenshots…" : "Add chat screenshots"}
             </button>
-          </div>
 
-          {screenshots.length > 0 && (
-            <div className="mt-3 grid grid-cols-4 gap-2">
-              {screenshots.map((img, idx) => (
-                <div key={idx} className="relative">
-                  <img
-                    src={img}
-                    alt=""
-                    style={{
-                      width: "100%",
-                      aspectRatio: "9/16",
-                      objectFit: "cover",
-                      borderRadius: 8,
-                      border: "1px solid #E8E0D4",
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setScreenshots((prev) => prev.filter((_, i) => i !== idx))}
-                    aria-label={`Remove screenshot ${idx + 1}`}
-                    title={`Remove screenshot ${idx + 1}`}
-                    style={{
-                      position: "absolute",
-                      top: -8,
-                      right: -8,
-                      width: 44,
-                      height: 44,
-                      padding: 0,
-                      border: "none",
-                      backgroundColor: "transparent",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "flex-start",
-                      justifyContent: "flex-end",
-                      zIndex: 1,
-                    }}
+            {screenshots.length > 0 && (
+              <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+                {screenshots.map((img, idx) => (
+                  <div
+                    key={idx}
+                    className="overflow-hidden"
+                    style={{ borderRadius: 12, border: "1px solid #E8E0D4", backgroundColor: "#F5EFE6" }}
                   >
-                    <span
-                      aria-hidden="true"
+                    <button
+                      type="button"
+                      onClick={() => setPreviewShot(idx)}
+                      aria-label={`Preview uploaded screenshot ${idx + 1}`}
+                      style={{ display: "block", width: "100%", padding: 0, border: "none", background: "none", cursor: "zoom-in" }}
+                    >
+                      <img
+                        src={img}
+                        alt={`Uploaded screenshot ${idx + 1}`}
+                        style={{ display: "block", width: "100%", aspectRatio: "3 / 4", objectFit: "cover" }}
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeScreenshot(idx)}
+                      aria-label={`Remove uploaded screenshot ${idx + 1}`}
+                      className="w-full cursor-pointer flex items-center justify-center gap-1.5 transition-colors hover:bg-[#FBECE6]"
                       style={{
-                        width: 20,
-                        height: 20,
-                        marginTop: 12,
-                        marginRight: 12,
-                        borderRadius: "50%",
-                        backgroundColor: "rgba(26,18,8,0.6)",
-                        color: "#FFFFFF",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
+                        height: 44,
+                        border: "none",
+                        borderTop: "1px solid rgba(26,18,8,0.08)",
+                        backgroundColor: "#FDFAF5",
+                        color: "#A8401C",
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 12.5,
+                        fontWeight: 600,
                       }}
                     >
-                      <Trash2 size={11} />
-                    </span>
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+                      <Trash2 size={13} /> Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {analysisError && (
             <p
@@ -1421,7 +1577,7 @@ export function MyVoiceScreen() {
               width: "100%",
               marginTop: 12,
               height: 46,
-              borderRadius: 999,
+              borderRadius: 100,
               border: "none",
               backgroundColor: !canAnalyze ? "#E8E0D4" : "#1A1208",
               color: !canAnalyze ? "rgba(26,18,8,0.35)" : "#FFFFFF",
@@ -1446,7 +1602,7 @@ export function MyVoiceScreen() {
               className="cursor-pointer"
               style={{
                 width: "100%",
-                marginTop: 6,
+                marginTop: 4,
                 minHeight: 44,
                 border: "none",
                 background: "none",
@@ -1460,52 +1616,179 @@ export function MyVoiceScreen() {
             </button>
           )}
         </div>
-      </div>
 
-      <div
-        className="fixed left-0 right-0 z-40 px-5"
-        style={{
-          bottom: "calc(56px + env(safe-area-inset-bottom))",
-          backgroundColor: "#F5EFE6",
-          borderTop: "1px solid rgba(26,18,8,0.08)",
-        }}
-      >
-        <div className="max-w-[430px] mx-auto flex items-center justify-between gap-3 py-2.5">
-          <span
-            style={{
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 12.5,
-              fontWeight: 600,
-              color: isDirty ? "#C8522A" : "rgba(26,18,8,0.45)",
-            }}
-          >
-            {saving ? "Saving..." : isDirty ? "Unsaved changes" : "All changes saved"}
-          </span>
+        <div
+          className="mt-4 flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: "#FDFAF5",
+            borderRadius: 16,
+            border: "1px solid rgba(26,18,8,0.09)",
+            padding: "8px 8px 8px 14px",
+          }}
+        >
+          <div className="min-w-0">
+            <p
+              style={{
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: hasUnsavedWork ? "#A8401C" : "rgba(26,18,8,0.5)",
+                lineHeight: 1.35,
+              }}
+            >
+              {saveStatus}
+            </p>
+            {saveHint && (
+              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.48)", lineHeight: 1.35, marginTop: 1 }}>
+                {saveHint}
+              </p>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => void handleSave()}
-            disabled={saving || !isDirty}
-            className="fade-press"
+            disabled={saving || !hasUnsavedEdits}
+            className="shrink-0 fade-press"
             style={{
-              height: 44,
-              padding: "0 24px",
+              minHeight: 44,
+              padding: "0 22px",
               borderRadius: 100,
               border: "none",
-              backgroundColor: isDirty ? "#C8522A" : "#E8E0D4",
-              color: isDirty ? "#FFFFFF" : "rgba(26,18,8,0.35)",
+              backgroundColor: hasUnsavedEdits ? "#C8522A" : "#E8E0D4",
+              color: hasUnsavedEdits ? "#FFFFFF" : "rgba(26,18,8,0.35)",
               fontFamily: "'DM Sans', sans-serif",
               fontSize: 14,
               fontWeight: 600,
-              cursor: saving ? "default" : isDirty ? "pointer" : "not-allowed",
-              opacity: saving ? 0.7 : 1,
+              cursor: saving ? "default" : hasUnsavedEdits ? "pointer" : "not-allowed",
+              opacity: saving ? 0.75 : 1,
             }}
           >
-            {saving ? "Saving..." : "Save"}
+            {saving ? "Saving…" : "Save"}
           </button>
         </div>
       </div>
+
       {confirmModal}
+
+      <AnimatePresence>
+        {previewShot !== null && screenshots[previewShot] && (
+          <motion.div
+            key="myvoice-shot-preview"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Screenshot ${previewShot + 1} of ${screenshots.length}`}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={() => setPreviewShot(null)}
+            style={{
+              position: "fixed",
+              inset: 0,
+              zIndex: 200,
+              backgroundColor: "rgba(26,18,8,0.72)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              padding: 16,
+            }}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                width: "100%",
+                maxWidth: 380,
+                maxHeight: "88dvh",
+                backgroundColor: "#FDFAF5",
+                borderRadius: 16,
+                border: "1px solid rgba(26,18,8,0.09)",
+                padding: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <img
+                src={screenshots[previewShot]}
+                alt={`Uploaded screenshot ${previewShot + 1}`}
+                style={{
+                  width: "100%",
+                  flex: "1 1 auto",
+                  minHeight: 0,
+                  maxHeight: "66dvh",
+                  objectFit: "contain",
+                  borderRadius: 10,
+                  backgroundColor: "#F5EFE6",
+                }}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPreviewShot((cur) => (cur !== null && cur > 0 ? cur - 1 : cur))}
+                  disabled={previewShot === 0}
+                  aria-label="Previous screenshot"
+                  className="cursor-pointer flex items-center justify-center shrink-0"
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 12,
+                    border: "1px solid #E8E0D4",
+                    backgroundColor: previewShot === 0 ? "#F5EFE6" : "#FFFFFF",
+                    color: "#1A1208",
+                    opacity: previewShot === 0 ? 0.35 : 1,
+                  }}
+                >
+                  <ChevronLeft size={18} />
+                </button>
+                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)" }}>
+                  Screenshot {previewShot + 1} of {screenshots.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPreviewShot((cur) => (cur !== null && cur < screenshots.length - 1 ? cur + 1 : cur))
+                  }
+                  disabled={previewShot === screenshots.length - 1}
+                  aria-label="Next screenshot"
+                  className="cursor-pointer flex items-center justify-center shrink-0"
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 12,
+                    border: "1px solid #E8E0D4",
+                    backgroundColor: previewShot === screenshots.length - 1 ? "#F5EFE6" : "#FFFFFF",
+                    color: "#1A1208",
+                    opacity: previewShot === screenshots.length - 1 ? 0.35 : 1,
+                  }}
+                >
+                  <ChevronRight size={18} />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewShot(null)}
+                className="w-full cursor-pointer fade-press"
+                style={{
+                  height: 44,
+                  borderRadius: 12,
+                  border: "none",
+                  backgroundColor: "#1A1208",
+                  color: "#FFFFFF",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 14,
+                  fontWeight: 600,
+                }}
+              >
+                Close
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
-

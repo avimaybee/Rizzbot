@@ -55,8 +55,10 @@ export async function onRequest(context: any) {
             const interactionId = url.searchParams.get('interaction_id');
             const reqAnonId = url.searchParams.get('anon_id');
             const reqUserId = url.searchParams.get('user_id');
-            const limit = parseInt(url.searchParams.get('limit') || '20');
-            const offset = parseInt(url.searchParams.get('offset') || '0');
+            const parsedLimit = parseInt(url.searchParams.get('limit') || '20', 10);
+            const parsedOffset = parseInt(url.searchParams.get('offset') || '0', 10);
+            const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 100) : 20;
+            const offset = Number.isFinite(parsedOffset) ? Math.max(parsedOffset, 0) : 0;
 
             if (reqAnonId && reqAnonId !== verifiedUid) {
                 return new Response(JSON.stringify({ error: 'Forbidden: Cannot access other users\' data' }), {
@@ -99,11 +101,12 @@ export async function onRequest(context: any) {
 
             const results = (await db.prepare(query).bind(...bindings).all()) || { results: [] };
             const countResult = (await db.prepare(countQuery).bind(...countBindings).all()) || { results: [] };
-            const total = countResult.results?.[0]?.total || 0;
+            const rows = results.results || [];
+            const total = Number(countResult.results?.[0]?.total) || 0;
 
             return new Response(JSON.stringify({
-                sessions: results.results || [],
-                pagination: { total, limit, offset, hasMore: offset + limit < total }
+                sessions: rows,
+                pagination: { total, limit, offset, hasMore: offset + rows.length < total }
             }), { headers: corsHeaders });
         }
 

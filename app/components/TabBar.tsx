@@ -10,10 +10,10 @@ const tabs = [
 
 export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
   const navigate = useNavigate();
-  const location = useLocation();
+  const { pathname } = useLocation();
 
   // When rendered globally, Chat embeds TabBar directly below its composer so it flows cleanly with keyboard/sidebar.
-  if (!embedded && location.pathname.startsWith("/chat")) {
+  if (!embedded && pathname.startsWith("/chat")) {
     return null;
   }
 
@@ -23,8 +23,8 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
       className={embedded ? "w-full shrink-0" : "fixed bottom-0 left-0 right-0 z-50"}
       style={{
         padding: embedded
-          ? "2px 16px calc(3px + env(safe-area-inset-bottom))"
-          : "3px 16px calc(3px + env(safe-area-inset-bottom))",
+          ? "2px calc(16px + env(safe-area-inset-right)) calc(3px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))"
+          : "3px calc(16px + env(safe-area-inset-right)) calc(3px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))",
         backgroundColor: "#F5EFE6",
         borderTop: embedded ? "none" : "1px solid rgba(26, 18, 8, 0.08)",
       }}
@@ -39,9 +39,12 @@ export function TabBar({ embedded = false }: { embedded?: boolean } = {}) {
         }}
       >
         {tabs.map((tab) => {
-          const isQuickRoute = location.pathname === "/quick";
+          // Chat owns /chat and its nested routes; Quick owns only /quick.
+          // Utility routes (settings, history, voice, ...) leave both tabs unselected.
           const isActive =
-            tab.path === "/quick" ? isQuickRoute : !isQuickRoute;
+            tab.path === "/quick"
+              ? pathname === "/quick"
+              : pathname === tab.path || pathname.startsWith(`${tab.path}/`);
           const Icon = tab.icon;
           return (
             <button
