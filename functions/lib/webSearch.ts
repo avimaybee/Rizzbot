@@ -103,36 +103,46 @@ export function parseJinaDuckDuckGoMarkdown(markdown: string, maxResults = 5): W
     }
     current = null;
   };
+  const headingRe = /^\s{0,3}#{1,3}\s+\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s*$/;
+  // r.jina.ai renders DuckDuckGo Lite as a numbered list (`1.[Title](url)`).
+  const listItemRe = /^\s*(?:\d+[.)]|[-*])\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s*$/;
   for (const line of markdown.split(/\r?\n/)) {
-    const heading = line.match(/^\s{0,3}#{1,3}\s+\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s*$/);
-    if (heading) {
+    const match = line.match(headingRe) || line.match(listItemRe);
+    if (match) {
       flush();
       if (results.length >= maxResults) break;
-      const url = normalizeDuckDuckGoUrl(heading[2]);
+      const url = normalizeDuckDuckGoUrl(match[2]);
       if (!/^https?:\/\//i.test(url)) continue;
-      current = { title: cleanMarkdown(heading[1]), url, snippets: [] };
+      current = { title: cleanMarkdown(match[1]), url, snippets: [] };
       continue;
     }
     if (!current) continue;
     if (/^(?:URL Source|Final URL|Markdown Content):/i.test(line.trim())) continue;
     const cleaned = cleanMarkdown(line);
-    if (cleaned) current.snippets.push(cleaned);
+    if (cleaned && !/^feedback$/i.test(cleaned)) current.snippets.push(cleaned);
   }
   flush();
   return results.slice(0, maxResults);
 }
 
-function searchSignal(signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(15_000);
+function searchSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
+
+// Keep each provider attempt short so one stalled endpoint cannot consume the
+// whole continuation budget and starve the later fallbacks.
+const TAVILY_TIMEOUT_MS = 3_500;
+const DDG_TIMEOUT_MS = 3_000;
+const JINA_TIMEOUT_MS = 4_500;
+const WIKI_TIMEOUT_MS = 3_000;
 
 async function searchTavily(query: string, apiKey: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
   try {
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: searchSignal(signal),
+      signal: searchSignal(signal, TAVILY_TIMEOUT_MS),
       body: JSON.stringify({
         api_key: apiKey,
         query,
@@ -174,17 +184,16 @@ async function searchDuckDuckGo(query: string, maxResults: number, signal?: Abor
       parse: (html) => parseDuckDuckGoLite(html, maxResults),
     },
   ];
-  for (const endpoint of endpoints) {
+  const settled = await Promise.all(endpoints.map(async (endpoint) => {
     try {
-      const res = await fetch(endpoint.url, { headers, signal: searchSignal(signal) });
-      if (!res.ok) continue;
-      const results = endpoint.parse(await res.text());
-      if (results.length) return results.slice(0, maxResults);
+      const res = await fetch(endpoint.url, { headers, signal: searchSignal(signal, DDG_TIMEOUT_MS) });
+      if (!res.ok) return [];
+      return endpoint.parse(await res.text()).slice(0, maxResults);
     } catch {
-      // Try the next keyless endpoint.
+      return [];
     }
-  }
-  return [];
+  }));
+  return settled.find((results) => results.length > 0) || [];
 }
 
 async function searchJinaDuckDuckGo(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
@@ -196,17 +205,16 @@ async function searchJinaDuckDuckGo(query: string, maxResults: number, signal?: 
     `https://r.jina.ai/http://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
     `https://r.jina.ai/http://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
   ];
-  for (const endpoint of endpoints) {
+  const settled = await Promise.all(endpoints.map(async (endpoint) => {
     try {
-      const res = await fetch(endpoint, { headers, signal: searchSignal(signal) });
-      if (!res.ok) continue;
-      const results = parseJinaDuckDuckGoMarkdown(await res.text(), maxResults);
-      if (results.length) return results.slice(0, maxResults);
+      const res = await fetch(endpoint, { headers, signal: searchSignal(signal, JINA_TIMEOUT_MS) });
+      if (!res.ok) return [];
+      return parseJinaDuckDuckGoMarkdown(await res.text(), maxResults).slice(0, maxResults);
     } catch {
-      // Try the next Jina-backed endpoint.
+      return [];
     }
-  }
-  return [];
+  }));
+  return settled.find((results) => results.length > 0) || [];
 }
 
 async function searchWikipedia(query: string, maxResults: number, signal?: AbortSignal): Promise<WebSearchResult[]> {
@@ -214,7 +222,7 @@ async function searchWikipedia(query: string, maxResults: number, signal?: Abort
     const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${maxResults}&origin=*`;
     const res = await fetch(url, {
       headers: { "User-Agent": "Rizzbot/1.0 (web search)", Accept: "application/json" },
-      signal: searchSignal(signal),
+      signal: searchSignal(signal, WIKI_TIMEOUT_MS),
     });
     if (!res.ok) return [];
     const data = (await res.json()) as any;
@@ -229,6 +237,23 @@ async function searchWikipedia(query: string, maxResults: number, signal?: Abort
   }
 }
 
+async function runSearchChain(query: string, maxResults: number, apiKey?: string, signal?: AbortSignal): Promise<WebSearchResult[]> {
+  if (apiKey && apiKey.trim()) {
+    const tavily = await searchTavily(query, apiKey.trim(), maxResults, signal);
+    if (tavily.length) return tavily;
+  }
+  const ddg = await searchDuckDuckGo(query, maxResults, signal);
+  if (ddg.length) return ddg;
+  const jina = await searchJinaDuckDuckGo(query, maxResults, signal);
+  if (jina.length) return jina;
+  return searchWikipedia(query, maxResults, signal);
+}
+
+/** Models often quote phrases ("top floor boss") plus add question words; retry unquoted if the literal query comes back empty. */
+function simplifySearchQuery(query: string): string {
+  return query.replace(/["“”'‘’]/g, " ").replace(/\s+/g, " ").trim().slice(0, 400);
+}
+
 /**
  * Live web search for the chat search_web tool.
  * Uses Tavily when TAVILY_API_KEY is configured; otherwise falls back to keyless
@@ -241,13 +266,11 @@ export async function webSearch(
   const cleaned = query.replace(/\s+/g, " ").trim().slice(0, 400);
   if (!cleaned) return [];
   const maxResults = Math.max(1, Math.min(opts.maxResults ?? 5, 8));
-  if (opts.apiKey && opts.apiKey.trim()) {
-    const tavily = await searchTavily(cleaned, opts.apiKey.trim(), maxResults, opts.signal);
-    if (tavily.length) return tavily;
+  const primary = await runSearchChain(cleaned, maxResults, opts.apiKey, opts.signal);
+  if (primary.length) return primary;
+  const simplified = simplifySearchQuery(cleaned);
+  if (simplified && simplified !== cleaned) {
+    return runSearchChain(simplified, maxResults, opts.apiKey, opts.signal);
   }
-  const ddg = await searchDuckDuckGo(cleaned, maxResults, opts.signal);
-  if (ddg.length) return ddg;
-  const jina = await searchJinaDuckDuckGo(cleaned, maxResults, opts.signal);
-  if (jina.length) return jina;
-  return searchWikipedia(cleaned, maxResults, opts.signal);
+  return [];
 }

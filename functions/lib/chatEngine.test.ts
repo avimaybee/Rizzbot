@@ -1414,6 +1414,60 @@ test("web search parses DuckDuckGo results and supports Tavily when configured",
     const jinaResults = await webSearch("top floor boss", { maxResults: 2 });
     expect(jinaResults).toHaveLength(2);
     expect(fallbackUrls.some((url) => url.includes("r.jina.ai/http://html.duckduckgo.com"))).toBe(true);
+
+    const liteMarkdown = [
+      "Title: \"top floor boss\" Carti meaning at DuckDuckGo",
+      "URL Source: http://lite.duckduckgo.com/lite/?q=top+floor+boss",
+      "Markdown Content:",
+      "1.[Top Floor Boss : r/playboicarti - Reddit](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.reddit.com%2Fr%2Fplayboicarti%2Fcomments%2Fna1drg%2Ftop_floor_boss%2F&rut=x)",
+      "546K subscribers in the **playboicarti** community. A subreddit dedicated to the discussion of hip-hop/trap artist **Playboi****Carti**.",
+      "www.reddit.com/r/playboicarti/comments/na1drg/top_floor_boss/",
+      "2.[Second result](https://example.com/two)",
+      "Second snippet.",
+      "Feedback",
+    ].join("\n");
+    const parsedLite = parseJinaDuckDuckGoMarkdown(liteMarkdown);
+    expect(parsedLite).toHaveLength(2);
+    expect(parsedLite[0]).toEqual({
+      title: "Top Floor Boss : r/playboicarti - Reddit",
+      url: "https://www.reddit.com/r/playboicarti/comments/na1drg/top_floor_boss/",
+      snippet: "546K subscribers in the playboicarti community. A subreddit dedicated to the discussion of hip-hop/trap artist PlayboiCarti.",
+    });
+    expect(parsedLite[1]).toEqual({ title: "Second result", url: "https://example.com/two", snippet: "Second snippet." });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("web search retries with quotes stripped when the literal query comes back empty", async () => {
+  const originalFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+  const markdown = [
+    "Title: test",
+    "",
+    "## [Top Floor Boss : r/playboicarti - Reddit](https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.reddit.com%2Fr%2Fplayboicarti%2Fcomments%2Fna1drg%2Ftop_floor_boss%2F)",
+    "",
+    "A subreddit dedicated to **Playboi Carti** discussion.",
+  ].join("\n");
+  globalThis.fetch = (async (url: any) => {
+    const target = String(url);
+    seenUrls.push(target);
+    if (target.startsWith("https://html.duckduckgo.com/") || target.startsWith("https://lite.duckduckgo.com/")) {
+      return new Response("challenge", { status: 202 });
+    }
+    if (target.startsWith("https://r.jina.ai/")) {
+      if (target.includes("%22")) return new Response("Title: test\n\nMarkdown Content:\n", { status: 200 });
+      return new Response(markdown, { status: 200 });
+    }
+    if (target.startsWith("https://en.wikipedia.org/")) return Response.json({ query: { search: [] } });
+    throw new Error(`unexpected fetch ${target}`);
+  }) as any;
+  try {
+    const results = await webSearch('"top floor boss" Carti meaning', { maxResults: 3 });
+    expect(results).toHaveLength(1);
+    expect(results[0].url).toBe("https://www.reddit.com/r/playboicarti/comments/na1drg/top_floor_boss/");
+    expect(seenUrls.some((url) => url.includes("r.jina.ai") && url.includes("q=%22top%20floor%20boss%22"))).toBe(true);
+    expect(seenUrls.some((url) => url.includes("r.jina.ai") && url.includes("q=top%20floor%20boss%20Carti%20meaning"))).toBe(true);
   } finally {
     globalThis.fetch = originalFetch;
   }
