@@ -112,7 +112,17 @@
   --font-data: 'JetBrains Mono', monospace;
 }
 
-/* Opt-in scrollbar hiding for horizontal rails; regular scroll areas keep native scrollbars. */
+/* Hide native scrollbars everywhere (desktop Chrome/Edge paint bulky white tracks).
+   Scrolling itself is untouched via wheel, trackpad, touch, and keyboard. */
+* {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Opt-in scrollbar hiding for horizontal rails. */
 @utility scrollbar-hide {
   -ms-overflow-style: none;
   scrollbar-width: none;
