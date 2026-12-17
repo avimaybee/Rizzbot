@@ -192,21 +192,26 @@ export function buildConversationalMessages(args: {
   if (threadNote && threadNote.trim()) {
     contextBlocks.push(`Thread note (data): ${threadNote.trim().slice(0, 500)}`);
   }
-  const timeline: string[] = history.map((h, index) => `- Message ${index + 1} (${h.role === "user" ? "user" : "assistant"}): ${h.timestamp || "unknown time"}`);
-  if (currentTimestamp) timeline.push(`- Message ${history.length + 1} (current user): ${currentTimestamp}`);
-  if (timeline.length) {
-    contextBlocks.push(`THREAD TIMESTAMPS (metadata for the conversation messages that follow; use them for timing and gaps, but NEVER output timestamps or labels like [Sent: ...] in your reply):\n${timeline.join("\n")}`);
-  }
   if (contextBlocks.length) {
     messages.push({ role: "user", content: `[CONTEXT]\n${contextBlocks.join("\n\n")}` });
   }
   for (const h of history) {
     const qPrefix = h.role === "user" ? formatQuotedPrefix(h.replyQuote) : "";
-    const cleanText = h.role === "assistant" ? stripTimestampLabels(h.text) : h.text;
-    const body = h.cardSummary ? `${qPrefix}${cleanText}\n${h.cardSummary}`.slice(0, 2600) : `${qPrefix}${cleanText}`.slice(0, 2000);
-    messages.push({ role: h.role, content: body });
+    if (h.role === "assistant") {
+      const cleanText = stripTimestampLabels(h.text);
+      const body = h.cardSummary ? `${cleanText}\n${h.cardSummary}`.slice(0, 2600) : cleanText.slice(0, 2000);
+      messages.push({ role: "assistant", content: body });
+    } else {
+      const body = h.cardSummary ? `${qPrefix}${h.text}\n${h.cardSummary}`.slice(0, 2600) : `${qPrefix}${h.text}`.slice(0, 2000);
+      const stamped = h.timestamp ? `[Sent: ${h.timestamp}]\n${body}` : body;
+      messages.push({ role: "user", content: stamped });
+    }
   }
-  messages.push({ role: "user", content: `${formatQuotedPrefix(currentQuote)}${currentText}` });
+  const currentContent = `${formatQuotedPrefix(currentQuote)}${currentText}`;
+  messages.push({
+    role: "user",
+    content: currentTimestamp ? `[Sent: ${currentTimestamp}]\n${currentContent}` : currentContent,
+  });
   return messages;
 }
 

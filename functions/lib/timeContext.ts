@@ -105,7 +105,7 @@ export function currentTimeContext(request?: any, now: Date = new Date(), explic
     formatted = nowFormatterFor("UTC").format(now);
   }
 
-  return `Current date and time: ${formatted}${effectiveZone === "UTC" ? "" : ` (${effectiveZone})`}. Use this as "now" to interpret relative dates and times like today, tonight, tomorrow, weekdays, and message timestamps. Thread message timestamps are supplied as context metadata in [CONTEXT]; use them to track response gaps and timing, but never output timestamps or labels like [Sent: ...] in your reply. Do not mention the clock or timezone unless it is relevant to the user's question.`;
+  return `Current date and time: ${formatted}${effectiveZone === "UTC" ? "" : ` (${effectiveZone})`}. Use this as "now" to interpret relative dates and times like today, tonight, tomorrow, weekdays, and message timestamps. Each user message is prefixed with its sent timestamp; use those exact timestamps to track when things were said, response gaps, and timing. NEVER output timestamps or labels like [Sent: ...] or [Timestamp: ...] in your reply. Do not mention the clock or timezone unless it is relevant to the user's question.`;
 }
 
 export function withTimeContext(systemPrompt: string, request?: any, now: Date = new Date(), explicitTimeZone?: unknown): string {

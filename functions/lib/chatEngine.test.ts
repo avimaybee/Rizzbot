@@ -253,7 +253,7 @@ describe("chat system boundaries (015B)", () => {
     expect(JSON.stringify(UPDATE_LEDGER_TOOL)).toContain("maxItems");
   });
 
-  test("conversation timestamps stay in context metadata and never pollute message bubbles", () => {
+  test("user messages carry exact timestamps while assistant history stays clean", () => {
     const msgs = buildConversationalMessages({
       ledger: [],
       history: [
@@ -263,14 +263,10 @@ describe("chat system boundaries (015B)", () => {
       currentText: "you up?",
       currentTimestamp: "Thu, Dec 17, 2026, 10:05 AM EST",
     });
-    expect(msgs[0].content).toContain("THREAD TIMESTAMPS");
-    expect(msgs[0].content).toContain("Message 1 (user): Thu, Dec 17, 2026, 10:00 AM EST");
-    expect(msgs[0].content).toContain("Message 2 (assistant): Thu, Dec 17, 2026, 10:01 AM EST");
-    expect(msgs[0].content).toContain("Message 3 (current user): Thu, Dec 17, 2026, 10:05 AM EST");
-    expect(msgs[1].content).toBe("hey");
-    expect(msgs[2].content).toBe("hi");
-    expect(msgs[3].content).toBe("you up?");
-    expect(msgs[3].content).not.toContain("[Sent:");
+    expect(msgs[0].content).toBe("[Sent: Thu, Dec 17, 2026, 10:00 AM EST]\nhey");
+    expect(msgs[1].content).toBe("hi");
+    expect(msgs[2].content).toBe("[Sent: Thu, Dec 17, 2026, 10:05 AM EST]\nyou up?");
+    expect(msgs[1].content).not.toContain("[Sent:");
     expect(stripTimestampLabels("[Sent: Thu, Dec 17, 2026, 4:56 PM GMT+5:30]\nbruh what\n\ni was just playing along")).toBe("bruh what\n\ni was just playing along");
   });
 
@@ -558,7 +554,7 @@ test("real handler keeps old screenshots, persists a first turn, and replays ret
     expect(JSON.stringify(modelInput)).toContain("message 13");
     expect(String(modelInput.instructions)).toContain("Current date and time:");
     expect(String(modelInput.instructions)).toContain("America/New_York");
-    expect(JSON.stringify(modelInput.input)).toContain("THREAD TIMESTAMPS");
+    expect(JSON.stringify(modelInput.input)).toContain("[Sent:");
     expect((await db.prepare("SELECT status FROM chat_turns WHERE id='turn-test'").first())?.status).toBe("complete");
     const replay = await threadHandler(context());
     expect(await replay.text()).toContain('"type":"done"');
@@ -961,9 +957,8 @@ test("incognito never advertises memory tools or writes memory/thread rows", asy
     expect(sentBody.model).toBe(DEEPSEEK);
     expect(sentBody.reasoning_effort).toBe("high");
     expect(String(sentBody.messages[0].content)).toContain("America/New_York");
-    expect(JSON.stringify(sentBody.messages)).toContain("THREAD TIMESTAMPS");
-    expect(JSON.stringify(sentBody.messages)).toContain("Thu, Dec 17, 2026, 10:30 AM EST");
-    expect(String(sentBody.messages[2].content)).toBe("earlier hi");
+    expect(String(sentBody.messages[0].content)).toContain("NEVER output timestamps");
+    expect(String(sentBody.messages[1].content)).toBe("[Sent: Thu, Dec 17, 2026, 10:30 AM EST]\nearlier hi");
     const toolNames = (sentBody.tools || []).map((tool: any) => tool.function?.name || tool.name);
     expect(toolNames).not.toContain("update_ledger");
     expect((await db.prepare("SELECT count(*) AS n FROM chat_turns").first())?.n).toBe(0);
@@ -1204,7 +1199,7 @@ test("internal token runs an already-created pending turn and respects its attem
     expect(modelBody.model).toBe(EMBER);
     expect(modelBody.reasoning?.effort).toBe("minimal");
     expect(String(modelBody.instructions)).toContain("Asia/Kolkata");
-    expect(JSON.stringify(modelBody.input)).toContain("THREAD TIMESTAMPS");
+    expect(JSON.stringify(modelBody.input)).toContain("[Sent:");
     const row = await db.prepare("SELECT status, attempt, assistant_text FROM chat_turns WHERE id='job-turn'").first() as any;
     expect(row.status).toBe("complete");
     expect(row.attempt).toBe(2);
