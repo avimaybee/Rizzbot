@@ -1478,10 +1478,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         };
         const incHistory = params?.priorTurns ?? turns;
         const prior = incHistory.slice(-10).flatMap((t) => {
-          const arr: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuote }> = [];
-          if (t.userText) arr.push({ role: "user", text: t.userText, ...(t.replyQuote ? { replyQuote: t.replyQuote } : {}) });
+          const arr: Array<{ role: "user" | "assistant"; text: string; createdAt?: string; cardSummary?: string; replyQuote?: ReplyQuote }> = [];
+          if (t.userText) arr.push({ role: "user", text: t.userText, ...(t.createdAt ? { createdAt: t.createdAt } : {}), ...(t.replyQuote ? { replyQuote: t.replyQuote } : {}) });
           const cSum = t.card ? summarizeIncCard(t.card) : t.status === "drafting" ? "[Reply options for this message are still generating in the background.]" : "";
-          if (t.assistantText || cSum) arr.push({ role: "assistant", text: t.assistantText || "(reply card)", ...(cSum ? { cardSummary: cSum } : {}) });
+          if (t.assistantText || cSum) arr.push({ role: "assistant", text: t.assistantText || "(reply card)", ...(t.createdAt ? { createdAt: t.createdAt } : {}), ...(cSum ? { cardSummary: cSum } : {}) });
           return arr;
         });
         const turnKey = params?.overrideTurnKey || `local-${crypto.randomUUID()}`;

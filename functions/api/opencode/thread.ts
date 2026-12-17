@@ -4,7 +4,7 @@ import { telemetry } from "../../lib/telemetry";
 import { base64ToBytes, cleanJsonObject } from "../../lib/json";
 import { DEEPSEEK_MODEL_ID, EMBER_MODEL_ID, type ModelReasoningLevel } from "../../lib/chatModels";
 import { buildUserContent, requestModelRawText, streamModelReply } from "../../lib/modelApi";
-import { withTimeContext } from "../../lib/timeContext";
+import { formatMessageTimestamp, resolveTimeZone, withTimeContext } from "../../lib/timeContext";
 import { CHAT_SI_V1 } from "../../lib/chatPrompts";
 import {
   DRAFT_REPLIES_TOOL,
@@ -403,6 +403,9 @@ export async function onRequest(context: any) {
     return errJson("invalid_input", "Couldn’t send your message. Try again.", 400, { ...corsBase, "Content-Type": "application/json" });
   }
 
+  const effectiveTimeZone = resolveTimeZone(request, body?.timeZone);
+  const timeRequest = { headers: new Headers({ "X-Client-Timezone": effectiveTimeZone }), cf: request?.cf };
+
   const uid = (isInternalJob && typeof body?.uid === "string" ? body.uid.trim() : "") || (data?.user?.uid as string | undefined);
   if (!uid) return errJson("unauthorized", "Sign in to use Chat.", 401, { ...corsBase, "Content-Type": "application/json" });
   if (!checkChatAllowlist(env, uid)) return errJson("unauthorized", "Chat isn’t available for this account yet.", 403, { ...corsBase, "Content-Type": "application/json" });
@@ -572,6 +575,7 @@ export async function onRequest(context: any) {
   if (!isInternalJob && runner && internalToken) {
     const job = {
       uid, threadId, turnId, attempt: attemptBase, text, attachmentKeys,
+      timeZone: effectiveTimeZone,
       ...(ref ? { ref } : {}),
       ...(replyQuote ? { replyQuote } : {}),
       ...(action ? { action } : {}),
@@ -594,9 +598,9 @@ export async function onRequest(context: any) {
   }
 
   // Build context: latest completed turns (up to 12 turns / ~8k text tokens) with per-turn attachments & quotes
-  const histRows = ((await db.prepare(`SELECT id, user_text, attachments, reply_quote, assistant_text, card_json, status FROM chat_turns WHERE thread_id=? AND uid=? AND status IN ('complete','drafting','draft_failed') ORDER BY created_at DESC, id DESC LIMIT 12`).bind(threadId, uid).all().catch(() => ({ results: [] }))).results || []) as any[];
+  const histRows = ((await db.prepare(`SELECT id, user_text, attachments, reply_quote, assistant_text, card_json, status, created_at FROM chat_turns WHERE thread_id=? AND uid=? AND status IN ('complete','drafting','draft_failed') ORDER BY created_at DESC, id DESC LIMIT 12`).bind(threadId, uid).all().catch(() => ({ results: [] }))).results || []) as any[];
   const historyChrono = [...histRows].reverse();
-  const historyForCtx: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuoteWire; imageKeys?: string[] }> = [];
+  const historyForCtx: Array<{ role: "user" | "assistant"; text: string; timestamp?: string; cardSummary?: string; replyQuote?: ReplyQuoteWire; imageKeys?: string[] }> = [];
   let latestHistoryCard: any = null;
   let latestHistoryCardTurnId: string | null = null;
   const historyCards: Array<{ turnId: string; card: any }> = [];
@@ -619,14 +623,16 @@ export async function onRequest(context: any) {
     let parsedQuote: ReplyQuoteWire | undefined = undefined;
     if (r.reply_quote) { try { parsedQuote = JSON.parse(r.reply_quote); } catch { parsedQuote = undefined; } }
     const turnAtt = parseAttachments(r.attachments);
+    const turnTimestamp = formatMessageTimestamp(r.created_at, timeRequest);
     const cost = estimateTokens(uText) + estimateTokens(aText) + estimateTokens(cardSummary);
     if (budget - cost < 0) break;
     budget -= cost;
     if (uText || turnAtt.length > 0) {
-      historyForCtx.unshift({ role: "assistant", text: aText || "(reply card)", cardSummary: cardSummary || undefined });
+      historyForCtx.unshift({ role: "assistant", text: aText || "(reply card)", timestamp: turnTimestamp, cardSummary: cardSummary || undefined });
       historyForCtx.unshift({
         role: "user",
         text: uText || "(screenshots attached)",
+        timestamp: turnTimestamp,
         replyQuote: parsedQuote,
         imageKeys: turnAtt,
       });
@@ -832,7 +838,7 @@ export async function onRequest(context: any) {
         await generateDraft({
           env, apiKey, sessionBase, models, kind: action === "draft" ? "full" : "revision",
           currentText: text, attachmentKeys, ref: actionRevisionRef, refCard, imageParts, styleHints, threadNote, signal: turnAbort.signal,
-          excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-3),
+          excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => (h.timestamp ? `[Sent: ${h.timestamp}] ${h.text}` : h.text)).slice(-3),
         });
         return;
       }
@@ -844,6 +850,7 @@ export async function onRequest(context: any) {
         styleHints,
         vibe: userSettings.vibe,
         history: historyForCtx,
+        currentTimestamp: formatMessageTimestamp(existingTurn?.created_at || now, timeRequest),
         currentText: text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)",
         currentQuote: replyQuote,
       });
@@ -868,7 +875,7 @@ export async function onRequest(context: any) {
         apiKey,
         sessionTag: sessionBase,
         candidates: chatCandidates,
-        system: withTimeContext(CHAT_SI_V1, request),
+        system: withTimeContext(CHAT_SI_V1, timeRequest),
         messages: openAiMessages,
         tools: activeTools,
         signal: turnAbort.signal,
@@ -980,7 +987,7 @@ export async function onRequest(context: any) {
           env, apiKey, sessionBase, models, kind: scope,
           currentText: text, attachmentKeys, ref: effectiveRef, refCard: effectiveRefCard, imageParts, styleHints, threadNote, signal: turnAbort.signal, draftGoal: goal,
           relationshipStage, privateGoal,
-          excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => h.text).slice(-4),
+          excerpts: historyForCtx.filter((h) => h.role === "user").map((h) => (h.timestamp ? `[Sent: ${h.timestamp}] ${h.text}` : h.text)).slice(-4),
         });
         return;
       }
@@ -1014,7 +1021,7 @@ export async function onRequest(context: any) {
             apiKey,
             sessionTag: `${sessionBase}-deeper`,
             candidates: [thinkModelCandidate(tier)],
-            system: withTimeContext(CHAT_SI_V1, request),
+            system: withTimeContext(CHAT_SI_V1, timeRequest),
             messages: assistantText.trim()
               ? [
                   ...openAiMessages,
@@ -1065,7 +1072,7 @@ export async function onRequest(context: any) {
             apiKey,
             sessionTag: `${sessionBase}-cont`,
             candidates: chatCandidates,
-            system: withTimeContext(CHAT_SI_V1, request),
+            system: withTimeContext(CHAT_SI_V1, timeRequest),
             messages: contMessages,
             signal: turnAbort.signal,
             onText: async (t) => {
@@ -1240,7 +1247,7 @@ export async function onRequest(context: any) {
         ];
         const { json: raw, modelUsed } = await callDraftJson({
           apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
-          system: withTimeContext(getSystemFor("revision"), request), userData, imageParts: args.imageParts, signal: args.signal, validate: validateRevisionCard,
+          system: withTimeContext(getSystemFor("revision"), timeRequest), userData, imageParts: args.imageParts, signal: args.signal, validate: validateRevisionCard,
         });
         validateRevisionCard(raw);
         const card = {
@@ -1268,7 +1275,7 @@ export async function onRequest(context: any) {
       const candidates = deckCandidates(args.models.draftFull);
       const { json: raw, modelUsed } = await callDraftJson({
         apiKey: args.apiKey, sessionTag: `${args.sessionBase}-draft`, candidates,
-        system: withTimeContext(getSystemFor("deck"), request), userData, imageParts: args.imageParts, signal: args.signal, validate: validateQuickV2Payload,
+        system: withTimeContext(getSystemFor("deck"), timeRequest), userData, imageParts: args.imageParts, signal: args.signal, validate: validateQuickV2Payload,
       });
       validateQuickV2Payload(raw as Record<string, unknown>);
       return { ok: true, card: { kind: "deck" as const, ...(raw as object) }, modelUsed };
@@ -1519,6 +1526,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           .map((t) => ({
             role: t.role as "user" | "assistant",
             text: String(t.text).slice(0, 1500),
+            ...(typeof t.createdAt === "string" && t.createdAt.trim() ? { createdAt: t.createdAt.slice(0, 40) } : {}),
             ...(typeof t.cardSummary === "string" && t.cardSummary.trim() ? { cardSummary: t.cardSummary.slice(0, 1800) } : {}),
             ...(t.replyQuote && typeof t.replyQuote === "object" && typeof t.replyQuote.text === "string"
               ? { replyQuote: { author: String(t.replyQuote.author || "Message").slice(0, 40), text: String(t.replyQuote.text).slice(0, 400) } }
@@ -1539,10 +1547,21 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
     ]);
     const models = pickModels("incognito");
     const incSessionTag = typeof b?.sessionId === "string" && b.sessionId ? `rizzbot-chat-${b.sessionId}` : `rizzbot-chat-inc-${Date.now()}`;
+    const priorHistory = prior.map((t) => {
+      const timestamp = formatMessageTimestamp(t.createdAt, timeRequest);
+      return {
+        role: t.role,
+        text: t.text,
+        ...(timestamp ? { timestamp } : {}),
+        ...(t.cardSummary ? { cardSummary: t.cardSummary } : {}),
+        ...(t.replyQuote ? { replyQuote: t.replyQuote } : {}),
+      };
+    });
     const messages = buildConversationalMessages({
       ledger: entries, threadNote: "", styleHints, vibe: incSettings.vibe,
-      history: [...prior, ...(refCardText ? [{ role: "assistant" as const, text: refCardText }] : [])],
+      history: [...priorHistory, ...(refCardText ? [{ role: "assistant" as const, text: refCardText }] : [])],
       currentText: (text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)") + (b?.draftInProgress ? "\n[Application status: earlier reply options are generating in the background. Continue the conversation normally.]" : ""),
+      currentTimestamp: formatMessageTimestamp(new Date().toISOString(), timeRequest),
       currentQuote: incReplyQuote,
     });
     const openAiMessages = (() => {
@@ -1631,7 +1650,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         apiKey: key,
         sessionTag: `${incSessionTag}-draft`,
         candidates: [{ model: models.draftRev.id, effort: models.draftRev.effort }],
-        system: withTimeContext(getSystemFor("revision"), request),
+        system: withTimeContext(getSystemFor("revision"), timeRequest),
         userData,
         imageParts: parts,
         signal: sig,
@@ -1687,9 +1706,13 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: revCard, status: "complete" } });
             return;
           }
-          const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
+          const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => {
+            const timestamp = formatMessageTimestamp(p.createdAt, timeRequest);
+            const text = p.text.trim();
+            return timestamp ? `[Sent: ${timestamp}] ${text}` : text;
+          }).filter(Boolean).slice(-4);
           const userData = buildDraftUserData({ currentRequest: text.trim() || "What should I text back?", exchangeExcerpts: priorUserExcerpts, styleHints, screenshotCount: parts.length });
-          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), request), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), timeRequest), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
@@ -1698,7 +1721,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         const conv = await callConversationalStream({
           apiKey: key, sessionTag: incSessionTag,
           candidates: [{ model: models.chat.id, effort: models.chat.effort }],
-          system: withTimeContext(CHAT_SI_V1, request), messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
+          system: withTimeContext(CHAT_SI_V1, timeRequest), messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
         });
@@ -1720,7 +1743,11 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             return;
           }
           const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
-          const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => p.text.trim()).filter(Boolean).slice(-4);
+          const priorUserExcerpts = prior.filter((p) => p.role === "user").map((p) => {
+            const timestamp = formatMessageTimestamp(p.createdAt, timeRequest);
+            const text = p.text.trim();
+            return timestamp ? `[Sent: ${timestamp}] ${text}` : text;
+          }).filter(Boolean).slice(-4);
           const userData = buildDraftUserData({
             currentRequest: text.trim() || "What should I text back?",
             draftGoal: goal,
@@ -1730,7 +1757,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             styleHints,
             screenshotCount: parts.length,
           });
-          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), request), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
+          const { json: raw } = await runIncDraft(() => callDraftJson({ apiKey: key, sessionTag: `${incSessionTag}-draft`, candidates: [{ model: models.draftFull.id, effort: models.draftFull.effort }], system: withTimeContext(getSystemFor("deck"), timeRequest), userData, imageParts: parts, signal: turnAbort.signal, validate: validateQuickV2Payload }));
           validateQuickV2Payload(raw as Record<string, unknown>);
           await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, replyQuote: incReplyQuote, assistantText: full, card: { kind: "deck", ...(raw as object) }, status: "complete" } });
           return;
@@ -1742,7 +1769,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             apiKey: key,
             sessionTag: `${incSessionTag}-deeper`,
             candidates: [{ model: DEEPSEEK_MODEL_ID, effort: "high" }],
-            system: withTimeContext(CHAT_SI_V1, request),
+            system: withTimeContext(CHAT_SI_V1, timeRequest),
             messages: full.trim()
               ? [
                   ...openAiMessages,

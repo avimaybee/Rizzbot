@@ -23,7 +23,7 @@ import { CHAT_SI_V1, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompt
 import { onRequest as quickHandler, validateQuickV2Payload } from "../api/opencode/quick";
 import { checkChatAllowlist } from "./chatStore";
 import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
-import { currentTimeContext, withTimeContext } from "./timeContext";
+import { currentTimeContext, formatMessageTimestamp, withTimeContext } from "./timeContext";
 
 const EMBER = "muse-ember-1.1";
 const DEEPSEEK = "deepseek-v4.1-flash";
@@ -117,16 +117,31 @@ test("pickModels wires the hybrid Ember/DeepSeek stack with incognito ZDR-only",
   expect(incognito.draftRev).toEqual({ id: DEEPSEEK, effort: "high" });
 });
 
-test("time context uses the request timezone and falls back to UTC", () => {
+test("time context prefers the user timezone header and falls back to Cloudflare/UTC", () => {
   const ny = currentTimeContext({ cf: { timezone: "America/New_York" } }, new Date("2026-12-17T15:30:00Z"));
   expect(ny).toContain("Thursday, December 17, 2026");
   expect(ny).toContain("10:30 AM");
   expect(ny).toContain("America/New_York");
   expect(ny).toContain("today, tonight, tomorrow");
+  const headerZone = currentTimeContext(
+    { headers: new Headers({ "X-Client-Timezone": "Asia/Kolkata" }), cf: { timezone: "America/New_York" } },
+    new Date("2026-12-17T15:30:00Z"),
+  );
+  expect(headerZone).toContain("Asia/Kolkata");
+  expect(headerZone).toContain("9:00 PM");
   const utc = currentTimeContext({ cf: { timezone: "Not/AZone" } }, new Date("2026-12-17T15:30:00Z"));
   expect(utc).toContain("3:30 PM");
   expect(utc).toContain("UTC");
   expect(withTimeContext("SYSTEM", undefined, new Date("2026-12-17T15:30:00Z"))).toContain("SYSTEM\n\nCurrent date and time:");
+
+  const stamp = formatMessageTimestamp(
+    "2026-12-17T15:30:00.000Z",
+    { headers: new Headers({ "X-Client-Timezone": "America/New_York" }) },
+  );
+  expect(stamp).toContain("Thu, Dec 17, 2026");
+  expect(stamp).toContain("10:30 AM");
+  expect(stamp).toContain("EST");
+  expect(formatMessageTimestamp("not a date")).toBeUndefined();
 });
 
 test("explicit memory requests are detected for the save safety net", () => {
@@ -236,6 +251,21 @@ describe("chat system boundaries (015B)", () => {
     expect((DRAFT_REPLIES_TOOL as any).function.name).toBe("draft_replies");
     expect((UPDATE_LEDGER_TOOL as any).function.name).toBe("update_ledger");
     expect(JSON.stringify(UPDATE_LEDGER_TOOL)).toContain("maxItems");
+  });
+
+  test("conversation messages carry sent timestamps for history and the current turn", () => {
+    const msgs = buildConversationalMessages({
+      ledger: [],
+      history: [
+        { role: "user", text: "hey", timestamp: "Thu, Dec 17, 2026, 10:00 AM EST" },
+        { role: "assistant", text: "hi", timestamp: "Thu, Dec 17, 2026, 10:01 AM EST" },
+      ],
+      currentText: "you up?",
+      currentTimestamp: "Thu, Dec 17, 2026, 10:05 AM EST",
+    });
+    expect(msgs[0].content).toContain("[Sent: Thu, Dec 17, 2026, 10:00 AM EST]");
+    expect(msgs[1].content).toContain("[Sent: Thu, Dec 17, 2026, 10:01 AM EST]");
+    expect(msgs[2].content).toContain("[Sent: Thu, Dec 17, 2026, 10:05 AM EST]");
   });
 
   test("draft payload excludes ledger, coaching, and tool history", () => {
@@ -512,7 +542,7 @@ test("real handler keeps old screenshots, persists a first turn, and replays ret
   const context = () => ({
     env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", RIZZBOT_MEDIA: { get: async () => ({ arrayBuffer: async () => new Uint8Array([1,2,3]).buffer, httpMetadata: { contentType: "image/webp" } }) } },
     data: { user: { uid: "test" } }, waitUntil: (_promise: Promise<any>) => {},
-    request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "thread-test", turnId: "turn-test", text: "look at my earlier screenshot" }) }),
+    request: new Request("https://test/api/opencode/thread", { method: "POST", headers: { "X-Client-Timezone": "America/New_York" }, body: JSON.stringify({ threadId: "thread-test", turnId: "turn-test", text: "look at my earlier screenshot" }) }),
   });
   try {
     const response = await threadHandler(context());
@@ -521,6 +551,8 @@ test("real handler keeps old screenshots, persists a first turn, and replays ret
     expect(JSON.stringify(modelInput)).toContain("data:image/webp;base64,AQID");
     expect(JSON.stringify(modelInput)).toContain("message 13");
     expect(String(modelInput.instructions)).toContain("Current date and time:");
+    expect(String(modelInput.instructions)).toContain("America/New_York");
+    expect(JSON.stringify(modelInput.input)).toContain("[Sent:");
     expect((await db.prepare("SELECT status FROM chat_turns WHERE id='turn-test'").first())?.status).toBe("complete");
     const replay = await threadHandler(context());
     expect(await replay.text()).toContain('"type":"done"');
@@ -908,11 +940,22 @@ test("incognito never advertises memory tools or writes memory/thread rows", asy
       env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
       data: { user: { uid: "test" } },
       waitUntil: () => {},
-      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ mode: "incognito", text: "remember my name is Avi", images: [], priorTurns: [] }) }),
+      request: new Request("https://test/api/opencode/thread", {
+        method: "POST",
+        headers: { "X-Client-Timezone": "America/New_York" },
+        body: JSON.stringify({
+          mode: "incognito",
+          text: "remember my name is Avi",
+          images: [],
+          priorTurns: [{ role: "user", text: "earlier hi", createdAt: "2026-12-17T15:30:00.000Z" }],
+        }),
+      }),
     });
     expect(await response.text()).toContain('"type":"done"');
     expect(sentBody.model).toBe(DEEPSEEK);
     expect(sentBody.reasoning_effort).toBe("high");
+    expect(String(sentBody.messages[0].content)).toContain("America/New_York");
+    expect(JSON.stringify(sentBody.messages)).toContain("[Sent: Thu, Dec 17, 2026, 10:30 AM EST]");
     const toolNames = (sentBody.tools || []).map((tool: any) => tool.function?.name || tool.name);
     expect(toolNames).not.toContain("update_ledger");
     expect((await db.prepare("SELECT count(*) AS n FROM chat_turns").first())?.n).toBe(0);
@@ -1109,13 +1152,13 @@ test("browser regular turns offload to the durable runner and proxy its event st
       env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test", INTERNAL_JOB_TOKEN: "secret", CHAT_TURN_RUNNER: runner },
       data: { user: { uid: "test" } },
       waitUntil: () => {},
-      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "do-thread", turnId: "do-turn", text: "hi" }) }),
+      request: new Request("https://test/api/opencode/thread", { method: "POST", headers: { "X-Client-Timezone": "Europe/London" }, body: JSON.stringify({ threadId: "do-thread", turnId: "do-turn", text: "hi" }) }),
     });
     expect(response.status).toBe(200);
     const text = await response.text();
     expect(text).toContain('"assistantText":"from runner"');
     expect(calls.map((c) => c.url.split("chat-runner")[1].split("?")[0])).toEqual(["/start", "/stream"]);
-    expect(calls[0].body).toMatchObject({ uid: "test", threadId: "do-thread", turnId: "do-turn", attempt: 1, text: "hi" });
+    expect(calls[0].body).toMatchObject({ uid: "test", threadId: "do-thread", turnId: "do-turn", attempt: 1, text: "hi", timeZone: "Europe/London" });
     const row = await db.prepare("SELECT status, attempt FROM chat_turns WHERE id='do-turn'").first() as any;
     expect(row.status).toBe("pending");
     expect(row.attempt).toBe(1);
@@ -1144,7 +1187,7 @@ test("internal token runs an already-created pending turn and respects its attem
       request: new Request("https://test/api/opencode/thread", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Rizzbot-Internal-Token": "secret" },
-        body: JSON.stringify({ uid: "test", threadId: "job-thread", turnId: "job-turn", attempt: 2, text: "hello", attachmentKeys: [], internalJob: true }),
+        body: JSON.stringify({ uid: "test", threadId: "job-thread", turnId: "job-turn", attempt: 2, text: "hello", attachmentKeys: [], internalJob: true, timeZone: "Asia/Kolkata" }),
       }),
     });
     expect(response.status).toBe(200);
@@ -1152,6 +1195,8 @@ test("internal token runs an already-created pending turn and respects its attem
     expect(events.find((e) => e.type === "done")?.turn.assistantText).toBe("hello back");
     expect(modelBody.model).toBe(EMBER);
     expect(modelBody.reasoning?.effort).toBe("minimal");
+    expect(String(modelBody.instructions)).toContain("Asia/Kolkata");
+    expect(JSON.stringify(modelBody.input)).toContain("[Sent:");
     const row = await db.prepare("SELECT status, attempt, assistant_text FROM chat_turns WHERE id='job-turn'").first() as any;
     expect(row.status).toBe("complete");
     expect(row.attempt).toBe(2);

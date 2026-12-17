@@ -18,6 +18,7 @@ interface TurnJob {
   ref?: any;
   replyQuote?: any;
   action?: "draft" | "refine";
+  timeZone?: string;
 }
 
 interface BufferedEvent {
@@ -393,12 +394,14 @@ export class ChatTurnRunner {
 
     try {
       const origin = String(this.env.PAGES_ORIGIN || "https://rizzbot.pages.dev").replace(/\/+$/, "");
+      const originHeaders: Record<string, string> = {
+        "Content-Type": "application/json",
+        "X-Rizzbot-Internal-Token": String(this.env.INTERNAL_JOB_TOKEN || ""),
+      };
+      if (job.timeZone) originHeaders["X-Client-Timezone"] = job.timeZone;
       const res = await fetch(`${origin}/api/opencode/thread`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Rizzbot-Internal-Token": String(this.env.INTERNAL_JOB_TOKEN || ""),
-        },
+        headers: originHeaders,
         body: JSON.stringify({ ...job, internalJob: true }),
         signal: controller.signal,
       });

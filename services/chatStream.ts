@@ -13,7 +13,7 @@ export interface SendTurnInput {
   action?: "draft" | "refine";
   // incognito-only
   images?: Array<{ data: string; mimeType: string }>;
-  priorTurns?: Array<{ role: "user" | "assistant"; text: string; cardSummary?: string; replyQuote?: ReplyQuote }>;
+  priorTurns?: Array<{ role: "user" | "assistant"; text: string; createdAt?: string; cardSummary?: string; replyQuote?: ReplyQuote }>;
   sessionId?: string;
   draftInProgress?: boolean;
 }

@@ -13,7 +13,7 @@ export function corsHeadersFor(request: Request, extra?: Record<string, string>)
     "Access-Control-Allow-Origin": allowed ? origin : "https://rizzbot.pages.dev",
     Vary: "Origin",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Timezone",
     ...(extra || {}),
   };
 }

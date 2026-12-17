@@ -14,6 +14,7 @@ export interface ReplyQuoteWire {
 export interface HistoryTurnWire {
   role: "user" | "assistant";
   text: string;
+  timestamp?: string;
   cardSummary?: string;
   replyQuote?: ReplyQuoteWire;
 }
@@ -174,8 +175,10 @@ export function buildConversationalMessages(args: {
   history: HistoryTurnWire[];
   currentText: string;
   currentQuote?: ReplyQuoteWire;
+  currentTimestamp?: string;
 }): Array<{ role: string; content: string }> {
-  const { ledger, threadNote, vibe, history, currentText, currentQuote } = args;
+  const { ledger, threadNote, vibe, history, currentText, currentQuote, currentTimestamp } = args;
+  const sentPrefix = (timestamp?: string) => (timestamp ? `[Sent: ${timestamp}]\n` : "");
   const messages: Array<{ role: string; content: string }> = [];
   const contextBlocks: string[] = [];
   if (vibe === "balanced") {
@@ -195,9 +198,9 @@ export function buildConversationalMessages(args: {
   for (const h of history) {
     const qPrefix = h.role === "user" ? formatQuotedPrefix(h.replyQuote) : "";
     const body = h.cardSummary ? `${qPrefix}${h.text}\n${h.cardSummary}`.slice(0, 2600) : `${qPrefix}${h.text}`.slice(0, 2000);
-    messages.push({ role: h.role, content: body });
+    messages.push({ role: h.role, content: `${sentPrefix(h.timestamp)}${body}` });
   }
-  messages.push({ role: "user", content: `${formatQuotedPrefix(currentQuote)}${currentText}` });
+  messages.push({ role: "user", content: `${sentPrefix(currentTimestamp)}${formatQuotedPrefix(currentQuote)}${currentText}` });
   return messages;
 }
 
