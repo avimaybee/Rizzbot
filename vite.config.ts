@@ -29,7 +29,7 @@ function serviceWorkerPrecache(): Plugin {
           const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
           if (entry.isDirectory()) {
             walk(path.join(dir, entry.name), rel);
-          } else if (rel !== 'sw.js' && !rel.endsWith('.map')) {
+          } else if (rel !== 'sw.js' && rel !== 'index.html' && !rel.endsWith('.map')) {
             files.push(`/${rel}`);
           }
         }

@@ -3,13 +3,32 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './app/App';
 
-// Register the service worker for PWA offline support (production only)
-if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch((err) => {
-      console.error('Service worker registration failed:', err);
-    });
-  });
+// Register the service worker for PWA offline support (production only).
+// Check for a newer worker when returning to the tab so long-lived tabs do not
+// keep an old shell forever (existing cache generations are retained by sw.js).
+if ("serviceWorker" in navigator && import.meta.env.PROD) {
+  const registerServiceWorker = () => {
+    navigator.serviceWorker
+      .register("/sw.js", { updateViaCache: "none" })
+      .then((registration) => {
+        let lastCheck = 0;
+        const checkForUpdate = () => {
+          if (document.visibilityState !== "visible") return;
+          const now = Date.now();
+          if (now - lastCheck < 15_000) return;
+          lastCheck = now;
+          void registration.update().catch(() => {});
+        };
+        document.addEventListener("visibilitychange", checkForUpdate);
+        window.addEventListener("focus", checkForUpdate);
+        checkForUpdate();
+      })
+      .catch((err) => {
+        console.error("Service worker registration failed:", err);
+      });
+  };
+  if (document.readyState === "complete") registerServiceWorker();
+  else window.addEventListener("load", registerServiceWorker, { once: true });
 }
 
 const rootElement = document.getElementById('root');

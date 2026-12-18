@@ -1,4 +1,9 @@
 import React from "react";
+import {
+  canAutoRecoverFromChunkError,
+  claimChunkRecovery,
+  isChunkLoadError,
+} from "../utils/chunkRecovery";
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -8,13 +13,7 @@ interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   error: Error | null;
-}
-
-const CHUNK_LOAD_ERROR_PATTERN =
-  /ChunkLoadError|Loading chunk [\w-]+ failed|Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed/i;
-
-function isChunkLoadError(error: Error): boolean {
-  return CHUNK_LOAD_ERROR_PATTERN.test(`${error.name} ${error.message}`);
+  recovering: boolean;
 }
 
 function clearQuickSessionState() {
@@ -59,13 +58,25 @@ const secondaryButtonStyle: React.CSSProperties = {
 };
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { error: null };
+  state: ErrorBoundaryState = { error: null, recovering: false };
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
-    return { error: error instanceof Error ? error : new Error(String(error)) };
+    const normalized = error instanceof Error ? error : new Error(String(error));
+    return {
+      error: normalized,
+      recovering: isChunkLoadError(normalized) && canAutoRecoverFromChunkError(),
+    };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
+    // A stale lazy chunk is almost always fixed by fetching the current shell once.
+    if (this.state.recovering && isChunkLoadError(error)) {
+      if (claimChunkRecovery()) {
+        window.location.reload();
+        return;
+      }
+      this.setState({ recovering: false });
+    }
     console.error(`[ErrorBoundary${this.props.label ? `:${this.props.label}` : ""}]`, error, info.componentStack);
   }
 
@@ -80,6 +91,19 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   };
 
   render() {
+    if (this.state.recovering) {
+      return (
+        <div
+          aria-busy="true"
+          className="min-h-[100svh] grid place-items-center"
+          style={{ backgroundColor: "#F5EFE6" }}
+        >
+          <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.62)" }}>
+            Refreshing…
+          </span>
+        </div>
+      );
+    }
     if (!this.state.error) return this.props.children;
 
     const { error } = this.state;
