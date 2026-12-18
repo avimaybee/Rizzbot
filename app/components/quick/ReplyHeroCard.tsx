@@ -33,11 +33,13 @@ interface ReplyHeroCardProps {
   /** Quote an individual reply bubble into Chat so user can ask Kai to tweak it conversationally. */
   onQuoteBubble?: (bubbleText: string, bubbleIndex: number) => void;
   /** Preload a refinement reference for a single reply bubble. */
+  onMore?: () => void;
   onRefine?: (bubbleText: string, bubbleIndex: number) => void;
   /** Keep a visible copy icon on each bubble even when line actions exist. */
   showCopyIcon?: boolean;
   /** Omit the default top margin when nested under an existing card header. */
   noTopMargin?: boolean;
+  toolbarLabel?: React.ReactNode;
   /** Copy for the empty-option state when the parent knows why nothing came back. */
   emptyMessage?: string;
 }
@@ -64,8 +66,10 @@ export function ReplyHeroCard({
   pickedKeys,
   onQuoteBubble,
   onRefine,
+  onMore,
   showCopyIcon,
   noTopMargin,
+  toolbarLabel,
   emptyMessage,
 }: ReplyHeroCardProps) {
   const [menu, setMenu] = useState<{ index: number; left: number; top: number } | null>(null);
@@ -111,7 +115,7 @@ export function ReplyHeroCard({
     if (menu?.index === index) { setMenu(null); return; }
     triggerRef.current = event.currentTarget;
     const rect = event.currentTarget.getBoundingClientRect();
-    const height = 84 + (onQuoteBubble ? 34 : 0) + (onRefine ? 34 : 0) + (onTogglePick ? 34 : 0) + (onFeedback ? 76 : 0);
+    const height = 84 + (onMore ? 34 : 0) + (onQuoteBubble ? 34 : 0) + (onRefine ? 34 : 0) + (onTogglePick ? 34 : 0) + (onFeedback ? 76 : 0);
     setMenu({ index, left: Math.max(8, Math.min(rect.right - 184, window.innerWidth - 192)),
       top: Math.max(8, rect.bottom + height + 8 <= window.innerHeight ? rect.bottom + 4 : rect.top - height - 4) });
   };
@@ -164,68 +168,27 @@ export function ReplyHeroCard({
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.25, ease: "easeOut", delay: 0.05 }}
+      initial={false}
       className={noTopMargin ? undefined : "mt-2"}
     >
-      {effectiveOption && (
-        <div className="flex items-center justify-between gap-2 mb-1.5">
-          <p style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 500, color: "rgba(26,18,8,0.48)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", margin: 0 }}>
-            {bubbles.length > 1 ? `${bubbles.length} bubbles · send in order` : "Tap to copy"}
-          </p>
+      {effectiveOption && (toolbarLabel || effectiveCount > 1 || !hideCopyAllBar) && (
+        <div className="kai-reply-tools">
+          {toolbarLabel ?? <span>{bubbles.length > 1 ? "Send in order" : "Tap to copy"}</span>}
           {effectiveCount > 1 && (
-            <div
-              className="flex items-center shrink-0"
-              style={{ padding: 2, backgroundColor: "rgba(26,18,8,0.055)", borderRadius: 8 }}
-            >
-              <button
-                type="button"
-                onClick={() => onSelectVariation((cursor - 1 + effectiveCount) % effectiveCount)}
-                aria-label="Previous variation"
-                className="cursor-pointer flex items-center justify-center rounded-md hover:bg-black/5 active:scale-90 transition-transform focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
-                style={{ width: 24, height: 24, border: "none", background: "transparent", color: "rgba(26,18,8,0.58)", padding: 0 }}
-              >
-                <ChevronLeft size={13} />
+            <div className="kai-pager" role="group" aria-label="Reply variations">
+              <button type="button" onClick={() => onSelectVariation((normalizedCursor - 1 + effectiveCount) % effectiveCount)} aria-label="Previous variation">
+                <ChevronLeft size={14} />
               </button>
               {effectiveCount > 3 ? (
-                <span aria-live="polite" className="px-1.5 text-[11.5px] tabular-nums font-medium text-[#57483c]" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
-                  {normalizedCursor + 1}/{effectiveCount}
-                </span>
-              ) : Array.from({ length: effectiveCount }, (_, i) => {
-                const active = normalizedCursor === i;
-                return (
-                  <button
-                    key={i}
-                    type="button"
-                    onClick={() => onSelectVariation(i)}
-                    aria-label={`Variation ${i + 1}`}
-                    aria-pressed={active}
-                    className="cursor-pointer flex items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
-                    style={{
-                      width: 24,
-                      height: 24,
-                      border: "none",
-                      padding: 0,
-                      backgroundColor: active ? "#1A1208" : "transparent",
-                      color: active ? "#FFFFFF" : "rgba(26,18,8,0.55)",
-                      fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: 11,
-                      fontWeight: 600,
-                    }}
-                  >
-                    {i + 1}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => onSelectVariation((cursor + 1) % effectiveCount)}
-                aria-label="Next variation"
-                className="cursor-pointer flex items-center justify-center rounded-md hover:bg-black/5 active:scale-90 transition-transform focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
-                style={{ width: 24, height: 24, border: "none", background: "transparent", color: "rgba(26,18,8,0.58)", padding: 0 }}
-              >
-                <ChevronRight size={13} />
+                <span aria-live="polite">{normalizedCursor + 1} / {effectiveCount}</span>
+              ) : Array.from({ length: effectiveCount }, (_, i) => (
+                <button key={i} type="button" aria-label={`Variation ${i + 1}`}
+                  aria-pressed={normalizedCursor === i} onClick={() => onSelectVariation(i)}>
+                  {i + 1}
+                </button>
+              ))}
+              <button type="button" onClick={() => onSelectVariation((normalizedCursor + 1) % effectiveCount)} aria-label="Next variation">
+                <ChevronRight size={14} />
               </button>
             </div>
           )}
@@ -369,6 +332,9 @@ export function ReplyHeroCard({
                           </button>
                           {onQuoteBubble && <button type="button" role="menuitem" onClick={() => { closeMenu(); onQuoteBubble(bubble.text, idx); }}>
                             <Reply size={14} /> <span>Reply to this</span>
+                          </button>}
+                          {onMore && <button type="button" role="menuitem" onClick={() => { closeMenu(); onMore(); }}>
+                            <Plus size={14} /> More like this
                           </button>}
                           {onRefine && <button type="button" role="menuitem" onClick={() => { closeMenu(); onRefine(bubble.text, idx); }}>
                             <Pencil size={14} /> <span>Refine with Kai</span>

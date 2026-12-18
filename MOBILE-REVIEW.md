@@ -14,7 +14,7 @@ The most important measure is time to a reply you would actually send. A model f
 | User asks about something already saved | Recall it without treating the question as permission to write it again. |
 | Last text is the user's or the screenshot is unclear | Pause instead of inventing the other side. A direct request for a follow-up can change this. |
 
-A preview is best effort. It adds one Ember high request only on an eligible fresh regular screenshot draft. It has an eight-second budget and can decline. The full deck still uses Ember max with DeepSeek high fallback. A successful preview is stored in the pending snapshot to support follow-ups, then merged into the final choices with duplicate removal. The completed turn releases the snapshot. A late preview cannot replace a completed result. Incognito stays on DeepSeek high. Quick retains its separate structured analysis for people who want to specify a relationship stage or check a draft.
+A preview is best effort. It adds one Ember high request only on an eligible regular screenshot draft. It has an eight-second budget and can decline. The full deck still uses Ember max with DeepSeek high fallback. A successful preview is stored in the pending snapshot to support follow-ups, then merged into the final choices with duplicate removal. The completed turn releases the snapshot. A late preview cannot replace a completed result. Incognito stays on DeepSeek high. Quick retains its separate structured analysis for people who want to specify a relationship stage or check a draft.
 
 ## Evidence and limits
 
@@ -24,11 +24,13 @@ A preview is best effort. It adds one Ember high request only on an eligible fre
 - Some alternatives still echo the same thought or infer more disappointment than the screenshot establishes. Test at least a neutral interaction, a clear boundary, a correction, a multi-person story, Hinglish, and overlapping screenshots before changing models. Judge the sender, factual accuracy, tone and distinctness independently of speed.
 - Mobile Chromium emulation covered narrow layouts, paste, immediate copy, opening the full set, selecting a specific option, and conversation routing. Check native iOS paste, Android multi-select, dictation, screen readers, back gestures, and resuming after background suspension on real devices.
 
-## Where to invest next
+## Current interaction contracts
 
-1. **Remember who, when and why.** Keep the small D1 ledger. Add optional source turn IDs and dates to new facts, with a link back to the originating message when it still exists. Allow one-tap correction from that view. Preserve manual edits, avoid matching people by name alone, and detach links when the thread is deleted. A vector store would add complexity without fixing ambiguous identity.
-2. **Let users anchor a correction.** If Kai gets the sender wrong, let the user point at a screenshot and say “this side is me.” Carry the correction forward for that conversation. A short thread note is enough to start.
-3. **Measure useful results.** Compare time to first visible option, fallback rate and time to first copy, keeping message text out of metrics. A copy is evidence of interest, never proof it was sent. Keep full-deck timing separate. Check whether the extra preview request earns its cost before extending it.
-4. **Keep advanced controls contextual.** Add a local edit-before-copy action inside an opened reply if wording corrections recur. Preserve a single composer. Avoid permanent generation sliders, a separate activity dashboard, or new tabs without evidence someone needs them.
+- Chat opens directly on the tone picker and one copyable bubble. The picker only shows populated groups. All replies opens the full set, and the bubble menu offers More like this. Preview and final options use the same component.
+- Near the start of a conversation, scrolling automatically loads up to 30 earlier turns. The server cursor points to the oldest row, using the ID to break timestamp ties. The browser anchors the existing transcript and only counts pending replies as new arrivals.
+- Sharing images to an installed app on supporting platforms uses an in-memory, single-use service worker handoff. Have the user signed in first. The files expire after a minute or when the worker goes away. Nothing sends until the user taps Send.
+- Explicit stops and clear changes to a running draft cancel the original. A style correction starts a new generation. A speaker correction goes to Chat. Other questions leave the draft running. This narrow recognition is intentionally conservative.
+- The thread note holds the most recent confirmed send. Confirmed edits can also teach the existing voice profile when automatic learning is on. Incognito disables this feedback. The dated D1 ledger keeps its existing capacity and source references. Person tags help limit unrelated context, but cannot distinguish two people with the same name by themselves.
+- Run `npm test` for deterministic checks. For an optional live comparison, `bun --env-file=.dev.vars tests/kai-eval.ts --full` sends 40 fictional text fixtures to the configured models. Without the flag it uses ten. The output is JSON Lines. Compare blinded outputs on sender, facts, naturalness and sendability. This harness tests the prompts directly and omits tools and media transport.
 
 The design reference was [Vercel’s design guide](https://vercel.com/design.md). This application borrows its emphasis on the primary task, hierarchy, and evidence while keeping Kai’s own visual identity.

@@ -13,6 +13,8 @@ const KIND_FILTERS: { id: KindFilter; label: string }[] = [
   { id: "person", label: "People" },
   { id: "preference", label: "Prefs" },
   { id: "event", label: "Events" },
+  { id: "shared", label: "Shared" },
+  { id: "open", label: "Unresolved" },
   { id: "self", label: "About you" },
 ];
 
@@ -20,6 +22,8 @@ const KIND_LABELS: Record<LedgerKind, string> = {
   person: "Person",
   preference: "Preference",
   event: "Event",
+  shared: "Shared history",
+  open: "Unresolved",
   self: "About you",
 };
 
@@ -197,7 +201,7 @@ export function MemoryScreen() {
       const op = editing.id ? ("edit" as const) : ("add" as const);
       const label = (editing.label ?? "").trim();
       const person = (editing.person ?? "").trim();
-      const kind = editing.kind || undefined;
+      const kind = editing.kind || "";
       const res = await patchLedger({ revision, op, id: editing.id, text, label, person, kind });
       setEntries(res.entries);
       setRevision(res.revision);
@@ -679,8 +683,8 @@ export function MemoryScreen() {
                           <span
                             style={{
                               fontFamily: "'JetBrains Mono', monospace",
-                              fontSize: 10,
-                              color: "rgba(26,18,8,0.42)",
+                              fontSize: 11,
+                              color: "#746354",
                             }}
                           >
                             {dateLabel ? `${dateLabel} · ${sourceLabel}` : sourceLabel}
@@ -919,8 +923,12 @@ export function MemoryScreen() {
                     <option value="person">Person</option>
                     <option value="preference">Preference</option>
                     <option value="event">Event</option>
+                    <option value="shared">Shared history</option>
+                    <option value="open">Unresolved</option>
                     <option value="self">About you</option>
                   </select>
+                  {editing.kind === "shared" && <p className="mt-1 text-xs text-[#6B5E52]">Only things you both know. Add a name so Kai can reference this when drafting for them.</p>}
+                  {editing.kind === "open" && <p className="mt-1 text-xs text-[#6B5E52]">Kai won’t assume how this turned out.</p>}
                 </div>
                 <div>
                   <label

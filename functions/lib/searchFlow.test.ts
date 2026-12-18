@@ -368,7 +368,7 @@ test("model-selected search runs lookup before answering, persists server source
   }
 });
 
-test("regular chat always advertises search_web but lets the model answer without searching when it chooses", async () => {
+test("regular chat discloses a skipped explicit search without forwarding private context", async () => {
   const db = sqliteD1();
   await setupThread(db);
   const originalFetch = globalThis.fetch;
@@ -390,7 +390,7 @@ test("regular chat always advertises search_web but lets the model answer withou
       text: "search the web for latest AI news",
     }));
     const events = await parseEvents(response);
-    expect(events.find((event) => event.type === "done")?.turn.assistantText).toContain("without searching");
+    expect(events.find((event) => event.type === "done")?.turn.assistantText).toContain("couldn’t run that search");
     expect(fetchUrls).toHaveLength(1);
     expect(fetchUrls[0]).toContain("opencode.ai");
     const row: any = await db.prepare("SELECT request_action, status FROM chat_turns WHERE id='no-search-turn'").first();

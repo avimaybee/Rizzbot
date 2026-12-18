@@ -55,23 +55,22 @@ export async function onRequest(context: any) {
       return new Response(JSON.stringify({ thread, turn: serializeTurn(turn) }), { status: 200, headers: cors });
     }
     const limit = 30;
-    let rows: any[];
-    if (cursor) {
-      const [cTs, cId] = cursor.split("|");
-      rows = (
-        await db.prepare(`SELECT * FROM chat_turns WHERE thread_id=? AND uid=? AND ((created_at < ?) OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`)
-          .bind(threadId, uid, cTs, cTs, cId, limit + 1).all().catch(() => ({ results: [] }))
-      ).results || [];
-    } else {
-      rows = (
-        await db.prepare(`SELECT * FROM chat_turns WHERE thread_id=? AND uid=? ORDER BY created_at DESC, id DESC LIMIT ?`)
-          .bind(threadId, uid, limit + 1).all().catch(() => ({ results: [] }))
-      ).results || [];
-    }
+    const [timestamp, ...idParts] = cursor.split("|");
+    const beforeId = idParts.join("|");
+    if (cursor && (!timestamp || !beforeId)) return new Response(JSON.stringify({ error: "invalid_cursor" }), { status: 400, headers: cors });
+    const query = cursor
+      ? db.prepare(`SELECT * FROM chat_turns WHERE thread_id=? AND uid=? AND (created_at, id) < (?, ?) ORDER BY created_at DESC, id DESC LIMIT ?`)
+          .bind(threadId, uid, timestamp, beforeId, limit + 1)
+      : db.prepare(`SELECT * FROM chat_turns WHERE thread_id=? AND uid=? ORDER BY created_at DESC, id DESC LIMIT ?`)
+          .bind(threadId, uid, limit + 1);
+    const result = await query.all().catch(() => null);
+    if (!result?.results) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503, headers: cors });
+    const rows = result.results;
     const hasMore = rows.length > limit;
     const pageDesc = hasMore ? rows.slice(0, limit) : rows;
-    const page = pageDesc.reverse().map(serializeTurn);
-    const lastDesc: any = pageDesc[pageDesc.length - 1];
+    // The next request starts before the OLDEST row, not the newest.
+    const lastDesc = pageDesc[pageDesc.length - 1];
+    const page = pageDesc.map(serializeTurn).reverse();
     const nextCursor = hasMore && lastDesc ? `${lastDesc.created_at}|${lastDesc.id}` : null;
     return new Response(JSON.stringify({ thread, turns: page, nextCursor }), { status: 200, headers: cors });
   }

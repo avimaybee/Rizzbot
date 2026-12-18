@@ -736,6 +736,32 @@ test("deleting chats reports R2 failure and preserves chats created during clean
   db.sqlite.close();
 });
 
+test("history advances by 30 unique turns, including ties at the cursor", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  try {
+    await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('long','test','Test',1,'',?,?)").bind(now, now).run();
+    const ids = Array.from({ length: 77 }, (_, i) => "turn-" + String(i).padStart(3, "0"));
+    for (const id of ids) {
+      await db.prepare("INSERT INTO chat_turns (id,thread_id,uid,user_text,attachments,assistant_text,status,attempt,started_at,created_at) VALUES (?,'long','test','hello','[]','hi','complete',1,?,?)").bind(id, now, now).run();
+    }
+    let cursor = "";
+    const seen: string[] = [];
+    for (const size of [30, 30, 17]) {
+      const res = await savedThreadHandler({ env: { RIZZBOT_DATA: db }, data: { user: { uid: "test" } },
+        request: new Request("https://test/api/chat/threads/long?cursor=" + encodeURIComponent(cursor)) });
+      const page = await res.json() as any;
+      expect(page.turns).toHaveLength(size);
+      seen.unshift(...page.turns.map((t: any) => t.id));
+      cursor = page.nextCursor;
+      if (size === 30) expect(cursor).toBe(now + "|" + page.turns[0].id);
+    }
+    expect(cursor).toBeNull();
+    expect(seen).toEqual(ids);
+  } finally { db.sqlite.close(); }
+});
+
 test("rewinding keeps images referenced by earlier turns and retained anchor images", async () => {
   const db = sqliteD1();
   await ensureAppSchema(db);
@@ -1032,7 +1058,7 @@ test("regular and incognito refine routes keep sibling bubbles and quotes intact
       request: new Request("https://test/api/opencode/thread", {
         method: "POST",
         body: JSON.stringify({
-          threadId: "refine-test", turnId: "regular-refine", text: "drop the emoji", action: "refine",
+          threadId: "refine-test", turnId: "regular-refine", text: "make this calmer and lose the emoji", action: "refine",
           ref: { sourceTurnId: "source-turn", tone: "playful", optionIndex: 0, bubbleIndex: 1 },
         }),
       }),
@@ -1052,7 +1078,7 @@ test("regular and incognito refine routes keep sibling bubbles and quotes intact
       request: new Request("https://test/api/opencode/thread", {
         method: "POST",
         body: JSON.stringify({
-          mode: "incognito", turnId: "inc-refine", text: "drop the emoji", action: "refine",
+          mode: "incognito", turnId: "inc-refine", text: "make this calmer and lose the emoji", action: "refine",
           ref: { card: sourceCard, sourceTurnId: "source-turn", tone: "playful", optionIndex: 0, bubbleIndex: 1 },
         }),
       }),
@@ -1605,4 +1631,71 @@ test("saved thread preserves previewCard while a turn is still drafting", async 
   } finally {
     db.sqlite.close();
   }
+});
+
+test("confirmed edits learn only the sent text and honor learning opt-out", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = (async (_url: any, init: any) => {
+    calls.push(init.body);
+    return emberJson({ userMessages: ["never save this"], cadenceNotes: "short fragments" });
+  }) as any;
+  const learn = async (sent = "haan sounds good") => (await voiceLearnHandler({
+    env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" }, data: { user: { uid: "test" } },
+    waitUntil: () => {}, request: new Request("https://test/api/voice/learn", {
+      method: "POST", body: JSON.stringify({ images: [], original: "that sounds amazing", sent }),
+    }),
+  })).json() as Promise<any>;
+  try {
+    await db.prepare("INSERT INTO user_settings (uid,auto_learn_voice,updated_at) VALUES ('test',0,?)").bind(new Date().toISOString()).run();
+    expect((await learn()).updated).toBe(false);
+    expect(calls.length).toBe(0);
+    await db.prepare("UPDATE user_settings SET auto_learn_voice=1 WHERE uid='test'").run();
+    const learned = await learn();
+    expect(calls[0]).toContain("that sounds amazing");
+    expect(learned.updated).toBe(true);
+    expect(learned.profile.learnedSamples).toEqual(["haan sounds good"]);
+    expect(learned.profile.cadenceNotes).toBe("");
+    expect((await learn("okay works")).profile.cadenceNotes).toBe("");
+    expect((await learn("okay works")).profile.learnedSamples).toHaveLength(2);
+    expect((await learn("perfect")).profile.cadenceNotes).toBe("short fragments");
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
+});
+
+test("wait, image batch and mechanical edits use no upstream calls, regular and incognito", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const now = new Date().toISOString();
+  await db.prepare("INSERT INTO chat_threads (id,uid,title,title_manual,context_note,created_at,updated_at) VALUES ('flow','test','Test',1,'',?,?)").bind(now, now).run();
+  const card = { kind: "deck", suggestions: { real: [{ bubbles: [{ text: "first", replyTo: "keep me" }, { text: "okay 😭", replyTo: "what time?" }] }] } };
+  await db.prepare("INSERT INTO chat_turns (id,thread_id,uid,user_text,attachments,assistant_text,card_json,status,attempt,started_at,created_at) VALUES ('source','flow','test','msg','[]','reply',?,'complete',1,?,?)")
+    .bind(JSON.stringify(card), now, now).run();
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => { calls++; throw Error("unexpected upstream call"); }) as any;
+  const send = async (input: any) => {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } }, waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", { method: "POST", body: JSON.stringify({ threadId: "flow", ...input }) }),
+    });
+    const events = (await response.text()).trim().split("\n").map(line => JSON.parse(line));
+    return events.find(event => event.type === "done")?.turn;
+  };
+  try {
+    for (const mode of ["regular", "incognito"]) {
+      const wait = await send({ mode, turnId: "wait", text: "wait there's more" });
+      expect(wait?.assistantText).toContain("wait");
+      const next = await send({ mode, turnId: "upload", text: "",
+        attachmentKeys: ["chat/test/flow/upload/1.png"], images: [{ data: "AQID", mimeType: "image/png" }],
+        priorTurns: [{ role: "user", text: "wait there's more" }] });
+      expect(next?.assistantText).toBe("");
+      const reply = await send({ mode, turnId: "edit", action: "refine", text: "remove the emoji",
+        ref: { card, sourceTurnId: "source", tone: "real", optionIndex: 0, bubbleIndex: 1 } });
+      expect(reply?.card.variations[0].bubbles).toEqual([{ text: "first", replyTo: "keep me" }, { text: "okay", replyTo: "what time?" }]);
+    }
+    expect(calls).toBe(0);
+  } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
 });

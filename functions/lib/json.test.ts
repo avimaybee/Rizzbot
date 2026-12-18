@@ -80,10 +80,10 @@ describe("validateQuickV2Payload", () => {
     expect(() => validateQuickV2Payload({ summary: "x" })).toThrow("suggestions");
   });
 
-  test("rejects an empty tab", () => {
+  test("allows an intentionally empty tab", () => {
     const p = validPayload() as any;
     p.suggestions.bold = [];
-    expect(() => validateQuickV2Payload(p)).toThrow("bold");
+    expect(() => validateQuickV2Payload(p)).not.toThrow();
   });
 
   test("rejects a tab whose first option has no usable text", () => {

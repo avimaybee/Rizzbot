@@ -9,9 +9,10 @@ import { QuickImageAttachment } from './quickAdviceService';
  */
 export async function triggerPassiveVoiceLearning(
   images: QuickImageAttachment[],
-  onProfileUpdated?: (profile: UserStyleProfile, newCount?: number) => void
+  onProfileUpdated?: (profile: UserStyleProfile, newCount?: number) => void,
+  edit?: { original: string; sent: string }
 ): Promise<void> {
-  if (!Array.isArray(images) || images.length === 0) return;
+  if (!edit && !images.length) return;
 
   try {
     const authHeaders = await getAuthHeaders();
@@ -22,6 +23,7 @@ export async function triggerPassiveVoiceLearning(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
+        ...edit,
         images: images.slice(0, 10).map((img) => ({
           mimeType: img.mimeType,
           data: img.data,

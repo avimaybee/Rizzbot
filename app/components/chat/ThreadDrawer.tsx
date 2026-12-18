@@ -396,8 +396,8 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
 
           {renaming && (
             <div style={{ position: "fixed", inset: 0, zIndex: 80, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: "20px 20px calc(20px + env(safe-area-inset-bottom, 0px))" }} onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }}>
-              <div role="dialog" aria-modal="true" aria-label="Rename chat" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 380, maxHeight: "calc(100dvh - 40px)", overflowY: "auto", backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20, boxShadow: "0 18px 48px rgba(26,18,8,0.22)" }}>
-                <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 17, fontWeight: 700, color: "#1A1208", margin: 0 }}>Rename chat</h3>
+              <div role="dialog" aria-modal="true" aria-label="Rename chat" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 380, maxHeight: "calc(100dvh - 40px)", overflowY: "auto", backgroundColor: "#FDFAF5", borderRadius: 14, padding: 16, boxShadow: "var(--elevated-shadow)" }}>
+                <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 650, color: "#1A1208", margin: 0 }}>Rename chat</h3>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#6B5E52", marginTop: 4 }}>Give this conversation a short, recognizable title.</p>
                 <label htmlFor="rename-input" className="sr-only">Chat title</label>
                 <input
@@ -408,18 +408,18 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
                     if (e.key === "Escape") { if (!renameBusy) { setRenaming(null); setRenameError(null); } }
                     if (e.key === "Enter") { e.preventDefault(); void saveRename(); }
                   }}
-                  className="w-full mt-3 h-12 rounded-xl border border-[#E8E0D4] bg-white px-3.5 text-[15px] text-[#1A1208] outline-none transition-all focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15"
+                  className="w-full mt-3 h-10 rounded-[9px] border border-[#E8E0D4] bg-white px-3.5 text-[15px] text-[#1A1208] outline-none transition-all focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15"
                   style={{ fontFamily: "'DM Sans', sans-serif" }}
                 />
                 {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.4, color: "#A8401C", marginTop: 6 }}>{renameError}</p>}
                 <div className="flex gap-2 mt-4">
-                  <button type="button" onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }} disabled={renameBusy} className="cursor-pointer flex-1 rounded-full transition-colors hover:bg-[#F5EFE6]" style={{ height: 48, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "rgba(26,18,8,0.72)", opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
+                  <button type="button" onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }} disabled={renameBusy} className="cursor-pointer flex-1 rounded-full transition-colors hover:bg-[#F5EFE6]" style={{ height: 38, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "rgba(26,18,8,0.72)", opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
                   <button
                     type="button"
                     onClick={() => void saveRename()}
                     disabled={renameBusy}
                     className="cursor-pointer flex-1 rounded-full transition-all hover:opacity-95 active:scale-[0.99]"
-                    style={{ height: 48, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}
+                    style={{ height: 38, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}
                   >
                     {renameBusy ? "Saving…" : "Save"}
                   </button>
@@ -430,23 +430,23 @@ export function ThreadDrawer(props: ThreadDrawerProps) {
 
           {deleting && (
             <div style={{ position: "fixed", inset: 0, zIndex: 80, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: "20px 20px calc(20px + env(safe-area-inset-bottom, 0px))" }} onClick={() => { if (!deleteBusy) { setDeleting(null); setDeleteError(null); } }}>
-              <div role="dialog" aria-modal="true" aria-label="Delete chat" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 380, maxHeight: "calc(100dvh - 40px)", overflowY: "auto", backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20, boxShadow: "0 18px 48px rgba(26,18,8,0.22)" }}>
+              <div role="dialog" aria-modal="true" aria-label="Delete chat" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 380, maxHeight: "calc(100dvh - 40px)", overflowY: "auto", backgroundColor: "#FDFAF5", borderRadius: 14, padding: 16, boxShadow: "var(--elevated-shadow)" }}>
                 <div className="flex items-center justify-center mb-3" style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: "#FDF0F0", color: "#A8401C" }}>
                   <Trash2 size={18} />
                 </div>
-                <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 17, fontWeight: 700, color: "#1A1208", lineHeight: 1.3, overflowWrap: "anywhere", margin: 0 }}>Delete “{deleting.title}”?</h3>
+                <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 650, color: "#1A1208", lineHeight: 1.3, overflowWrap: "anywhere", margin: 0 }}>Delete “{deleting.title}”?</h3>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.62)", lineHeight: 1.5, marginTop: 8 }}>
                   This removes the conversation and its screenshots. Saved memory stays.
                 </p>
                 {deleteError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, lineHeight: 1.4, color: "#A8401C", marginTop: 8 }}>{deleteError}</p>}
                 <div className="flex flex-col gap-2 mt-5">
-                  <button type="button" autoFocus onClick={() => { setDeleting(null); setDeleteError(null); }} disabled={deleteBusy} className="cursor-pointer rounded-full transition-colors hover:bg-[#F5EFE6]" style={{ height: 48, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "rgba(26,18,8,0.72)", opacity: deleteBusy ? 0.5 : 1 }}>Cancel</button>
+                  <button type="button" autoFocus onClick={() => { setDeleting(null); setDeleteError(null); }} disabled={deleteBusy} className="cursor-pointer rounded-[9px] transition-colors hover:bg-[#F5EFE6]" style={{ height: 38, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "rgba(26,18,8,0.72)", opacity: deleteBusy ? 0.5 : 1 }}>Cancel</button>
                   <button
                     type="button"
                     onClick={() => void runDelete()}
                     disabled={deleteBusy}
-                    className="cursor-pointer rounded-full transition-all hover:opacity-95 active:scale-[0.99]"
-                    style={{ height: 48, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: deleteBusy ? 0.6 : 1 }}
+                    className="cursor-pointer rounded-[9px] transition-all hover:opacity-95 active:scale-[0.99]"
+                    style={{ height: 38, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, opacity: deleteBusy ? 0.6 : 1 }}
                   >
                     {deleteError ? "Retry" : deleteBusy ? "Deleting…" : "Delete chat"}
                   </button>

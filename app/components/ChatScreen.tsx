@@ -1,4 +1,5 @@
-import { suggestsReplies } from "../utils/replyIntent";
+import { withConfirmedSend } from "../utils/sentContext";
+import { suggestsReplies, pendingDraftIntent, editingSelection } from "../utils/replyIntent";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -1027,7 +1028,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const threadsRef = useRef(threads);
   threadsRef.current = threads;
   const [threadReload, setThreadReload] = useState(0);
-  const olderLoadRef = useRef(false);
+  const olderLoadRef = useRef<symbol | null>(null);
+  const olderAnchor = useRef<{ node: HTMLElement; top: number } | null>(null);
+  const [historyReady, setHistoryReady] = useState(false);
   const threadsInFlightRef = useRef(false);
   const threadsErrorCursorRef = useRef<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -1110,7 +1113,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const activeSendInfoRef = useRef<{ threadId?: string; turnId: string; isIncognito: boolean } | null>(null);
   const liveReplyKeysRef = useRef<Set<string>>(new Set());
   const streamedTextRef = useRef("");
-  const prevCompleteCountRef = useRef(0);
+  const pendingKeysRef = useRef(new Set<string>());
   const draftAnnounceRef = useRef<Set<string>>(new Set());
   const lastVoiceLearnRef = useRef<number>(0);
   const candidateIds = useRef<{ threadId: string; turnId: string } | null>(null);
@@ -1246,6 +1249,27 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
   }, [draftBucketKey]);
 
+  // Hand shared files to the same image preparation queue as paste and drag.
+  useEffect(() => {
+    if (isIncognito || routeThreadId || !window.location.hash.startsWith("#share=")) return;
+    const token = window.location.hash.slice(7);
+    const channel = new MessageChannel();
+    const finish = (files: File[]) => {
+      channel.port1.close();
+      window.clearTimeout(timeout);
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      if (files.length) setDroppedFiles(files);
+      else setSkippedNote("Couldn’t open that share. Attach up to 10 screenshots here.");
+    };
+    const timeout = window.setTimeout(() => finish([]), 4000);
+    channel.port1.onmessage = event => finish(event.data);
+    // Defer the single-use claim until after React's development effect replay.
+    const claim = window.setTimeout(() => {
+      navigator.serviceWorker?.controller?.postMessage({ type: "claim-screenshots", token }, [channel.port2]);
+    }, 0);
+    return () => { window.clearTimeout(claim); window.clearTimeout(timeout); channel.port1.close(); };
+  }, [isIncognito, routeThreadId]);
+
   // Press `/` on desktop (when not typing in a field) to focus composer
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1271,7 +1295,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     turnAbortRef.current = null;
     activeSendInfoRef.current = null;
     streamedTextRef.current = "";
-    olderLoadRef.current = false;
+    olderLoadRef.current = null;
+    olderAnchor.current = null;
+    setHistoryReady(false);
     setOlderError(null);
     setLoadingOlder(false);
     setPreparing(false);
@@ -1293,7 +1319,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     setSkippedNote(null);
     setMemoryNotice(null);
     followRef.current = true;
-    prevCompleteCountRef.current = 0;
+    pendingKeysRef.current.clear();
     liveReplyKeysRef.current.clear();
     if (isIncognito) {
       createdInViewRef.current = null;
@@ -1356,7 +1382,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         }
         // With cached content, a transient refresh failure keeps the transcript visible.
       })
-      .finally(() => { if (alive) setLoadingThread(false); });
+      .finally(() => { if (alive) { setLoadingThread(false); setHistoryReady(true); } });
     return () => { alive = false; };
   }, [isIncognito, routeThreadId, authUser, threadReload]);
 
@@ -1364,10 +1390,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (isIncognito || !cacheUid || !routeThreadId || !activeThread || activeThread.id !== routeThreadId) return;
     if (loadingThread) return;
     if (turns.some((turn) => turn.status === "pending" || turn.status === "drafting")) return;
+    const recent = turns.slice(-30);
+    const oldest = recent[0];
     writeCachedThread(cacheUid, routeThreadId, {
       thread: activeThread,
-      turns,
-      nextCursor: turnsCursor,
+      turns: recent,
+      nextCursor: turns.length > recent.length && oldest?.createdAt ? oldest.createdAt + "|" + oldest.id : turnsCursor,
     });
   }, [isIncognito, cacheUid, routeThreadId, activeThread, turns, turnsCursor, loadingThread]);
 
@@ -1472,6 +1500,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     followRef.current = nearBottom;
+    if (!nearBottom && el.scrollTop < 480 && !olderError) void loadOlderMessages();
     if (nearBottom) setPendingNewCount(0);
     setShowJump(!nearBottom && turns.length > 0 && !loadingThread && !threadError);
   };
@@ -1480,7 +1509,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     if (followRef.current) {
       requestAnimationFrame(() => {
         const el = scrollRef.current;
-        if (el) el.scrollTop = el.scrollHeight;
+        if (el && followRef.current) el.scrollTop = el.scrollHeight;
       });
     }
   }, [turns, pendingText, sending]);
@@ -1513,11 +1542,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
   // Count completed replies that arrive while the user is scrolled up.
   useEffect(() => {
-    const completeCount = turns.filter((turn) => turn.status === "complete").length;
-    const previous = prevCompleteCountRef.current;
-    prevCompleteCountRef.current = completeCount;
-    if (completeCount > previous && !followRef.current && !loadingThread && !threadError) {
-      setPendingNewCount((count) => count + (completeCount - previous));
+    const completed = turns.filter(t => t.status === "complete" && pendingKeysRef.current.has(t.localKey));
+    pendingKeysRef.current = new Set(turns.filter(t => t.status === "pending" || t.status === "drafting").map(t => t.localKey));
+    if (completed.length && !followRef.current && !loadingThread && !threadError) {
+      setPendingNewCount(count => count + completed.length);
       setShowJump(true);
     }
   }, [turns, loadingThread, threadError]);
@@ -1533,7 +1561,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     liveReplyKeysRef.current.clear();
     incognitoSession.current = `inc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     followRef.current = true;
-    prevCompleteCountRef.current = 0;
+    pendingKeysRef.current.clear();
     setTurns([]);
     setDraft("");
     setAttachments([]);
@@ -1692,10 +1720,26 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     const text = params?.overrideText ?? draft;
     const localAttachments = params?.overrideAttachments ?? [...attachments];
     const preservedKeys = params?.preservedKeys ?? [];
-    const activeQuote = params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
+    const selectedQuote = params?.overrideQuote !== undefined ? params.overrideQuote : quoteReply;
+    const quotedEdit = !draftRunning && selectedQuote?.turnId && selectedQuote.optionIndex !== undefined &&
+      editingSelection(text) && turns.some(x => x.id === selectedQuote.turnId && x.card)
+      ? { sourceTurnId: selectedQuote.turnId, tone: selectedQuote.tone, optionIndex: selectedQuote.optionIndex, bubbleIndex: selectedQuote.bubbleIndex, label: "Selected reply" } : null;
+    const activeQuote = quotedEdit ? null : selectedQuote;
     // Quote replies and refinements are mutually exclusive; never send both.
-    const activeRefine = activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine;
-    const directDraft = !params && !activeQuote && !draftRunning && suggestsReplies(text, localAttachments.length, turns.length === 0);
+    const activeRefine = quotedEdit || (activeQuote ? null : params?.overrideRefine ? { ...params.overrideRefine, label: "Selected reply" } : params?.overrideText !== undefined ? null : refine);
+    const running = turns.find(turn => turn.status === "drafting");
+    const intent = running && !params && !activeQuote && !activeRefine && !localAttachments.length
+      ? pendingDraftIntent(text) : "chat";
+    if (running && intent !== "chat") {
+      const route = routeUidRef.current;
+      setSending(true);
+      const stopped = await cancelDraft(running, true);
+      if (routeUidRef.current !== route || !viewAliveRef.current) return;
+      setSending(false);
+      if (!stopped) return;
+      if (intent === "cancel") { setDraft(""); return; }
+    }
+    const directDraft = intent === "replace" || !params && !activeQuote && !draftRunning && suggestsReplies(text, localAttachments.length, turns.length === 0);
     const sendAction = activeRefine ? "refine" : directDraft ? "draft" : params?.retryAction;
     const clearComposer = params?.clearComposer ?? true;
 
@@ -1775,7 +1819,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
           {
             mode: "incognito",
             turnId: turnKey,
-            draftInProgress: turns.some((turn) => turn.status === "drafting"),
+            draftInProgress: draftRunning && intent === "chat",
+            currentImageCount: localAttachments.length,
             text,
             images: imgs,
             priorTurns: prior,
@@ -2511,7 +2556,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingResumeKey, isIncognito, activeThreadId, applyThreadTitle, loadThreads]);
 
-  const cancelDraft = async (turn: UiTurn) => {
+  const cancelDraft = async (turn: UiTurn, superseded = false) => {
     if (cancelDraftBusyRef.current === turn.localKey) return;
     const tid = activeThreadId;
     cancelDraftBusyRef.current = turn.localKey;
@@ -2532,6 +2577,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       backgroundStreamsRef.current.delete(turn.localKey);
       setTurns((previous) => previous.map((existing) => existing.localKey === turn.localKey ? { ...existing, status: "draft_failed", failedCode: "aborted", failedMessage: "Stopped." } : existing));
       setAnnounce("Options stopped.");
+      if (superseded) return true;
       if (!isIncognito && tid) {
         try {
           const saved = await reconcileTurn(tid, turn.id);
@@ -2562,30 +2608,50 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
   };
 
+  useLayoutEffect(() => {
+    const anchor = olderAnchor.current;
+    olderAnchor.current = null;
+    const el = scrollRef.current;
+    if (anchor && el?.contains(anchor.node) && !followRef.current) {
+      // Native scroll anchoring may already have compensated some or all of the shift.
+      el.scrollTop += anchor.node.getBoundingClientRect().top - anchor.top;
+    }
+  }, [turns, turnsCursor]);
+
+  // Fill short viewports and handle someone already scrolling a cached transcript.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !turnsCursor || olderError || !historyReady || loadingOlder) return;
+    if (el.scrollHeight <= el.clientHeight + 80 || (!followRef.current && el.scrollTop < 480)) void loadOlderMessages();
+  }, [turnsCursor, historyReady, olderError, loadingOlder]);
+
   const loadOlderMessages = async () => {
     const tid = activeThreadId;
-    if (!tid || !turnsCursor || olderLoadRef.current || loadingOlder) return;
-    olderLoadRef.current = true;
+    if (!historyReady || !tid || !turnsCursor || olderLoadRef.current || loadingOlder) return;
+    const token = Symbol();
+    olderLoadRef.current = token;
     setLoadingOlder(true);
     setOlderError(null);
-    const height = scrollRef.current?.scrollHeight || 0;
-    const top = scrollRef.current?.scrollTop || 0;
     try {
       const result = await getThread(tid, { cursor: turnsCursor });
-      if (activeThreadIdRef.current !== tid) return;
-      followRef.current = false;
-      setTurns((previous) => [...(result.turns || []).filter((turn) => !previous.some((existing) => existing.id === turn.id)).map((turn) => (
-        turn.status === "stopped"
-          ? { ...turn, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", localKey: turn.id }
-          : { ...turn, status: turn.status === "expired" ? "failed" : turn.status, localKey: turn.id }
-      )), ...previous]);
+      if (activeThreadIdRef.current !== tid || olderLoadRef.current !== token) return;
+      if (!result.turns || result.nextCursor === turnsCursor) throw Error("Invalid history page");
+      // Measure at response time: the reader may still be scrolling during fetch.
+      const node = scrollRef.current?.querySelector<HTMLElement>("article[data-turn]");
+      if (node && !followRef.current) olderAnchor.current = { node, top: node.getBoundingClientRect().top };
+      const older = normalizeWireTurns(result.turns);
+      setTurns(previous => {
+        const ids = new Set(previous.map(turn => turn.id));
+        return [...older.filter(turn => !ids.has(turn.id)), ...previous];
+      });
       setTurnsCursor(result.nextCursor || null);
-      requestAnimationFrame(() => { if (scrollRef.current && activeThreadIdRef.current === tid) scrollRef.current.scrollTop = top + scrollRef.current.scrollHeight - height; });
     } catch {
-      if (activeThreadIdRef.current === tid) setOlderError("Couldn’t load older messages. Try again.");
+      if (olderLoadRef.current === token) setOlderError("Couldn’t load older messages.");
     } finally {
-      olderLoadRef.current = false;
-      if (activeThreadIdRef.current === tid) setLoadingOlder(false);
+      if (olderLoadRef.current === token) {
+        olderLoadRef.current = null;
+        setLoadingOlder(false);
+      }
     }
   };
 
@@ -2630,21 +2696,30 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
   };
 
-  const handleMarkSentReply = useCallback(async (sentText: string) => {
-    const snippet = sentText.replace(/\s+/g, " ").trim().slice(0, 140);
-    if (!snippet) return;
-    toast("Saved what you sent for Kai", "success");
-    if (isIncognito || !activeThreadId) return;
+  const handleMarkSentReply = useCallback(async (sentText: string, original?: string) => {
+    const snippet = sentText.replace(/\s+/g, " ").trim().slice(0, 240);
+    if (!snippet || isIncognito || !activeThreadId) return false;
     const existing = (activeThread?.context_note || "").trim();
-    const stripped = existing.replace(/(?:^|\n)Last sent: ".*?"$/m, "").trim();
-    const nextNote = stripped ? `${stripped}\nLast sent: "${snippet}"` : `Last sent: "${snippet}"`;
-    if (nextNote.length > 500) return;
+    const nextNote = withConfirmedSend(existing, snippet, appSettings.autoLearnVoice);
+    if (nextNote.length > 500) {
+      toast("Chat note is full. Shorten it before saving this reply.", "error");
+      return false;
+    }
     try {
       const updated = await updateThreadNote(activeThreadId, nextNote);
+      if (activeThreadIdRef.current !== activeThreadId) return true;
       setActiveThread(updated.thread);
       setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
-    } catch { /* non-blocking */ }
-  }, [isIncognito, activeThreadId, activeThread?.context_note, toast]);
+      toast("Saved what you sent for Kai", "success");
+      if (appSettings.autoLearnVoice && original && original.trim() !== sentText.trim()) {
+        void triggerPassiveVoiceLearning([], profile => applyLearnedProfile(profile), { original, sent: sentText });
+      }
+      return true;
+    } catch {
+      toast("Couldn’t save what you sent. Try again.", "error");
+      return false;
+    }
+  }, [isIncognito, activeThreadId, activeThread?.context_note, toast, appSettings.autoLearnVoice, applyLearnedProfile]);
 
   const handleNewIncognito = () => {
     if (isIncognito) {
@@ -2877,9 +2952,9 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                         </button>
                       </div>
                     )}
-                    <button type="button" onClick={() => void loadOlderMessages()} disabled={loadingOlder} className="cursor-pointer w-full mb-3 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 12, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", opacity: loadingOlder ? 0.6 : 1 }}>
-                      {loadingOlder ? "Loading…" : "Load older messages"}
-                    </button>
+                    {!olderError && <div role="status" className="h-6 text-center text-xs text-[#78695B]">
+                      {loadingOlder ? "Loading earlier messages…" : null}
+                    </div>}
                   </>
                 )}
                 {turns.map((t, turnIdx) => {
@@ -2939,7 +3014,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                   return (
                     <motion.article
                       key={t.localKey}
-                      initial={prefersReducedMotion ? false : { opacity: 0, y: 8 }}
+                      data-turn={t.id}
+                      initial={prefersReducedMotion || turnIdx < turns.length - 1 ? false : { opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                       style={{ marginBottom: 10 }}
@@ -3019,7 +3095,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                             </div>
                           </div>
                         </motion.div>
-                      ) : (
+                      ) : (t.userText.trim() || t.replyQuote || t.attachments.length > 0) ? (
                         <SwipeReplyWrap onQuote={quoteUser}>
                           <div className="group message-block flex flex-col items-end mb-1.5">
                             <div className="flex items-end justify-end gap-1 max-w-full" style={{ width: "100%" }}>
@@ -3100,7 +3176,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                             </div>
                           </div>
                         </SwipeReplyWrap>
-                      )}
+                      ) : null}
                       {t.status === "failed" || t.status === "draft_failed" ? (() => {
                         if (t.failedCode === "aborted") {
                           const stoppedText = completeBubbleText(t.assistantText || "");
@@ -3231,7 +3307,12 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                                 turnId={t.id}
                                 card={t.card || t.previewCard}
                                 preview={t.status === "drafting"}
-                                onMarkSent={(sentText) => void handleMarkSentReply(sentText)}
+                                privateSession={isIncognito}
+                                onMarkSent={isIncognito ? undefined : handleMarkSentReply}
+                                onMore={draftRunning || sending || preparing ? undefined : (tone, optionIndex) => void executeSend({
+                                  overrideText: "More like this", overrideAttachments: [], overrideQuote: null, clearComposer: false,
+                                  overrideRefine: { sourceTurnId: t.id, tone, optionIndex },
+                                })}
                                 onQuoteBubble={(q) => {
                                   applyQuoteReply(q);
                                   textareaRef.current?.focus();
@@ -3566,15 +3647,15 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
               onClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => { if (e.key === "Escape") cancelLeaveConfirm(); }}
-              style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 20, padding: 20 }}
+              style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 14, padding: 16 }}
             >
               <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>{leaveModalRestart ? "Start a new incognito chat?" : "Leave incognito chat?"}</h3>
               <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8 }}>
                 {leaveModalRestart ? "This clears the current incognito chat. Messages, draft, and images are discarded." : "This chat won’t be saved. Leaving discards it."}
               </p>
               <div className="flex gap-2 mt-4">
-                <button type="button" autoFocus onClick={cancelLeaveConfirm} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>{leaveModalRestart ? "Cancel" : "Stay"}</button>
-                <button type="button" onClick={confirmLeave} className="cursor-pointer flex-1" style={{ height: 48, borderRadius: 999, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>{leaveModalRestart ? "Start new chat" : "Leave chat"}</button>
+                <button type="button" autoFocus onClick={cancelLeaveConfirm} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 9, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>{leaveModalRestart ? "Cancel" : "Stay"}</button>
+                <button type="button" onClick={confirmLeave} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>{leaveModalRestart ? "Start new chat" : "Leave chat"}</button>
               </div>
             </motion.div>
           </motion.div>
@@ -3658,6 +3739,21 @@ function useIsDesktop(): boolean {
 
 function ChatImage({ srcOrKey, index, total, onOpen, onImageLoad }: { srcOrKey: string; index: number; total: number; onOpen: () => void; onImageLoad?: () => void }) {
   const [failed, setFailed] = useState(false);
+  const placeholder = useRef<HTMLDivElement>(null);
+  const [nearby, setNearby] = useState(false);
+  useEffect(() => {
+    const node = placeholder.current;
+    if (!node || nearby) return;
+    if (typeof IntersectionObserver === "undefined") { setNearby(true); return; }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        setNearby(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: "600px 0px" });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [nearby, srcOrKey]);
   if (failed || !srcOrKey) {
     return (
       <div style={{ width: 120, height: 90, borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#FDFAF5", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.5)" }}>
@@ -3673,8 +3769,8 @@ function ChatImage({ srcOrKey, index, total, onOpen, onImageLoad }: { srcOrKey: 
     );
   }
   return (
-    <div onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }} role="button" tabIndex={0} aria-label={`Open image ${index + 1} of ${total}`} style={{ cursor: "pointer" }}>
-      <R2Image srcOrKey={srcOrKey} alt={`Screenshot ${index + 1}`} onLoad={onImageLoad} style={{ width: 120, height: 90, borderRadius: 10, objectFit: "cover", border: "1px solid #E8E0D4" }} />
+    <div ref={placeholder} onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }} role="button" tabIndex={0} aria-label={`Open image ${index + 1} of ${total}`} style={{ cursor: "pointer", width: 120, height: 90, backgroundColor: "#EFE6DA", borderRadius: 10 }}>
+      {nearby && <R2Image srcOrKey={srcOrKey} alt={`Screenshot ${index + 1}`} onLoad={onImageLoad} style={{ width: 120, height: 90, borderRadius: 10, objectFit: "cover", border: "1px solid #E8E0D4" }} />}
     </div>
   );
 }

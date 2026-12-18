@@ -5,7 +5,7 @@ Rizzbot helps users read conversations, talk through relationship dynamics, and 
 ## Application
 
 - **Chat** provides a streaming conversation with Kai, screenshot context, reply decks, revisions, quoted replies, and saved threads. Reply options can generate while the conversation continues. A lone screenshot in a fresh chat starts drafting directly. Regular Chat can show three early replies from a parallel Ember high call while the full deck runs at max. Multiple screenshots without text get a single deeper read in regular Chat. [Mobile flow review](./MOBILE-REVIEW.md)
-- **Quick** turns text or screenshots into reply options across five tones.
+- **Quick** turns text or screenshots into reply options across up to five relevant tones.
 - **My Voice** combines a style quiz, sample analysis, and optional passive learning from screenshots.
 - **Memory** stores durable context across regular chats. Users can review, edit, and clear it in Settings.
 - **Incognito** keeps its conversation in the current view. It can read existing account context, while saving its turns and memory updates is disabled.
@@ -15,7 +15,7 @@ Rizzbot helps users read conversations, talk through relationship dynamics, and 
 
 The frontend uses React 19, TypeScript, Vite, React Router, and Tailwind CSS. Cloudflare Pages Functions serve the API, D1 stores application data, and R2 stores screenshots. Firebase provides authentication.
 
-AI calls go through OpenCode Go on the server using a hybrid stack: Muse Ember 1.1 drives regular Chat turn-1 (`minimal`), deeper emotional/screenshot reads (`medium`/`max`), full 5-tab reply decks and Quick Mode (`max`, with a DeepSeek high fallback), plus auto-titles, memory extraction, and voice learning (`minimal`). DeepSeek V4.1 Flash 1214 (`high`) handles surgical reply-line tweaks/revisions and all incognito (ZDR-only) traffic. Regular Chat also exposes a server-side `search_web` tool the model can use whenever it decides a live lookup helps. When search runs it uses Tavily when `TAVILY_API_KEY` is configured, otherwise one keyless Jina-backed DuckDuckGo provider, with Wikipedia as a bounded fallback only for encyclopedic queries; outcomes distinguish results, no matches, provider unavailable, and cancellation, and server-returned source links render as clickable links. Search is unavailable in incognito. Groq provides primary voice transcription.
+AI calls go through OpenCode Go on the server using a hybrid stack: Muse Ember 1.1 drives regular Chat turn-1 (`minimal`), deeper emotional/screenshot reads (`medium`/`max`), adaptive reply sets and Quick Mode (`max`, with a DeepSeek high fallback), plus auto-titles, memory extraction, and voice learning (`minimal`). DeepSeek V4.1 Flash 1214 (`high`) handles surgical reply-line tweaks/revisions and all incognito (ZDR-only) traffic. Regular Chat also exposes a server-side `search_web` tool the model can use whenever it decides a live lookup helps. When search runs it uses Tavily when `TAVILY_API_KEY` is configured, otherwise Groq when configured, then the keyless Jina-backed DuckDuckGo provider when neither key is available, with Wikipedia as a bounded fallback only for encyclopedic queries; outcomes distinguish results, no matches, provider unavailable, and cancellation, and server-returned source links render as clickable links. Search is unavailable in incognito. Groq provides primary voice transcription.
 
 ## Local development
 

@@ -683,7 +683,7 @@ export function SettingsScreen() {
                 last
                 checked={appSettings.autoLearnVoice}
                 label="Auto-learn your style"
-                description="Learn how you text from your screenshots."
+                description="Learn from your outgoing screenshots and edits you mark as sent."
                 onToggle={() => {
                   haptics.light();
                   void updateSetting({ autoLearnVoice: !appSettings.autoLearnVoice });

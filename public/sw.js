@@ -248,11 +248,41 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// Installed PWA share target. Keep files in memory, never cache them or forward
+// them to a server. A one-use fragment distinguishes concurrent shares.
+const shares = new Map();
+async function receiveShare(request) {
+  let token = "invalid";
+  try {
+    const form = await request.formData();
+    const files = form.getAll("screenshots");
+    if (files.length && files.length <= 10 &&
+        files.every(f => f instanceof File && /^image\/(png|jpeg|webp)$/.test(f.type)) &&
+        files.reduce((size, f) => size + f.size, 0) <= 50 * 1024 * 1024) {
+      token = crypto.randomUUID();
+      if (shares.size >= 3) shares.delete(shares.keys().next().value);
+      shares.set(token, { files, expires: Date.now() + 60000 });
+      setTimeout(() => shares.delete(token), 60000);
+    }
+  } catch { /* Open the composer with a recoverable error. */ }
+  return Response.redirect(new URL("/chat#share=" + token, self.location.origin), 303);
+}
+
+self.addEventListener("message", event => {
+  if (event.data?.type !== "claim-screenshots" || !event.ports[0]) return;
+  const share = shares.get(event.data.token);
+  shares.delete(event.data.token);
+  event.ports[0].postMessage(share && share.expires > Date.now() ? share.files : []);
+});
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
-  if (request.method !== "GET") return;
-
   const url = new URL(request.url);
+  if (request.method === "POST" && url.origin === self.location.origin && url.pathname === "/share") {
+    event.respondWith(receiveShare(request));
+    return;
+  }
+  if (request.method !== "GET") return;
   if (url.origin !== self.location.origin) return;
   // Never intercept API calls or our own service worker script.
   if (url.pathname.startsWith("/api/") || url.pathname === "/sw.js") return;

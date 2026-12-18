@@ -1055,7 +1055,7 @@ export function MyVoiceScreen() {
 
   const learnedSummary =
     sampleCount > 0
-      ? `${sampleCount} message${sampleCount === 1 ? "" : "s"} from chat screenshots · Auto-learn ${autoLearnOn ? "on" : "off"}`
+      ? `${sampleCount} message${sampleCount === 1 ? "" : "s"} from screenshots and confirmed edits · Auto-learn ${autoLearnOn ? "on" : "off"}`
       : autoLearnOn
         ? "Auto-learn is on — screenshots you share in chats will show up here."
         : "Auto-learn is off — turn it on in Settings to learn from chat screenshots.";

@@ -158,12 +158,12 @@ export function buildQuickModePrompt(params: {
 
   if (trimmedDraft) {
     sections.push(
-      `USER'S TENTATIVE DRAFT TO CRITIQUE & IMPROVE (critique this honestly in the summary field and outperform it across the 5 tabs):\n"${trimmedDraft}"`
+      `USER'S TENTATIVE DRAFT TO CRITIQUE & IMPROVE (critique this honestly in the summary field and offer useful improvements):\n"${trimmedDraft}"`
     );
   }
 
   sections.push(
-    `USER'S ABSTRACT TEXTING CADENCE (use primarily for the yourStyle tab; always prioritize their real messages visible in the screenshot first, and NEVER copy literal catchphrases):\n${formatAbstractStyleHints(styleProfile)}`
+    `USER'S ABSTRACT TEXTING CADENCE (use for every option; always prioritize their real messages visible in the screenshot first, and NEVER copy literal catchphrases):\n${formatAbstractStyleHints(styleProfile)}`
   );
 
   if (feedbackContext && feedbackContext.trim()) {

@@ -16,6 +16,7 @@ export interface SendTurnInput {
   priorTurns?: Array<{ role: "user" | "assistant"; text: string; createdAt?: string; cardSummary?: string; replyQuote?: ReplyQuote }>;
   sessionId?: string;
   draftInProgress?: boolean;
+  currentImageCount?: number;
 }
 
 export interface StreamCallbacks {
@@ -44,6 +45,7 @@ export async function sendChatTurn(input: SendTurnInput, cb: StreamCallbacks): P
           sessionId: input.sessionId,
           turnId: input.turnId,
           draftInProgress: input.draftInProgress,
+          currentImageCount: input.currentImageCount,
           ref: input.ref,
           replyQuote: input.replyQuote,
           action: input.action,

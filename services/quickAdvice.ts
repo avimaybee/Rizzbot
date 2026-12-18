@@ -303,6 +303,12 @@ export function normalizeQuickAdviceResponse(
       } else if (s.authentic.length > 0 && !isFallbackList(s.authentic, fallback.suggestions.authentic) && (s.real === fallbackReal || s.real.length === 0)) {
         s.real = s.authentic;
       }
+      if (safe.adaptive === true) {
+        for (const key of QUICK_STYLES) s[key] = normalizeStyleList(rawSuggestions[key], []);
+        s.witty = s.playful;
+        s.authentic = s.real;
+        return s;
+      }
       // Any tone still backed solely by the degraded fallback list means the
       // model failed to fill a required tab — surface that explicitly.
       const fallbackLists = new Set<SuggestionOption[]>([

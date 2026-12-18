@@ -36,6 +36,14 @@
       "purpose": "maskable"
     }
   ],
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [{ "name": "screenshots", "accept": ["image/jpeg", "image/png", "image/webp"] }]
+    }
+  },
   "shortcuts": [
     {
       "name": "New chat",

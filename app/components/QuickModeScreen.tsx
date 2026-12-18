@@ -129,7 +129,6 @@ export function QuickModeScreen() {
   const [yourDraft, setYourDraft] = useSessionState("quick_yourDraft", "", authUser?.uid);
   const [context, setContext] = useSessionState<ContextOption>("quick_context", "new", authUser?.uid);
   const [activeTone, setActiveTone] = useSessionState<Tone>("quick_tone", "Real", authUser?.uid);
-  const [showStyleTooltip, setShowStyleTooltip] = useState<string | null>(null);
   const [waitDismissed, setWaitDismissed] = useState(false);
   const prefersReducedMotion = useReducedMotion();
   const [screenshots, setScreenshots] = useState<string[]>([]);
@@ -302,8 +301,13 @@ export function QuickModeScreen() {
     return "";
   }, [result, isDegraded]);
 
+  const availableTones = toneOptions.filter(({ key }) => toneHasOptions(key));
+  const firstTone = availableTones[0]?.key;
+  useEffect(() => {
+    if (firstTone && !toneHasOptions(activeTone)) setActiveTone(firstTone);
+  }, [firstTone, activeTone, result]);
   const waitMessage = result?.suggestions?.wait?.trim() || "";
-  const showWaitBanner = Boolean(result && (waitMessage || result.shouldWait) && !waitDismissed);
+  const showWaitBanner = Boolean(result && firstTone && (waitMessage || result.shouldWait) && !waitDismissed);
 
   const clearPickedCopyTimer = () => {
     if (pickedCopyTimerRef.current !== null) {
@@ -669,7 +673,6 @@ export function QuickModeScreen() {
   };
 
 
-  const toneFade = useScrollFade();
   const personaFade = useScrollFade();
   const screenshotsFade = useScrollFade();
 
@@ -1495,16 +1498,18 @@ export function QuickModeScreen() {
               </div>
             )}
 
-            <div className="mt-2.5 flex items-center gap-2">
+            <div className="kai-quick-context mt-2.5 flex items-center gap-2">
               <label
                 className="flex-1 flex items-center justify-between gap-2 rounded-[10px] bg-[#FDFAF5] px-3"
                 style={{ height: 38, boxShadow: "0 0 0 1px rgba(26,18,8,0.09)" }}
               >
                 <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 500, color: "#56483C" }}>
-                  Relationship
+                  <span className="hidden min-[411px]:inline">Relationship</span>
+                  <span className="min-[411px]:hidden">Stage</span>
                 </span>
                 <select
-                  className="h-full cursor-pointer text-right bg-transparent outline-none"
+                  aria-label="Relationship stage"
+                  className="h-full min-w-0 flex-1 cursor-pointer text-right bg-transparent outline-none"
                   style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}
                   value={context}
                   onChange={event => { setContext(event.target.value as ContextOption); haptics.light(); }}
@@ -1729,25 +1734,21 @@ export function QuickModeScreen() {
               </div>
             )}
 
-            <div
+            {availableTones.length > 1 && <div
               className="sticky z-20 -mx-3 px-3 pt-1 pb-0.5"
               style={{ top: "env(safe-area-inset-top, 0px)", backgroundColor: "#F5EFE6" }}
             >
               <ToneRail
-                toneOptions={toneOptions}
-                toneHasOptions={toneHasOptions}
+                toneOptions={availableTones}
                 activeTone={activeTone}
                 onSelectTone={(key) => {
                   setActiveTone(key);
                   haptics.light();
                 }}
-                showStyleTooltip={showStyleTooltip}
-                onToggleStyleTooltip={(key) => setShowStyleTooltip((prev) => (prev ? null : key))}
-                scrollFade={toneFade}
               />
-            </div>
+            </div>}
 
-            <ReplyHeroCard
+            {selectedOption && <ReplyHeroCard
               selectedOption={selectedOption}
               optionCount={selectedOptions.length}
               activeTone={activeTone}
@@ -1768,7 +1769,7 @@ export function QuickModeScreen() {
                 haptics.light();
                 setCursor((prev) => ({ ...prev, [activeTone]: (prev[activeTone] + dir + selectedOptions.length) % selectedOptions.length }));
               }}
-            />
+            />}
 
             <PickedTray
               items={pickedItems}

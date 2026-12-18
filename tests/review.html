@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Kai · Blind review</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      --ink: #251a10;
+      --red: #a43c19;
+      --paper: #fffaf4;
+      --line: #e3d9cc;
+      --dim: #736254;
+      margin: 0;
+      background: #f6f0e7;
+      color: var(--ink);
+      font:
+        15px/1.45 system-ui,
+        sans-serif;
+    }
+    main,
+    footer > div {
+      max-width: 980px;
+      margin: auto;
+      padding: 0 20px;
+    }
+    header,
+    nav,
+    .row,
+    footer > div {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    header {
+      padding: 20px 0 12px;
+    }
+    strong {
+      font: bold 26px Georgia;
+      letter-spacing: -1px;
+    }
+    small,
+    .dim {
+      color: var(--dim);
+      font-size: 13px;
+    }
+    .right {
+      margin-left: auto;
+    }
+    button,
+    textarea {
+      font: inherit;
+      color: inherit;
+      border: 1px solid var(--line);
+      background: var(--paper);
+      border-radius: 10px;
+    }
+    button {
+      padding: 8px 13px;
+      font-size: 14px;
+      font-weight: 550;
+      cursor: pointer;
+      min-height: 38px;
+      touch-action: manipulation;
+    }
+    button:hover {
+      border-color: var(--red);
+    }
+    button:active {
+      transform: scale(0.97);
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    button.on,
+    .primary {
+      color: white;
+      background: var(--ink);
+      border-color: var(--ink);
+    }
+    :focus-visible {
+      outline: 3px solid #bb542a;
+      outline-offset: 2px;
+    }
+    progress {
+      width: 100%;
+      height: 5px;
+      border: none;
+      border-radius: 8px;
+      overflow: hidden;
+      display: block;
+      accent-color: var(--red);
+    }
+    progress::-webkit-progress-bar {
+      background: var(--line);
+    }
+    progress::-webkit-progress-value {
+      background: var(--red);
+    }
+    #body {
+      margin: 22px 0;
+    }
+    h1 {
+      font: normal clamp(24px, 3.4vw, 34px)/1.18 Georgia;
+      letter-spacing: -0.55px;
+      margin: 12px 0 18px;
+    }
+    h2 {
+      font-size: 16px;
+      margin: 0;
+    }
+    .pair {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin: 12px 0;
+    }
+    .card,
+    details {
+      border: 1px solid var(--line);
+      background: var(--paper);
+      border-radius: 16px;
+      box-shadow: 0 1px 2px #251a1006;
+      padding: 16px;
+      overflow-wrap: anywhere;
+      min-width: 0;
+    }
+    .picked {
+      box-shadow: inset 0 0 0 1px var(--red);
+      border-color: var(--red);
+    }
+    .label {
+      display: inline-grid;
+      place-items: center;
+      border-radius: 8px;
+      background: #eee5d9;
+      min-width: 30px;
+      height: 30px;
+      font-weight: 650;
+      font-size: 14px;
+    }
+    .picked .label,
+    .vote.on {
+      background: var(--red);
+      color: white;
+      border-color: var(--red);
+    }
+    .line {
+      white-space: pre-line;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding-top: 10px;
+      font-size: 16px;
+    }
+    .line + .line {
+      border-top: 1px solid var(--line);
+      margin-top: 9px;
+    }
+    .star {
+      border: 0;
+      padding: 0 5px;
+      width: 34px;
+      flex-shrink: 0;
+      color: var(--red);
+      font-size: 21px;
+    }
+    textarea {
+      padding: 10px;
+      width: 100%;
+      font-size: 16px;
+      resize: vertical;
+      min-height: 44px;
+    }
+    footer {
+      position: sticky;
+      bottom: 0;
+      background: #f6f0e7f7;
+      border-top: 1px solid var(--line);
+      padding: 11px 0 calc(11px + env(safe-area-inset-bottom));
+    }
+    footer[hidden] {
+      display: none;
+    }
+    footer button {
+      min-height: 44px;
+    }
+    .vote {
+      flex: 1;
+      font-size: 16px;
+    }
+    .quiet {
+      background: transparent;
+      border: 0;
+      color: var(--dim);
+    }
+    #map {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 5px;
+      margin: 15px 0;
+    }
+    #map button {
+      padding: 4px 0;
+      font-size: 13px;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 550;
+    }
+    details {
+      margin: 9px 0;
+      padding: 12px;
+    }
+    details details {
+      margin: 8px 0;
+    }
+    summary b {
+      display: inline-block;
+      color: var(--red);
+      min-width: 90px;
+    }
+    .tag {
+      font-size: 12px;
+      font-weight: 650;
+      letter-spacing: 1.2px;
+      text-transform: uppercase;
+      color: var(--red);
+    }
+    .note {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    #status {
+      margin-left: auto;
+      color: var(--dim);
+      font-size: 12px;
+    }
+    #status.warn {
+      color: var(--red);
+    }
+    .guide {
+      margin: 8px 0;
+      color: var(--dim);
+      font-size: 14px;
+    }
+    @media (max-width: 660px) {
+      main,
+      footer > div {
+        padding: 0 12px;
+      }
+      .pair {
+        grid-template-columns: 1fr;
+        gap: 8px;
+      }
+      .card {
+        padding: 11px;
+      }
+      .line {
+        font-size: 15px;
+      }
+      footer > div {
+        gap: 4px;
+      }
+      footer button {
+        padding: 5px 7px;
+      }
+      .vote {
+        font-size: 14px;
+      }
+      #map {
+        grid-template-columns: repeat(6, 1fr);
+      }
+      header {
+        gap: 5px;
+        padding-top: 10px;
+      }
+      footer button:first-child,
+      footer button:last-child {
+        min-width: 32px;
+        font-size: 18px;
+      }
+      header button {
+        padding: 5px 8px;
+        font-size: 13px;
+      }
+      #status {
+        order: 5;
+        width: 100%;
+      }
+      #all {
+        margin-left: auto;
+      }
+      #body {
+        margin: 14px 0;
+      }
+      .keys {
+        display: none;
+      }
+      summary b {
+        min-width: 0;
+        margin-right: 6px;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <strong>Kai</strong><small>Blind review</small
+      ><span class="right" id="status" role="status"></span
+      ><button id="all">Answers</button><button id="export">Export</button>
+    </header>
+    <progress aria-label="Questions answered"></progress>
+    <div id="body" aria-live="polite"></div>
+  </main>
+  <footer><div id="controls"></div></footer>
+  <script>
+    const { pairs, saved: s } = REVIEW_PAYLOAD;
+    const $ = (id) => document.getElementById(id),
+      esc = (t) =>
+        String(t)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+    const offline = location.protocol === "file:",
+      key = "kai.review." + s.key,
+      n = pairs.length;
+    const done = () => s.items.filter((a) => a.vote).length;
+    const name = (i, side) =>
+      ["Current", "Candidate"][s.items[i].flip ^ Number(side === "B")];
+    const answer = (i, side) =>
+      pairs[i].answers[s.items[i].flip ^ Number(side === "B")];
+    const outcome = (i) => {
+      const v = s.items[i].vote;
+      return !v
+        ? "Unanswered"
+        : s.revealed && ["A", "B"].includes(v)
+          ? name(i, v)
+          : v;
+    };
+    let summary = false,
+      filter = "",
+      busy = false,
+      dirty = false,
+      blocked = false;
+    const status = (t, w = false) => {
+      $("status").textContent = t;
+      $("status").className = w ? "warn" : "";
+    };
+    const cache = () => {
+      try {
+        localStorage.setItem(key, JSON.stringify(s));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const local = JSON.parse(localStorage.getItem(key));
+      if (
+        local &&
+        (offline || (local.revision === s.revision && local.pending))
+      ) {
+        Object.assign(s, local);
+        dirty = true;
+      }
+    } catch {}
+    async function save() {
+      s.pending = true;
+      dirty = true;
+      const cached = cache();
+      if (offline) {
+        status(
+          cached ? "Saved in this browser" : "Export to keep picks",
+          !cached,
+        );
+        return;
+      }
+      if (busy || blocked) return;
+      busy = true;
+      status("Saving…");
+      try {
+        while (dirty) {
+          dirty = false;
+          const r = await fetch("/save", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(s),
+            keepalive: true,
+          });
+          if (r.status === 409) {
+            blocked = true;
+            status("Another tab saved. Export before reloading.", true);
+            return;
+          }
+          if (!r.ok) throw Error();
+          s.revision = Number(await r.text());
+          s.pending = dirty;
+          cache();
+        }
+        status("Saved on this computer");
+      } catch {
+        dirty = true;
+        status(
+          cached ? "Browser backup · retrying" : "Save failed · export now",
+          true,
+        );
+        setTimeout(save, 4000);
+      } finally {
+        busy = false;
+      }
+    }
+    const button = (label, act, cls = "", disabled = false) =>
+      '<button data-action="' +
+      act +
+      '" class="' +
+      cls +
+      '" ' +
+      (disabled ? "disabled" : "") +
+      ">" +
+      label +
+      "</button>";
+    function cards(i, edit) {
+      const a = s.items[i];
+      return (
+        "<div class=pair>" +
+        ["A", "B"]
+          .map(
+            (side) =>
+              '<section class="card ' +
+              (a.vote === side ? "picked" : "") +
+              '"><div class=row><span class=label>' +
+              side +
+              "</span>" +
+              (s.revealed ? name(i, side) : "") +
+              (a.vote === side ? "<small>Picked</small>" : "") +
+              "</div>" +
+              answer(i, side)
+                .map((text, j) => {
+                  const id = side + "-" + j,
+                    star = a.stars.includes(id);
+                  return (
+                    "<div class=line>" +
+                    esc(text) +
+                    (answer(i, side).length > 1
+                      ? edit
+                        ? '<button class="right star" aria-pressed="' +
+                          star +
+                          '" aria-label="Star ' +
+                          side +
+                          " option " +
+                          (j + 1) +
+                          '" data-action="star' +
+                          id +
+                          '">' +
+                          (star ? "★" : "☆") +
+                          "</button>"
+                        : star
+                          ? " ★"
+                          : ""
+                      : "") +
+                    "</div>"
+                  );
+                })
+                .join("") +
+              "</section>",
+          )
+          .join("") +
+        "</div>"
+      );
+    }
+    function breakdown() {
+      if (!s.revealed) return "";
+      const rows = [...new Set(pairs.map((p) => p.kind))].map((kind) => {
+        const scores = pairs.flatMap((p, i) =>
+          p.kind === kind ? [outcome(i)] : [],
+        );
+        return (
+          "<tr><td>" +
+          kind +
+          "</td>" +
+          ["Current", "Candidate", "Tie", "Neither"]
+            .map((v) => "<td>" + scores.filter((x) => x === v).length + "</td>")
+            .join("") +
+          "</tr>"
+        );
+      });
+      return (
+        '<section style="margin-bottom:10px"><h2>By situation</h2><table style="width:100%;font-size:12px;text-align:left"><tr><th>Type</th><th>Current</th><th>Candidate</th><th>Tie</th><th>Neither</th></tr>' +
+        rows.join("") +
+        "</table></section>"
+      );
+    }
+    const prompts = {
+      Choices: "Which set gives you more lines you’d send? Star any favorites.",
+      Banter: "Which feels more like a friend?",
+      Humor: "Which lands better without trying too hard?",
+      Listening: "Which would make you want to keep talking?",
+      Edit: "Which edit would you keep?",
+      Depth: "Which helps you see the situation more clearly?",
+      Judgment: "Which read do you trust more?",
+      Momentum: "Which understands the dynamic better?",
+    };
+    function draw() {
+      const i = s.index,
+        a = s.items[i],
+        p = pairs[i],
+        count = done();
+      document.querySelector("progress").max = n;
+      document.querySelector("progress").value = count;
+      $("all").textContent = summary ? "Resume" : "Answers " + count + "/" + n;
+      document.querySelector("footer").hidden = summary;
+      if (summary) {
+        overview();
+        return;
+      }
+      $("body").innerHTML =
+        "<nav><span class=tag>" +
+        String(i + 1).padStart(2, "0") +
+        " / " +
+        n +
+        " · " +
+        p.kind +
+        "</span><small class=right>" +
+        count +
+        " answered</small></nav><h1>" +
+        esc(p.q) +
+        "</h1><p class=guide>" +
+        (prompts[p.kind] || "Which would you send or want to hear?") +
+        "</p>" +
+        cards(i, true) +
+        '<textarea rows=1 maxlength=600 aria-label="Optional note" placeholder="What landed or felt off? (optional)">' +
+        esc(a.note) +
+        '</textarea><p class="guide keys">A / B to choose · T for tie · N for neither · ← → to navigate · Picks advance automatically</p>';
+      $("controls").innerHTML =
+        button("‹", "back", "", i === 0) +
+        ["A", "Tie", "B", "Neither"]
+          .map((v) =>
+            button(v, "vote" + v, "vote " + (v === a.vote ? "on" : "")),
+          )
+          .join("") +
+        button(i === n - 1 ? "All" : "›", "next");
+      $("controls").firstChild.setAttribute("aria-label", "Previous");
+      $("controls").lastChild.setAttribute("aria-label", "Next");
+      document.querySelector("textarea").oninput = (e) => {
+        a.note = e.target.value;
+        save();
+      };
+    }
+    function overview() {
+      const count = done(),
+        available = [
+          "",
+          ...(s.revealed ? ["Current", "Candidate"] : ["A", "B"]),
+          "Tie",
+          "Neither",
+          "Unanswered",
+        ];
+      $("body").innerHTML =
+        "<div class=tag>Review sheet</div><h1>" +
+        count +
+        " of " +
+        n +
+        " answered</h1><div class=row>" +
+        (!s.revealed && count === n
+          ? button("Reveal results", "reveal", "primary")
+          : count < n
+            ? button("Next unanswered", "resume", "primary")
+            : "<b>Results revealed</b>") +
+        button("Expand all", "expand", "quiet") +
+        "</div><p class=guide>" +
+        (s.revealed
+          ? "Current is the previous Kai. Candidate is the new version."
+          : "Sides are shuffled per question. Reveal after all picks. Select a number to revisit it.") +
+        "</p><div id=map>" +
+        pairs
+          .map((p, i) =>
+            button(
+              i +
+                1 +
+                " · " +
+                ({ Neither: "N", Tie: "T" }[s.items[i].vote] ||
+                  s.items[i].vote ||
+                  "–"),
+              "go" + i,
+              s.items[i].vote ? "on" : "",
+            ),
+          )
+          .join("") +
+        "</div><div class=row>" +
+        available
+          .map((f) =>
+            button(
+              (f || "All") +
+                " " +
+                pairs.filter((_, i) => !f || outcome(i) === f).length,
+              "filter" + f,
+              f === filter ? "on" : "",
+            ),
+          )
+          .join("") +
+        "</div>" +
+        breakdown() +
+        pairs
+          .map((p, i) => {
+            const a = s.items[i];
+            if (filter && outcome(i) !== filter) return "";
+            const pick = ["A", "B"].includes(a.vote) ? answer(i, a.vote) : [];
+            const highlights = a.stars.map(
+              (id) => "★ " + answer(i, id[0])[Number(id.slice(2))],
+            );
+            return (
+              "<details><summary><b>" +
+              (i + 1) +
+              " · " +
+              outcome(i) +
+              "</b> " +
+              esc(p.q) +
+              "</summary>" +
+              cards(i, false) +
+              (a.note ? "<p class=note>" + esc(a.note) + "</p>" : "") +
+              button("Revisit", "go" + i) +
+              "</details>" +
+              (pick.length === 1 || highlights.length
+                ? '<div class="dim note" style="margin:0 12px 16px">' +
+                  esc(pick.length === 1 ? pick[0] : highlights.join("\n")) +
+                  "</div>"
+                : "")
+            );
+          })
+          .join("");
+    }
+    function go(i) {
+      s.index = i;
+      summary = false;
+      draw();
+      save();
+      scrollTo(0, 0);
+    }
+    function act(cmd, target) {
+      let i = s.index,
+        a = s.items[i];
+      if (cmd.startsWith("star")) {
+        const id = cmd.slice(4),
+          on = !a.stars.includes(id);
+        a.stars = on ? [...a.stars, id] : a.stars.filter((x) => x !== id);
+        target.textContent = on ? "★" : "☆";
+        target.setAttribute("aria-pressed", on);
+        save();
+        return;
+      }
+      if (cmd === "expand") {
+        const rows = [...document.querySelectorAll("details")],
+          open = rows.some((r) => !r.open);
+        rows.forEach((r) => (r.open = open));
+        target.textContent = open ? "Collapse all" : "Expand all";
+        return;
+      }
+      if (cmd.startsWith("filter")) {
+        filter = cmd.slice(6);
+        overview();
+        return;
+      }
+      if (cmd === "reveal") {
+        s.revealed = true;
+        filter = "";
+        save();
+      }
+      if (cmd === "resume") return go(s.items.findIndex((x) => !x.vote));
+      if (cmd.startsWith("go")) return go(Number(cmd.slice(2)));
+      if (cmd === "back" && i > 0) return go(i - 1);
+      if (cmd.startsWith("vote")) {
+        const editing = !!a.vote;
+        a.vote = cmd.slice(4);
+        if (!editing && done() < n) {
+          let j = (i + 1) % n;
+          while (s.items[j].vote) j = (j + 1) % n;
+          return go(j);
+        }
+        save();
+        summary = true;
+        filter = "";
+      }
+      if (cmd === "next") {
+        if (i < n - 1) return go(i + 1);
+        summary = true;
+      }
+      draw();
+      scrollTo(0, 0);
+    }
+    $("all").onclick = () => {
+      summary = !summary;
+      filter = "";
+      draw();
+      scrollTo(0, 0);
+    };
+    $("export").onclick = () => {
+      const results = pairs.map((p, i) => ({
+        id: i + 1,
+        category: p.kind,
+        question: p.q,
+        A: answer(i, "A"),
+        B: answer(i, "B"),
+        pick: s.items[i].vote,
+        winner: outcome(i),
+        note: s.items[i].note,
+        favorites: s.items[i].stars.map(
+          (id) => answer(i, id[0])[Number(id.slice(2))],
+        ),
+        ...(s.revealed ? { A_version: name(i, "A") } : {}),
+      }));
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(
+        new Blob([JSON.stringify({ round: s.key, results }, null, 2)], {
+          type: "application/json",
+        }),
+      );
+      a.download = "kai-review-" + done() + "-answers.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    document.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-action]");
+      if (b && !b.disabled) act(b.dataset.action, b);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (
+        summary ||
+        e.target.tagName === "TEXTAREA" ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        e.repeat
+      )
+        return;
+      const cmd = {
+        a: "voteA",
+        b: "voteB",
+        t: "voteTie",
+        n: "voteNeither",
+        arrowleft: "back",
+        arrowright: "next",
+      }[e.key.toLowerCase()];
+      if (cmd) {
+        e.preventDefault();
+        act(cmd);
+      }
+    });
+    summary = done() === n;
+    draw();
+    status(
+      offline
+        ? "Browser only · export when done"
+        : s.revision
+          ? "Saved on this computer"
+          : "Local autosave",
+    );
+    if (dirty) save();
+  </script>
+</html>

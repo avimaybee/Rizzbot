@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useReducedMotion } from "motion/react";
-import { Check, Copy, Pencil, Reply, ChevronRight, ChevronLeft, Send, X } from "lucide-react";
+import { Check, Copy, Pencil, Reply, ChevronRight, List, Send, X } from "lucide-react";
 import { ReplyHeroCard } from "./ReplyHeroCard";
 import { ToneRail, type Tone } from "./ToneRail";
 import { PickedTray, type PickedItem } from "./PickedTray";
 import { FriendSummaryCard } from "./FriendSummaryCard";
-import { useScrollFade } from "../../utils/useScrollFade";
 import { haptics } from "../../utils/haptics";
 import type { QuickAdviceResponse, SuggestionOption } from "../../../types";
 import type { ReplyQuote } from "../../../services/chatApi";
@@ -48,7 +47,9 @@ interface ChatReplyCardProps {
   onRefine?: (ref: { sourceTurnId: string; tone?: string; optionIndex?: number; bubbleIndex?: number; label: string }) => void;
   onQuoteBubble?: (quote: ReplyQuote) => void;
   onCopyLine?: (text: string) => void;
-  onMarkSent?: (text: string, tone: string) => void;
+  privateSession?: boolean;
+  onMore?: (tone: string, optionIndex: number) => void;
+  onMarkSent?: (text: string, original?: string) => Promise<boolean>;
 }
 
 function toDeck(card: any): { suggestions: Record<string, SuggestionOption[]>; summary?: string; shouldWait?: boolean; extracted?: string[] } | null {
@@ -71,17 +72,17 @@ function toRevision(card: any): { variations: Array<{ bubbles: Array<{ text: str
   return { variations: v, sourceTone: (card as any).sourceTone, sourceOptionIndex: (card as any).sourceOptionIndex };
 }
 
-export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, onCopyLine, onMarkSent }: ChatReplyCardProps) {
+export function ChatReplyCard({ turnId, card, preview, privateSession, onMore, onRefine, onQuoteBubble, onCopyLine, onMarkSent }: ChatReplyCardProps) {
   const { authUser, userId } = useAppContext();
   const prefersReducedMotion = useReducedMotion();
   const deck = toDeck(card);
-  const [detail, setDetail] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [sheetTone, setSheetTone] = useState<"All" | Tone>("All");
+  const sheetReturn = useRef<number | null>(null);
   const [editingChoice, setEditingChoice] = useState<{ key: string; tone: Tone; text: string } | null>(null);
   const [lastCopiedChoice, setLastCopiedChoice] = useState<{ key: string; tone: string; text: string } | null>(null);
   const [markedSentKey, setMarkedSentKey] = useState<string | null>(null);
   const sheet = useRef<HTMLDialogElement>(null);
-  const browse = useRef<HTMLButtonElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const revision = toRevision(card);
   const [activeTone, setActiveTone] = useState<Tone>("Real");
@@ -90,12 +91,15 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
   const [pickedCopied, setPickedCopied] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const [showTip, setShowTip] = useState<string | null>(null);
   const [feedbackVotes, setFeedbackVotes] = useState<Record<string, "helpful" | "off">>({});
   const copyTimer = useRef<number | null>(null);
   const sentPromptTimer = useRef<number | null>(null);
   const pickedTimer = useRef<number | null>(null);
-  const toneFade = useScrollFade();
+  useEffect(() => {
+    if (!sheetOpen || !sheet.current) return;
+    sheet.current.showModal();
+    sheet.current.querySelector(".kai-sheet-list")?.scrollTo(0, sheetReturn.current || 0);
+  }, [sheetOpen]);
 
   const pickedItems: PickedItem[] = useMemo(
     () => Object.entries(picked).map(([key, v]) => ({ key, tone: v.tone, text: v.text })),
@@ -145,22 +149,15 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
     return true;
   };
 
-  const handleMarkSent = (key: string, text: string, tone: string) => {
+  const handleMarkSent = async (key: string, text: string) => {
+    const original = key.startsWith("bubble-")
+      ? selected?.bubbles?.[Number(key.split("-").at(-1))]?.text
+      : choices.find(item => key === "choice-" + item.tone + "-" + item.index)?.text;
+    if (!await onMarkSent?.(text, original)) return;
     haptics.success();
     setMarkedSentKey(key);
     setLastCopiedChoice(null);
     if (sentPromptTimer.current) window.clearTimeout(sentPromptTimer.current);
-    onMarkSent?.(text, tone);
-    const suggestionType = safeToneKey(tone);
-    if (userId) {
-      void submitFeedback({
-        user_id: userId,
-        source: "chat_sent",
-        suggestion_type: suggestionType,
-        rating: 1,
-        metadata: { turnId, tone, sentText: text.slice(0, 240) },
-      }).catch(() => {});
-    }
   };
 
   const recordFeedback = (toneName: string, variation: number, rating: "helpful" | "off", bubbleIdx: number, suggestionType: FeedbackToneKey) => {
@@ -168,7 +165,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
     if (feedbackVotes[key] === rating) return;
     haptics.light();
     setFeedbackVotes((prev) => ({ ...prev, [key]: rating }));
-    if (authUser?.uid) {
+    if (!privateSession && authUser?.uid) {
       saveFeedback(authUser.uid, {
         source: "chat",
         suggestionType,
@@ -176,7 +173,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
         recommendedAction: deck?.summary || "",
       });
     }
-    if (userId) {
+    if (!privateSession && userId) {
       void submitFeedback({
         user_id: userId,
         source: "chat",
@@ -231,20 +228,11 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
     };
 
     return (
-      <section aria-label="Revised reply" className="mt-2 rounded-[14px] bg-[#FDFAF5] p-3" style={{ boxShadow: "0 0 0 1px rgba(26,18,8,0.085), 0 1px 2px rgba(26,18,8,0.035)" }}>
-        <div className="flex items-center justify-between gap-2" style={{ marginBottom: 6 }}>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 600, letterSpacing: "0.09em", textTransform: "uppercase", color: "rgba(26,18,8,0.52)", margin: 0 }}>
-            Revised reply
-          </p>
-          {variations.length > 1 && (
-            <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "rgba(26,18,8,0.48)", whiteSpace: "nowrap" }}>
-              {variationIdx + 1}/{variations.length}
-            </span>
-          )}
-        </div>
+      <section aria-label="Revised reply" className="kai-reply-card mt-1.5">
         {revisedOption ? (
           <>
             <ReplyHeroCard
+              toolbarLabel={<span>Revised reply</span>}
               selectedOption={revisedOption}
               optionCount={variations.length}
               activeTone="Revised"
@@ -269,13 +257,12 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
               }}
             />
             {(onQuoteBubble || onRefine) && (
-              <div className="mt-2 pt-2 flex flex-wrap items-center gap-1.5 border-t border-[#E8E0D4]">
+              <div className="kai-reply-actions">
                 {onQuoteBubble && (
                   <button
                     type="button"
                     onClick={() => quoteRevision(revisedText)}
-                    className="cursor-pointer inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
-                    style={{ height: 32, borderRadius: 8, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", padding: "0 10px" }}
+                    className="kai-reply-quote"
                   >
                     <Reply size={12} strokeWidth={2.2} color="#C8522A" />
                     Reply to this
@@ -285,8 +272,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
                   <button
                     type="button"
                     onClick={() => refineRevision()}
-                    className="cursor-pointer inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
-                    style={{ height: 32, borderRadius: 8, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#9E3B1A", padding: "0 8px" }}
+                    className="kai-reply-refine"
                   >
                     Refine
                   </button>
@@ -356,7 +342,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
               type="button"
               onClick={() => setEditingChoice(null)}
               className="cursor-pointer px-2.5 rounded-md text-[12px] font-medium text-[#6B5E52] hover:bg-black/5"
-              style={{ height: 28, border: "none", background: "transparent" }}
+              style={{ minHeight: 40, border: "none", background: "transparent" }}
             >
               Cancel
             </button>
@@ -370,7 +356,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
                 setEditingChoice(null);
               }}
               className="cursor-pointer inline-flex items-center gap-1 px-2.5 rounded-md text-[12px] font-semibold text-white disabled:opacity-40"
-              style={{ height: 28, border: "none", backgroundColor: "#A8401C" }}
+              style={{ minHeight: 40, border: "none", backgroundColor: "#A8401C" }}
             >
               <Copy size={12} /> Copy edited
             </button>
@@ -418,10 +404,10 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
               title="Pick lines or refine"
               aria-label={`Open ${tone} ${index + 1} to pick or refine`}
               onClick={() => {
+                sheetReturn.current = sheet.current?.open ? sheet.current.querySelector(".kai-sheet-list")?.scrollTop ?? 0 : null;
                 sheet.current?.close();
                 setActiveTone(tone);
                 setCursor(prev => ({ ...prev, [tone]: index }));
-                setDetail(true);
                 requestAnimationFrame(() => back.current?.focus());
               }}
             >
@@ -435,7 +421,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
             <button
               type="button"
               className="kai-choice-sent-btn"
-              onClick={() => handleMarkSent(key, lastCopiedChoice.text, lastCopiedChoice.tone)}
+              onClick={() => handleMarkSent(key, lastCopiedChoice.text)}
             >
               <Send size={10.5} /> I sent this
             </button>
@@ -475,21 +461,9 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
         onRemove={(key) => { setPicked((p) => { const n = { ...p }; delete n[key]; return n; }); resetPickedCopied(); }}
         onClear={() => { setPicked({}); resetPickedCopied(); }}
       />;
-  const compact = !deck.summary && choices.length > 0;
-  if (compact && !detail) {
-    const availableTones = toneOptions.filter(({ key }) => choices.some((c) => c.tone === key));
-    return (
-      <section aria-label="Reply options" className="kai-choices">
-        {choices.slice(0, 3).map(renderChoice)}
-        {!preview && choices.length > 3 && <button className="kai-browse" ref={browse} type="button" aria-haspopup="dialog" onClick={() => {
-          setSheetTone("All");
-          sheet.current?.showModal();
-          sheet.current?.querySelector(".kai-sheet-list")?.scrollTo(0, 0);
-        }}>Browse all {choices.length} replies <ChevronRight size={14} /></button>}
-        {feedback}
-        {copyError && <p role="alert">{copyError}</p>}
-        {tray}
-        <dialog ref={sheet} className="kai-sheet" aria-label="All replies" onClick={e => {
+  const availableTones = toneOptions.filter(({ key }) => hasOptions(key));
+  const allReplies = sheetOpen && (
+        <dialog ref={sheet} onClose={() => setSheetOpen(false)} className="kai-sheet" aria-label="All replies" onClick={e => {
           if (e.target === sheet.current) sheet.current.close();
         }}>
           <div className="kai-sheet-handle" aria-hidden="true" />
@@ -498,7 +472,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
             <button type="button" aria-label="Close replies" onClick={() => sheet.current?.close()}><X size={17} /></button>
           </header>
           {availableTones.length > 1 && (
-            <div className="kai-sheet-tabs no-scrollbar" role="tablist" aria-label="Filter replies by vibe">
+            <div className="kai-sheet-tabs no-scrollbar" role="group" aria-label="Filter replies by vibe">
               <button
                 type="button"
                 className="kai-sheet-tab"
@@ -531,9 +505,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
           {feedback}
           {copyError && <p role="alert">{copyError}</p>}
         </dialog>
-      </section>
-    );
-  }
+  );
 
   const optionIdx = options.length ? cur % options.length : 0;
 
@@ -569,30 +541,21 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
 
   return (
     <div className="space-y-2 mt-1.5">
-      <section
-        aria-label="Reply options"
-        style={{
-          backgroundColor: "#FDFAF5",
-          boxShadow: "0 0 0 1px rgba(26, 18, 8, 0.085), 0 1px 2px rgba(26, 18, 8, 0.035)",
-          borderRadius: 14,
-          padding: "8px 11px 10px",
-        }}
-      >
-        {compact && <button className="kai-browse" style={{ minHeight: 28, padding: "0 2px", marginBottom: 2, fontSize: 12 }} type="button" ref={back} onClick={() => {
-          setDetail(false);
-          requestAnimationFrame(() => browse.current?.focus());
-        }}><ChevronLeft size={14} /> All replies</button>}
+      <section aria-label="Reply options" className="kai-reply-card">
+        {allReplies}
+        {feedback}
         <ToneRail
-          toneOptions={toneOptions}
-          toneHasOptions={hasOptions}
+          toneOptions={availableTones}
           activeTone={resolvedTone}
           onSelectTone={(k) => { setActiveTone(k); haptics.light(); }}
-          showStyleTooltip={showTip}
-          onToggleStyleTooltip={(k) => setShowTip((p) => (p ? null : k))}
-          onCloseStyleTooltip={() => setShowTip(null)}
-          scrollFade={toneFade}
         />
         <ReplyHeroCard
+          noTopMargin
+          toolbarLabel={choices.length > 1 ? (
+            <button type="button" className="kai-browse" ref={back} aria-haspopup="dialog" aria-label="All replies" onClick={() => setSheetOpen(true)}>
+              <List size={14} /> All replies <span>{choices.length}</span>
+            </button>
+          ) : undefined}
           selectedOption={selected}
           optionCount={options.length}
           activeTone={resolvedTone}
@@ -607,6 +570,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
           onFeedback={(rating, idx) => recordFeedback(resolvedTone, cur, rating, idx, safeToneKey(resolvedTone))}
           feedbackVotes={feedbackVotes}
           onQuoteBubble={onQuoteBubble ? (bubbleText, idx) => quoteActiveOption(bubbleText, idx) : undefined}
+          onMore={onMore ? () => onMore(safeToneKey(resolvedTone), optionIdx) : undefined}
           onRefine={onRefine ? (_bubbleText, idx) => refineActiveOption(idx) : undefined}
           onSelectVariation={(i) => { haptics.light(); setCursor((p) => ({ ...p, [resolvedTone]: i })); }}
           onDragEnd={({ offset, velocity }) => {
@@ -617,14 +581,13 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
             setCursor((p) => ({ ...p, [resolvedTone]: (cur + dir + options.length) % options.length }));
           }}
         />
-        <div className="mt-2 pt-2 flex flex-wrap items-center gap-1.5 border-t border-[#E8E0D4]">
+        <div className="kai-reply-actions">
           {onQuoteBubble && (
             <button
               type="button"
               onClick={() => quoteActiveOption()}
               disabled={!selected}
-              className="cursor-pointer inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
-              style={{ height: 32, borderRadius: 8, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", backgroundColor: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", padding: "0 10px" }}
+              className="kai-reply-quote"
             >
               <Reply size={12} strokeWidth={2.2} color="#C8522A" />
               Reply to this
@@ -635,8 +598,7 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
               type="button"
               onClick={() => refineActiveOption()}
               disabled={!selected}
-              className="cursor-pointer inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
-              style={{ height: 32, borderRadius: 8, border: "none", backgroundColor: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#9E3B1A", padding: "0 8px" }}
+              className="kai-reply-refine"
             >
               Refine
             </button>
@@ -649,30 +611,20 @@ export function ChatReplyCard({ turnId, card, preview, onRefine, onQuoteBubble, 
               void copyText(text, `copyall-${resolvedTone}-${cur}`, "Copied", { tone: resolvedTone });
             }}
             disabled={!selected}
-            className="cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98] ml-auto hover:opacity-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
-            style={{
-              height: 32,
-              borderRadius: 8,
-              border: "none",
-              backgroundColor: copiedKey === `copyall-${resolvedTone}-${cur}` ? "#4A694D" : "#A8401C",
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 12.5,
-              fontWeight: 600,
-              color: "#FFFFFF",
-              padding: "0 12px",
-            }}
+            className="kai-reply-copy"
+            data-copied={copiedKey === `copyall-${resolvedTone}-${cur}`}
           >
             {copiedKey === `copyall-${resolvedTone}-${cur}` ? <Check size={13} strokeWidth={2.5} /> : <Copy size={12.5} strokeWidth={2} />}
             {copiedKey === `copyall-${resolvedTone}-${cur}` ? "Copied" : "Copy"}
           </button>
         </div>
-        {onMarkSent && lastCopiedChoice?.key === `copyall-${resolvedTone}-${cur}` && markedSentKey !== `copyall-${resolvedTone}-${cur}` && (
+        {onMarkSent && lastCopiedChoice && (lastCopiedChoice.key === `copyall-${resolvedTone}-${cur}` || lastCopiedChoice.key.startsWith(`bubble-${resolvedTone}-${cur}-`)) && (
           <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-[#EDF3ED] px-2.5 py-1.5 text-[12px] text-[#365a3c]">
             <span>Copied to clipboard</span>
             <button
               type="button"
               className="kai-choice-sent-btn"
-              onClick={() => handleMarkSent(`copyall-${resolvedTone}-${cur}`, lastCopiedChoice.text, resolvedTone)}
+              onClick={() => handleMarkSent(lastCopiedChoice.key, lastCopiedChoice.text)}
             >
               <Send size={10.5} /> I sent this
             </button>

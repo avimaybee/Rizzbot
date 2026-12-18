@@ -2252,21 +2252,21 @@ export function HistoryScreen() {
                 className="flex flex-col items-center justify-center px-5"
                 style={{
                   backgroundColor: "#FDFAF5",
-                  borderRadius: 16,
+                  borderRadius: 12,
                   border: "1px dashed rgba(26,18,8,0.16)",
-                  padding: "28px 20px",
+                  padding: "18px 16px",
                 }}
               >
                 <div
                   className="mb-3 flex items-center justify-center"
-                  style={{ width: 56, height: 56, borderRadius: "50%", backgroundColor: "#F5E8E0" }}
+                  style={{ width: 36, height: 36, borderRadius: 10, backgroundColor: "#F5E8E0" }}
                 >
-                  <MessageSquare size={26} strokeWidth={1.5} color="#C8522A" />
+                  <MessageSquare size={19} strokeWidth={1.5} color="#C8522A" />
                 </div>
                 <p
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 15.5,
+                    fontSize: 14,
                     fontWeight: 600,
                     color: "#1A1208",
                     marginBottom: 6,
@@ -2282,7 +2282,7 @@ export function HistoryScreen() {
                 <p
                   style={{
                     fontFamily: "'DM Sans', sans-serif",
-                    fontSize: 13.5,
+                    fontSize: 13,
                     color: "#6B5E52",
                     textAlign: "center",
                     marginBottom: hasActiveSearchOrFilter ? 0 : 16,
@@ -2300,19 +2300,18 @@ export function HistoryScreen() {
                     onClick={() => navigate("/quick")}
                     className="hover-scale fade-press"
                     style={{
-                      backgroundColor: "#C8522A",
+                      backgroundColor: "#A8401C",
                       color: "#FFFFFF",
                       border: "none",
-                      borderRadius: 100,
-                      width: "100%",
-                      maxWidth: 280,
+                      borderRadius: 9,
+                      width: "fit-content",
                       margin: "0 auto",
-                      padding: "12px 20px",
+                      padding: "9px 16px",
                       fontFamily: "'DM Sans', sans-serif",
-                      fontSize: 14.5,
+                      fontSize: 13,
                       fontWeight: 600,
                       cursor: "pointer",
-                      boxShadow: "0 4px 12px rgba(200,82,42,0.18)",
+                      boxShadow: "var(--surface-shadow)",
                     }}
                   >
                     Open Quick
@@ -2524,8 +2523,8 @@ export function HistoryScreen() {
                 tabIndex={-1}
                 style={{
                   backgroundColor: "#FDFAF5",
-                  borderRadius: 20,
-                  padding: 20,
+                  borderRadius: 14,
+                  padding: 16,
                   border: "1px solid rgba(26,18,8,0.09)",
                   boxShadow: "0 20px 60px rgba(26,18,8,0.18)",
                   outline: "none",
@@ -2533,7 +2532,7 @@ export function HistoryScreen() {
               >
                 <div className="flex items-center gap-3 mb-3">
                   <div style={{ width: 40, height: 40, borderRadius: "50%", backgroundColor: "#F5E8E0", display: "flex", alignItems: "center", justifyContent: "center" }}>
-                    <AlertCircle size={20} strokeWidth={1.8} color="#C8522A" />
+                    <AlertCircle size={20} strokeWidth={1.8} color="#A8401C" />
                   </div>
                   <p id="delete-session-title" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 17, fontWeight: 600, color: "#1A1208" }}>
                     Delete Session?
@@ -2568,8 +2567,8 @@ export function HistoryScreen() {
                     disabled={isDeletingDialog}
                     style={{
                       flex: 1,
-                      height: 48,
-                      borderRadius: 100,
+                      height: 38,
+                      borderRadius: 9,
                       backgroundColor: "transparent",
                       border: "1px solid #E8E0D4",
                       color: "rgba(26,18,8,0.65)",
@@ -2587,9 +2586,9 @@ export function HistoryScreen() {
                     disabled={isDeletingDialog}
                     style={{
                       flex: 1,
-                      height: 48,
-                      borderRadius: 100,
-                      backgroundColor: "#C8522A",
+                      height: 38,
+                      borderRadius: 9,
+                      backgroundColor: "#A8401C",
                       border: "none",
                       color: "#FFFFFF",
                       fontFamily: "'DM Sans', sans-serif",

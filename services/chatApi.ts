@@ -276,7 +276,7 @@ export async function uploadChatImages(threadId: string, turnId: string, images:
   return data.keys;
 }
 
-export type LedgerKind = "self" | "person" | "preference" | "event";
+export type LedgerKind = "self" | "person" | "preference" | "event" | "shared" | "open";
 
 export interface LedgerEntry {
   id: string;

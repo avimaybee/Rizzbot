@@ -1,3 +1,6 @@
+import { textingStream } from "../../lib/texting";
+import { collectingScreenshots, requestsWeb, turnCapabilities, relevantMemories, mutualReferences, senderCorrection, CORRECTION_GUIDANCE } from "../../lib/turnIntent";
+import { mechanicalRevision } from "../../lib/chatEngine";
 import { CHAT_TURN_TIMEOUT_MS, modelTimeoutMs } from "../../lib/chatTiming";
 import { corsHeadersFor } from "../../lib/cors";
 import { telemetry } from "../../lib/telemetry";
@@ -52,7 +55,7 @@ const MAX_TEXT = 12_000;
 const MAX_IMAGES = 10;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const GENERATION_DEADLINE_MS = CHAT_TURN_TIMEOUT_MS;
-const SEARCH_LOOKUP_DEADLINE_MS = 8_000;
+const SEARCH_LOOKUP_DEADLINE_MS = 10_000;
 const INCOGNITO_SEARCH_ADDENDUM = "\n\nIncognito mode: web search is disabled in this chat. If the user asks you to search the web or look something up online, say plainly that search isn't available in incognito and suggest starting a regular chat. Do not claim to have searched or invent live sources.";
 
 type Mode = "regular" | "incognito";
@@ -256,7 +259,7 @@ async function callMemoryExtract(args: {
     model: EMBER_MODEL_ID,
     effort: "minimal",
     system:
-      "Extract ONLY the memory change the user explicitly requested in this chat excerpt. Return ONLY JSON matching {\"upserts\": [{\"id\": \"existing id when updating\", \"text\": \"...\", \"label\": \"...\"?}], \"deletes\": [{\"id\": \"existing id\"}]}. Use deletes when the user asks to forget/remove an existing memory, upserts with an existing id when they correct/update one, and upserts without id to add a new durable fact they asked to remember. Include ONLY facts the user stated about themselves or their life (name, important people, preferences, durable context), max 3 upserts and 3 deletes, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If they did not ask for a memory change, return {\"upserts\": [], \"deletes\": []}.",
+      "Extract ONLY the memory change the user explicitly requested in this chat excerpt. Return ONLY JSON matching {\"upserts\": [{\"id\": \"existing id when updating\", \"text\": \"...\", \"label\": \"...\"?}], \"deletes\": [{\"id\": \"existing id\"}]}. Use deletes when the user asks to forget/remove an existing memory, upserts with an existing id when they correct/update one, and upserts without id to add a new durable fact they asked to remember. Include person for named people and kind (self, person, event, preference, shared for explicitly mutual references, open for unresolved events). Include ONLY facts the user stated about themselves or their life (name, important people, preferences, durable context), max 3 upserts and 3 deletes, each 250 chars or less. Never include moods, message transcripts, guesses about other people, or assistant chatter. If they did not ask for a memory change, return {\"upserts\": [], \"deletes\": []}.",
     userContent: `EXISTING MEMORIES (data):\n${existingList}\n\nCHAT EXCERPT (data):\n${args.excerpts.join("\n").slice(-4000)}`,
     signal: args.signal,
     responseFormatJson: true,
@@ -381,6 +384,9 @@ function inlineImagesToParts(inline: unknown): { parts: Array<{ mimeType: string
  * candidate only if nothing streamed yet, so the user never sees duplicated
  * or spliced text.
  */
+const exactWording = (request: string) =>
+  /\b(?:verbatim|transcrib\w*|exact (?:text|wording|quote)|word for word|what exactly did|what did .+ say exactly)\b/i.test(request);
+
 async function callConversationalStream(args: {
   apiKey: string;
   sessionTag: string;
@@ -389,12 +395,14 @@ async function callConversationalStream(args: {
   messages: Array<{ role: string; content: any }>;
   tools?: any[];
   signal: AbortSignal;
+  verbatim?: boolean;
   onText: (t: string) => Promise<void>;
 }): Promise<{ toolCalls: ModelToolCall[]; model: string }> {
   let lastError: any = null;
   for (const cand of args.candidates) {
     if (args.signal.aborted) throw lastError || new Error("aborted");
     let streamedAny = false;
+    const write = args.verbatim ? args.onText : textingStream(args.onText);
     try {
       return await streamModelReply({
         apiKey: args.apiKey,
@@ -405,7 +413,7 @@ async function callConversationalStream(args: {
         messages: args.messages,
         tools: args.tools,
         signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
-        onText: async (t) => { streamedAny = true; await args.onText(t); },
+        onText: async (t) => { streamedAny = true; await write(t); },
       });
     } catch (e: any) {
       lastError = e;
@@ -787,7 +795,12 @@ export async function onRequest(context: any) {
   const threadNote = typeof thread.context_note === "string" ? thread.context_note : "";
 
   // Multimodal conversation memory: allocate up to 10 most recent R2 keys across current turn -> recent history turns
-  const MAX_PER_CALL = 10;
+  // Revisions of a selected line already have all sibling text. Mechanical edits
+  // don't need a single R2 read. For "more like this", retain visual context.
+  const selectedSource = actionRevisionRef && action === "refine" ? resolveRevisionSource(refCard, actionRevisionRef) : null;
+  const localEdit = selectedSource && mechanicalRevision(text, selectedSource, actionRevisionRef?.bubbleIndex);
+  const collecting = !action && !replyQuote && collectingScreenshots(text, historyChrono.map(row => row.user_text || ""));
+  const MAX_PER_CALL = localEdit || collecting ? 0 : 10;
   const allocatedKeys: string[] = [];
   const pushKey = (k: string) => {
     if (allocatedKeys.length < MAX_PER_CALL && !allocatedKeys.includes(k)) allocatedKeys.push(k);
@@ -852,6 +865,12 @@ export async function onRequest(context: any) {
   imageParts.unshift(...olderParts);
   const currentTurnParts = attachmentKeys.map((k) => hydratedPartsByKey.get(k)).filter((x): x is { mimeType: string; data: string } => Boolean(x));
 
+  const corrected = senderCorrection(text);
+  const capabilities = (tools: any[] = []) => CHAT_SI_V1 + turnCapabilities(
+    currentTurnParts.length, imageParts.length - currentTurnParts.length, unavailable,
+    ledgerRevision < 0 ? "unavailable" : userSettings.autoSaveMemory ? "automatic learning enabled" : "explicit saves only",
+    tools.map(tool => tool.function.name)
+  ) + (corrected ? CORRECTION_GUIDANCE : "");
   const models = pickModels("regular");
   const sessionBase = `rizzbot-chat-${threadId}`;
   const chatCandidates: ModelCandidate[] = [
@@ -955,10 +974,11 @@ export async function onRequest(context: any) {
             ? [...baseMessages, { role: "assistant", content: assistantText }, { role: "user", content: dataMessage }]
             : [...baseMessages, { role: "assistant", content: "(searching the web - now answer directly)" }, { role: "user", content: dataMessage }];
           const cont = await callConversationalStream({
+            verbatim: exactWording(text),
             apiKey,
             sessionTag: `${sessionBase}-search`,
             candidates: chatCandidates,
-            system: withTimeContext(CHAT_SI_V1, timeRequest),
+            system: withTimeContext(capabilities(), timeRequest),
             messages: answerMessages,
             signal: turnAbort.signal,
             onText: async (t) => {
@@ -1073,6 +1093,11 @@ export async function onRequest(context: any) {
         return;
       }
 
+      if (collecting) {
+        assistantText = text.trim() ? "okay, i’ll wait" : "";
+        await commitTurn();
+        return;
+      }
       // Explicit draft/refine actions bypass the conversational call
       if (action === "draft" || action === "refine") {
         await send({ type: "status", code: action === "draft" ? "drafting" : "refining" });
@@ -1086,7 +1111,8 @@ export async function onRequest(context: any) {
 
       // Ordinary path: conversational call with capped tools & turn-anchored multimodal history
       const messages = buildConversationalMessages({
-        ledger: ledgerEntries,
+        ledger: recalling || EXPLICIT_MEMORY_RE.test(text.trim()) || /\b(?:what do you know|what do you remember|my memories)\b/i.test(text)
+          ? ledgerEntries : relevantMemories(ledgerEntries, text, [threadNote, ...historyChrono.map(row => row.user_text || "").filter(Boolean).slice(-3)], threadId),
         threadNote,
         styleHints,
         vibe: userSettings.vibe,
@@ -1108,7 +1134,7 @@ export async function onRequest(context: any) {
       // the same images through a routing pass and then a second vision pass.
       const readBatch = currentTurnParts.length > 1 && !text.trim() && !replyQuote;
       const activeTools: any[] = [SEARCH_WEB_TOOL, THINK_DEEPER_TOOL, RECORD_FEEDBACK_TOOL];
-      if (!recalling) activeTools.push(UPDATE_LEDGER_TOOL);
+      if (!recalling && ledgerRevision >= 0) activeTools.push(UPDATE_LEDGER_TOOL);
       if (!runningDraft) activeTools.unshift(DRAFT_REPLIES_TOOL);
 
       const t0 = Date.now();
@@ -1128,10 +1154,11 @@ export async function onRequest(context: any) {
         }
       };
       const conv = await callConversationalStream({
+        verbatim: exactWording(text),
         apiKey,
         sessionTag: sessionBase,
-        candidates: readBatch ? [thinkModelCandidate("max")] : chatCandidates,
-        system: withTimeContext(readBatch ? CHAT_SI_V1 + "\nRead the screenshots together in order. Give your considered take directly. No tools on this turn. If a key detail is missing, ask only about that." : CHAT_SI_V1, timeRequest),
+        candidates: readBatch ? [thinkModelCandidate("max")] : corrected ? [thinkModelCandidate("medium")] : chatCandidates,
+        system: withTimeContext(readBatch ? capabilities() + "\nRead the screenshots together in order. Give your considered take directly. No tools on this turn. If a key detail is missing, ask only about that." : capabilities(activeTools), timeRequest),
         messages: openAiMessages,
         tools: readBatch ? undefined : activeTools,
         signal: turnAbort.signal,
@@ -1142,7 +1169,7 @@ export async function onRequest(context: any) {
             return;
           }
           preambleBuf += t;
-          if (preambleBuf.length > 150 || preambleBuf.includes("\n\n")) {
+          if (!requestsWeb(text) && (preambleBuf.length > 150 || preambleBuf.includes("\n\n"))) {
             await flushPreamble();
           }
         },
@@ -1155,6 +1182,11 @@ export async function onRequest(context: any) {
       const ledgerCall = recalling ? undefined : conv.toolCalls.find((c) => c.name === "update_ledger");
       const feedbackCalls = conv.toolCalls.filter((c) => c.name === "record_feedback");
 
+      if (requestsWeb(text) && !searchCall) {
+        assistantText = "i couldn’t run that search. try asking with just the public topic.";
+        await commitTurn();
+        return;
+      }
       const hasAnyToolCall = Boolean(draftCall || searchCall || thinkCall || ledgerCall || feedbackCalls.length);
       if (!preambleFlushed) {
         if (hasAnyToolCall && isToolNarrationPreamble(preambleBuf)) {
@@ -1230,6 +1262,12 @@ export async function onRequest(context: any) {
         const query = !searchCall.argsInvalid && typeof rawQuery === "string" && rawQuery.trim()
           ? rawQuery.trim().slice(0, 400)
           : "";
+        if (query && (/[\w.+-]+@[\w.-]+\.\w+|(?:\d[\s()+.-]*){8,}|https?:\/\/|[\r\n]/i.test(query) ||
+            ledgerEntries.some(entry => entry.text.length > 12 && query.toLowerCase().includes(entry.text.toLowerCase())))) {
+          assistantText = "i skipped that search to keep private details out of it. what public topic should i look up?";
+          await commitTurn();
+          return;
+        }
         if (!query) {
           searchState.requested = true;
           searchState.dispatched = false;
@@ -1312,6 +1350,12 @@ export async function onRequest(context: any) {
           return;
         }
         callsMade = 2;
+        if (tier === "line" && quotedTarget?.card && !runningDraft) {
+          await generateDraft({ env, apiKey, sessionBase, models, kind: "revision",
+            currentText: text, attachmentKeys, ref: quotedTarget.ref, refCard: quotedTarget.card,
+            imageParts, styleHints, threadNote, signal: turnAbort.signal });
+          return;
+        }
         await send({ type: "status", code: "thinking" });
         await runThinkContinuation(tier);
         if (!assistantText.trim() && !finalCard) {
@@ -1327,15 +1371,16 @@ export async function onRequest(context: any) {
         try {
           let firstDeeperDelta = true;
           const cont = await callConversationalStream({
+            verbatim: exactWording(text),
             apiKey,
             sessionTag: `${sessionBase}-deeper`,
             candidates: [thinkModelCandidate(tier)],
-            system: withTimeContext(CHAT_SI_V1, timeRequest),
+            system: withTimeContext(capabilities(), timeRequest),
             messages: assistantText.trim()
               ? [
                   ...openAiMessages,
                   { role: "assistant", content: assistantText },
-                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into 1–3 natural short bubbles separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
+                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into natural bubbles, with fuller paragraphs for a careful read separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
                 ]
               : openAiMessages,
             signal: turnAbort.signal,
@@ -1378,10 +1423,11 @@ export async function onRequest(context: any) {
               ]
             : [...openAiMessages, { role: "assistant", content: "(noted — now reply directly to the user in your normal voice, acknowledging naturally if you saved something or noted their feedback)" }];
           const cont = await callConversationalStream({
+            verbatim: exactWording(text),
             apiKey,
             sessionTag: `${sessionBase}-cont`,
             candidates: chatCandidates,
-            system: withTimeContext(CHAT_SI_V1, timeRequest),
+            system: withTimeContext(capabilities(), timeRequest),
             messages: contMessages,
             signal: turnAbort.signal,
             onText: async (t) => {
@@ -1416,6 +1462,11 @@ export async function onRequest(context: any) {
       await commitTurn();
 
       async function generateDraft(args: Parameters<typeof runDraft>[0]) {
+        if (args.kind === "full") args.sharedReferences = mutualReferences(ledgerEntries, text, threadId);
+        if (!savedDraft && args.kind === "full" && latestHistoryCard && !attachmentKeys.length &&
+            /\b(?:more|different|another|fresh|other|again)\b/i.test(text)) {
+          args.previousChoices = summarizeCardForContext(latestHistoryCard).slice(0, 1600);
+        }
         const { env: _env, apiKey: _key, models: _models, signal: _signal, imageParts: _images, ...snapshot } = args;
         const imageKeys = [
           ...allocatedKeys.filter((key) => !attachmentKeys.includes(key) && !historyForCtx.some((h) => h.imageKeys?.includes(key))),
@@ -1429,7 +1480,7 @@ export async function onRequest(context: any) {
         await send({ type: "draft_started", turn: { id: turnId, threadId, assistantText, attachmentsUnavailable: unavailable, status: "drafting", attempt: attemptBase } });
         const draftStart = Date.now();
         // Give single-screenshot full drafts (both fresh and ongoing threads with <=2 total images)
-        // a fast 3-reply head start while the full 5-style Ember max deck finishes independently.
+        // a fast first look while the full Ember max deck finishes independently.
         const previewAbort = new AbortController();
         let first: ReturnType<typeof previewChoices>;
         const previewEligible =
@@ -1445,6 +1496,7 @@ export async function onRequest(context: any) {
             draftGoal: args.draftGoal,
             privateGoal: args.privateGoal,
             relationshipStage: args.relationshipStage,
+            sharedReferences: args.sharedReferences,
             exchangeExcerpts: (args.excerpts || []).slice(-2),
             styleHints,
             threadNote,
@@ -1536,7 +1588,7 @@ export async function onRequest(context: any) {
           },
         });
         // Quiet post-turn background memory pass (like Claude): files durable user-stated facts without interrupting replies.
-        if (ledgerRevision >= 0 && !recalling && !action && !finalCard && !explicitMemoryRequest && !searchState.requested && userSettings.autoSaveMemory && !hasLedgerPatchChanges(ledgerPatch) && text.trim().length >= 2) {
+        if (ledgerRevision >= 0 && !collecting && !corrected && !requestsWeb(text) && !recalling && !action && !finalCard && !explicitMemoryRequest && !searchState.requested && userSettings.autoSaveMemory && !hasLedgerPatchChanges(ledgerPatch) && text.trim().length >= 2) {
           const bgJob = maybeExtractBackgroundMemory({
             apiKey,
             db,
@@ -1550,7 +1602,7 @@ export async function onRequest(context: any) {
           if (typeof context?.waitUntil === "function") context.waitUntil(bgJob);
         }
         // Generate/refresh thread title after `done` so Turn 1 never hangs 1-2.8s at the end of a reply.
-        if (!turnAbort.signal.aborted && (text.trim() || persistedText || finalCard)) {
+        if (!collecting && !localEdit && !turnAbort.signal.aborted && (text.trim() || persistedText || finalCard)) {
           const updatedTitle = await maybeAutoTitleThread({ apiKey, db, uid, threadId, thread, historyChrono, text, assistantText: persistedText || (finalCard ? summarizeCardForContext(finalCard).slice(0, 260) : ""), signal: turnAbort.signal });
           if (updatedTitle) {
             await send({ type: "title", threadId, title: updatedTitle });
@@ -1587,6 +1639,8 @@ export async function onRequest(context: any) {
     kind: "full" | "revision"; currentText: string; attachmentKeys: string[];
     ref?: ThreadRef; refCard?: any; imageParts: Array<{ mimeType: string; data: string }>;
     styleHints: string; threadNote: string; draftGoal?: string; signal: AbortSignal;
+    sharedReferences?: string[];
+    previousChoices?: string;
     relationshipStage?: string; privateGoal?: string;
     excerpts?: string[];
   }): Promise<{ ok: boolean; card?: any; preamble?: string; code?: string; message?: string; modelUsed?: string }> {
@@ -1596,6 +1650,11 @@ export async function onRequest(context: any) {
         if (!args.ref?.sourceTurnId || !args.refCard) return { ok: false, code: "invalid_input", message: "That reply is no longer available." };
         const src = resolveRevisionSource(args.refCard, args.ref);
         if (!src || !src.optionText) return { ok: false, code: "invalid_input", message: "That reply is no longer available." };
+        const fast = mechanicalRevision(args.currentText, src, args.ref.bubbleIndex);
+        if (fast) return { ok: true, modelUsed: "local", card: {
+          kind: "revision", sourceTurnId: args.ref.sourceTurnId, sourceTone: args.ref.tone,
+          sourceOptionIndex: args.ref.optionIndex ?? 0, sourceBubbleIndex: args.ref.bubbleIndex, variations: fast,
+        } };
         const { getSystemFor, buildRevisionUserData } = await import("../../lib/chatEngine");
         const userData = buildRevisionUserData({
           currentRequest: args.currentText.trim() || (args.draftGoal || "Revise this reply"),
@@ -1631,7 +1690,9 @@ export async function onRequest(context: any) {
         privateGoal: args.privateGoal,
         relationshipStage: args.relationshipStage,
         threadNote: args.threadNote || undefined,
+        sharedReferences: args.sharedReferences,
         exchangeExcerpts: excerpts,
+        previousChoices: args.previousChoices,
         styleHints: args.styleHints,
         screenshotCount: args.imageParts.length,
       });
@@ -1725,6 +1786,7 @@ export async function onRequest(context: any) {
       const snippet = [recent, `User: ${opts.text.slice(0, 220)}`, `Kai: ${opts.assistantText.slice(0, 220)}`].filter(Boolean).join("\n");
       let raw = "";
       await callConversationalStream({
+        verbatim: true,
         apiKey: opts.apiKey,
         sessionTag: `rizzbot-title-${opts.threadId}`,
         candidates: [
@@ -1770,7 +1832,7 @@ export async function onRequest(context: any) {
       const { entries: existing, revision } = await loadLedger(opts.db, opts.uid);
       if (revision < 0) return;
       const existingList = existing.length
-        ? existing.map((e) => `- [${e.id}${e.source === "user" ? " (protected)" : ""}${e.person ? ` · person:${e.person}` : ""}] ${e.text}`).join("\n")
+        ? existing.map((e) => `- [${e.id}${e.source === "user" ? " (protected)" : ""}${e.person ? ` · person:${e.person}` : ""} · ${e.kind || "private"} · ${(e.updatedAt || e.createdAt || "").slice(0,10)}] ${e.text}`).join("\n")
         : "(none yet)";
       const prompt = [
         `Existing memories:\n${existingList}`,
@@ -1790,8 +1852,9 @@ STRICT FILTERS:
 - NEVER save jokes, sarcasm, banter exaggerations (e.g. "I'm her husband", "I'm cooked"), roleplay, hypotheticals, proposed texts, quoted speech, temporary moods, guesses, or assistant interpretations.
 - Do NOT merge different people based on pronouns or a common name. Tag the specific person's name in "person" whenever a fact is about someone specific.
 - Keep each "text" crisp and self-contained under 180 characters so it never gets cut off.
-- Prefer updating an existing non-protected memory (include its exact "id") over adding a duplicate. Never contradict protected facts.
-Return strict JSON only: {"upserts":[{"id":"optional existing id","text":"concise complete fact","label":"1-2 word label","person":"optional person name","kind":"self|person|preference|event"}]}.
+- Prefer updating an existing non-protected memory (include its exact "id") over adding a duplicate. Never contradict protected facts. When a relationship changes, update the same person’s existing status by id and date the change. Never preserve a stale plan as a standing preference. If identity is ambiguous, skip the update.
+- Default to private. Use shared only for explicitly mutual history or an established running joke with a named person. Save the reference, never a private interpretation or sensitive detail. Use open for a meaningful unresolved event with a named person. Include dates when stated. When resolved, update its id to event. Never infer outcomes. Save person-specific communication preferences only on explicit evidence.
+Return strict JSON only: {"upserts":[{"id":"optional existing id","text":"concise complete fact","label":"1-2 word label","person":"optional person name","kind":"self|person|preference|event|shared|open"}]}.
 If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 items.`,
         userContent: prompt,
         signal: bgAbort.signal,
@@ -1809,20 +1872,22 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         const label = typeof u?.label === "string" && u.label.trim() ? u.label.trim().slice(0, 40) : undefined;
         const person = typeof u?.person === "string" && u.person.trim() ? u.person.trim().slice(0, 40) : undefined;
         const kind = sanitizeLedgerKind(u?.kind);
+        if ((kind === "shared" || kind === "open") && !person) continue;
         const targetId = typeof u?.id === "string" && u.id.trim() ? u.id.trim() : undefined;
         const idx = targetId ? merged.findIndex((e) => e.id === targetId && e.source !== "user") : -1;
         if (targetId && idx < 0) continue;
         if (idx >= 0) {
           if (lowerExisting.has(fact.toLowerCase())) continue;
+          if (person && merged[idx].person && person.toLowerCase() !== merged[idx].person!.toLowerCase()) continue;
           merged[idx] = {
             ...merged[idx],
             text: fact,
             label: label ?? merged[idx].label,
             ...(person ? { person } : {}),
-            ...(kind ? { kind } : {}),
+            kind: kind ?? (merged[idx].kind === "shared" ? "event" : merged[idx].kind),
             updatedAt: nowIso,
-            ...(opts.threadId && !merged[idx].sourceThreadId ? { sourceThreadId: opts.threadId } : {}),
-            ...(opts.turnId && !merged[idx].sourceTurnId ? { sourceTurnId: opts.turnId } : {}),
+            ...(opts.threadId ? { sourceThreadId: opts.threadId } : {}),
+            ...(opts.turnId ? { sourceTurnId: opts.turnId } : {}),
           };
           lowerExisting.add(fact.toLowerCase());
           changed++;
@@ -1950,7 +2015,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       };
     });
     const messages = buildConversationalMessages({
-      ledger: entries, threadNote: "", styleHints, vibe: incSettings.vibe,
+      ledger: relevantMemories(entries, text, prior.filter(p => p.role === "user").map(p => p.text)), threadNote: "", styleHints, vibe: incSettings.vibe,
       history: [...priorHistory, ...(refCardText ? [{ role: "assistant" as const, text: refCardText }] : [])],
       currentText: (text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)") + (b?.draftInProgress ? "\n[Application status: earlier reply options are generating in the background. Continue the conversation normally.]" : ""),
       currentTimestamp: formatMessageTimestamp(new Date().toISOString(), timeRequest),
@@ -2027,7 +2092,10 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         bubbleIndex: refObj.bubbleIndex,
       };
       const src = resolveRevisionSource(card, { tone: targetRef.tone, optionIndex: targetRef.optionIndex, bubbleIndex: targetRef.bubbleIndex });
-      const sourceOptionText = src?.optionText || summarizeCardForContext(card).slice(0, 1200);
+      const sourceOptionText = src?.optionText;
+      const fast = src && mechanicalRevision(text, src, targetRef.bubbleIndex);
+      if (fast) return { kind: "revision", sourceTurnId: targetRef.sourceTurnId, sourceTone: targetRef.tone,
+        sourceOptionIndex: targetRef.optionIndex, sourceBubbleIndex: targetRef.bubbleIndex, variations: fast };
       if (!sourceOptionText) throw new Error("missing_source");
       const { getSystemFor, buildRevisionUserData } = await import("../../lib/chatEngine");
       const userData = buildRevisionUserData({
@@ -2061,6 +2129,9 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
     };
 
     const incTurnId = typeof b?.turnId === "string" && b.turnId ? b.turnId : `inc-${crypto.randomUUID()}`;
+    const currentCount = Number.isInteger(b?.currentImageCount) ? Math.min(parts.length, Math.max(0, b.currentImageCount)) : parts.length;
+    const incSystem = CHAT_SI_V1 + INCOGNITO_SEARCH_ADDENDUM + (senderCorrection(text) ? CORRECTION_GUIDANCE : "") + turnCapabilities(currentCount, parts.length - currentCount, 0,
+      "read only, no learning or saving", b?.draftInProgress ? ["think_deeper"] : ["draft_replies", "think_deeper"]);
     const actionInc = b?.action === "draft" || b?.action === "refine" ? b.action : undefined;
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
@@ -2080,6 +2151,10 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       };
       try {
         await send({ type: "accepted", turnId: incTurnId, incognito: true });
+        if (!actionInc && !incReplyQuote && collectingScreenshots(text, prior.filter(p => p.role === "user").map(p => p.text))) {
+          await send({ type: "done", turn: { id: incTurnId, incognito: true, userText: text, assistantText: text.trim() ? "okay, i’ll wait" : "", status: "complete" } });
+          return;
+        }
         if (actionInc === "draft" || actionInc === "refine") {
           await send({ type: "status", code: actionInc === "draft" ? "drafting" : "refining" });
           const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
@@ -2111,9 +2186,10 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
         }
         const t0 = Date.now();
         const conv = await callConversationalStream({
+          verbatim: exactWording(text),
           apiKey: key, sessionTag: incSessionTag,
           candidates: [{ model: models.chat.id, effort: models.chat.effort }],
-          system: withTimeContext(CHAT_SI_V1 + INCOGNITO_SEARCH_ADDENDUM, timeRequest), messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
+          system: withTimeContext(incSystem, timeRequest), messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
         });
@@ -2146,6 +2222,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             privateGoal,
             relationshipStage,
             exchangeExcerpts: priorUserExcerpts,
+            previousChoices: /\b(?:more|different|another|fresh|other|again)\b/i.test(text) ? prior.slice().reverse().find(turn => turn.cardSummary)?.cardSummary : undefined,
             styleHints,
             screenshotCount: parts.length,
           });
@@ -2158,15 +2235,16 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           await send({ type: "status", code: "thinking" });
           let firstDeeperDelta = true;
           await callConversationalStream({
+            verbatim: exactWording(text),
             apiKey: key,
             sessionTag: `${incSessionTag}-deeper`,
             candidates: [{ model: DEEPSEEK_MODEL_ID, effort: "high" }],
-            system: withTimeContext(CHAT_SI_V1 + INCOGNITO_SEARCH_ADDENDUM, timeRequest),
+            system: withTimeContext(incSystem + "\nContinuation: no tools available now.", timeRequest),
             messages: full.trim()
               ? [
                   ...openAiMessages,
                   { role: "assistant", content: full },
-                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into 1–3 natural short bubbles separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
+                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into natural bubbles, with fuller paragraphs for a careful read separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
                 ]
               : [...openAiMessages, { role: "assistant", content: "(thinking it through — now answer directly)" }],
             signal: turnAbort.signal,
