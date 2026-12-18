@@ -7,6 +7,23 @@ import App from './app/App';
 // Check for a newer worker when returning to the tab so long-lived tabs do not
 // keep an old shell forever (existing cache generations are retained by sw.js).
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
+  const askForIdlePrecache = () => {
+    const send = () => {
+      navigator.serviceWorker.ready
+        .then((reg) => {
+          // Service worker install only caches the shell; fill route chunks after startup has settled.
+          (reg.active || reg.waiting)?.postMessage({ type: "PRECACHE_ASSETS" });
+        })
+        .catch(() => {});
+    };
+    const schedule = () => {
+      const idle = (window as any).requestIdleCallback;
+      if (typeof idle === "function") idle(send, { timeout: 4000 });
+      else setTimeout(send, 1500);
+    };
+    setTimeout(schedule, 2500);
+  };
+
   const registerServiceWorker = () => {
     navigator.serviceWorker
       .register("/sw.js", { updateViaCache: "none" })
@@ -21,7 +38,7 @@ if ("serviceWorker" in navigator && import.meta.env.PROD) {
         };
         document.addEventListener("visibilitychange", checkForUpdate);
         window.addEventListener("focus", checkForUpdate);
-        checkForUpdate();
+        askForIdlePrecache();
       })
       .catch((err) => {
         console.error("Service worker registration failed:", err);

@@ -20,6 +20,7 @@ import {
   patchLedger,
 } from "../../services/chatApi";
 import { haptics } from "../utils/haptics";
+import { clearUserChatCache } from "../../services/chatCache";
 import { useToast } from "./ui/Toast";
 
 const VIBE_OPTIONS = [
@@ -445,6 +446,7 @@ export function SettingsScreen() {
     setBusyScope("chats");
     try {
       await deleteAllChats();
+      if (authUser?.uid) clearUserChatCache(authUser.uid);
       updateSettingsCounts({ threadCount: 0 });
       toast("Deleted all saved chats.", "success");
       await refreshAppSettings();

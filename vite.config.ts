@@ -61,6 +61,57 @@ function serviceWorkerPrecache(): Plugin {
   };
 }
 
+/**
+ * Chat is the primary signed-in screen. Preload its lazy chunk (and static
+ * dependency closure) directly from the HTML head so it downloads in parallel
+ * with the entry bundle instead of waiting for Firebase auth to resolve first.
+ */
+function chatRoutePreload(): Plugin {
+  let outDir = 'dist';
+  return {
+    name: 'chat-route-preload',
+    apply: 'build',
+    configResolved(config) {
+      outDir = path.resolve(config.root, config.build.outDir);
+    },
+    closeBundle() {
+      const assetsDir = path.join(outDir, 'assets');
+      const indexPath = path.join(outDir, 'index.html');
+      if (!fs.existsSync(assetsDir) || !fs.existsSync(indexPath)) return;
+      const chatEntry = fs.readdirSync(assetsDir).find((name) => /^ChatScreen-.*\.js$/.test(name));
+      if (!chatEntry) return;
+
+      const files = new Set<string>();
+      const queue = [chatEntry];
+      while (queue.length) {
+        const file = queue.shift()!;
+        if (files.has(file)) continue;
+        files.add(file);
+        const source = fs.readFileSync(path.join(assetsDir, file), 'utf8');
+        const importPattern = /(?:from|import)\s*["']\.\/([^"']+\.js)["']/g;
+        let match: RegExpExecArray | null;
+        while ((match = importPattern.exec(source))) {
+          if (!files.has(match[1])) queue.push(match[1]);
+        }
+      }
+
+      let html = fs.readFileSync(indexPath, 'utf8');
+      const alreadyLoaded = new Set(
+        [...html.matchAll(/(?:href|src)="\/assets\/([^"]+)"/g)].map((match) => match[1])
+      );
+      const preloads = [...files]
+        .filter((file) => !alreadyLoaded.has(file))
+        .sort()
+        .map((file) => `/assets/${file}`);
+      if (!preloads.length) return;
+
+      const script = `<script>(function(){var p=location.pathname;if(p!=="/"&&p.indexOf("/chat")!==0)return;var u=${JSON.stringify(preloads)};for(var i=0;i<u.length;i++){var l=document.createElement("link");l.rel="modulepreload";l.crossOrigin="";l.href=u[i];document.head.appendChild(l);}})();</script>`;
+      html = html.replace('</head>', `  ${script}\n</head>`);
+      fs.writeFileSync(indexPath, html);
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', '');
   return {
@@ -74,7 +125,7 @@ export default defineConfig(({ mode }) => {
         }
       }
     },
-    plugins: [react(), tailwindcss(), serviceWorkerPrecache()],
+    plugins: [react(), tailwindcss(), serviceWorkerPrecache(), chatRoutePreload()],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

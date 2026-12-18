@@ -45,15 +45,18 @@ export async function loadUserSettings(db: any, uid: string): Promise<AppSetting
 async function loadSettingsStats(db: any, uid: string): Promise<{ memoryCount: number; memoryCap: number; threadCount: number }> {
   let memoryCount = 0;
   let threadCount = 0;
+  // Counts are independent reads; fetch both in parallel instead of sequentially.
+  const [ledgerRow, tRow] = await Promise.all([
+    db.prepare(`SELECT entries_json FROM chat_ledgers WHERE uid=?`).bind(uid).first().catch(() => null) as Promise<any>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM chat_threads WHERE uid=? AND deleting_at IS NULL`).bind(uid).first().catch(() => null) as Promise<any>,
+  ]);
   try {
-    const ledgerRow = (await db.prepare(`SELECT entries_json FROM chat_ledgers WHERE uid=?`).bind(uid).first()) as any;
     if (ledgerRow?.entries_json) {
       const parsed = JSON.parse(ledgerRow.entries_json);
       if (Array.isArray(parsed)) memoryCount = parsed.length;
     }
   } catch { /* ignore */ }
   try {
-    const tRow = (await db.prepare(`SELECT COUNT(*) AS cnt FROM chat_threads WHERE uid=? AND deleting_at IS NULL`).bind(uid).first()) as any;
     threadCount = typeof tRow?.cnt === "number" ? tRow.cnt : Number(tRow?.cnt) || 0;
   } catch { /* ignore */ }
   return { memoryCount, memoryCap: 40, threadCount };

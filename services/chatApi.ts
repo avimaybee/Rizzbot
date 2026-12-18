@@ -79,7 +79,7 @@ function newUuid(): string {
 export function newThreadId(): string { return newUuid(); }
 export function newTurnId(): string { return newUuid(); }
 
-export async function listThreads(cursor?: string | null): Promise<{ threads: ChatThreadSummary[]; nextCursor: string | null }> {
+async function fetchThreadListPage(cursor?: string): Promise<{ threads: ChatThreadSummary[]; nextCursor: string | null }> {
   const q = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
   const res = await authed(`/api/chat/threads${q}`);
   if (res.status === 401) throw new Error("unauthorized");
@@ -87,20 +87,89 @@ export async function listThreads(cursor?: string | null): Promise<{ threads: Ch
   return res.json();
 }
 
-export async function createThread(input: { id: string; title: string; initialText?: string }): Promise<{ thread: ChatThreadSummary }> {
-  const res = await authed(`/api/chat/threads`, { method: "POST", body: JSON.stringify(input) });
-  if (res.status === 401) throw new Error("unauthorized");
-  if (!res.ok) throw new Error("unavailable");
-  return res.json();
+interface Prefetched<T> {
+  promise: Promise<T>;
+  at: number;
 }
 
-export async function getThread(threadId: string, opts?: { cursor?: string | null; turnId?: string }): Promise<{ thread: ChatThreadSummary; turns?: ChatTurnWire[]; turn?: ChatTurnWire; nextCursor?: string | null }> {
+const PREFETCH_TTL_MS = 15_000;
+let prefetchedThreadList: Prefetched<{ threads: ChatThreadSummary[]; nextCursor: string | null }> | null = null;
+const prefetchedThreads = new Map<string, Prefetched<{ thread: ChatThreadSummary; turns?: ChatTurnWire[]; nextCursor?: string | null }>>();
+
+/** First call consumes a recent startup prefetch so the data fetch overlaps auth/chunk loading. */
+export async function listThreads(cursor?: string | null): Promise<{ threads: ChatThreadSummary[]; nextCursor: string | null }> {
+  if (!cursor && prefetchedThreadList) {
+    const entry = prefetchedThreadList;
+    prefetchedThreadList = null;
+    if (Date.now() - entry.at <= PREFETCH_TTL_MS) return entry.promise;
+  }
+  return fetchThreadListPage(cursor || undefined);
+}
+
+export function prefetchThreadsPage(): void {
+  if (prefetchedThreadList && Date.now() - prefetchedThreadList.at <= PREFETCH_TTL_MS) return;
+  const promise = fetchThreadListPage();
+  void promise.catch(() => {});
+  prefetchedThreadList = { promise, at: Date.now() };
+}
+
+async function fetchThread(threadId: string, opts?: { cursor?: string | null; turnId?: string }): Promise<{ thread: ChatThreadSummary; turns?: ChatTurnWire[]; turn?: ChatTurnWire; nextCursor?: string | null }> {
   const params = new URLSearchParams();
   if (opts?.cursor) params.set("cursor", opts.cursor);
   if (opts?.turnId) params.set("turnId", opts.turnId);
   const q = params.toString() ? `?${params.toString()}` : "";
   const res = await authed(`/api/chat/threads/${encodeURIComponent(threadId)}${q}`);
   if (res.status === 404) throw new Error("not_found");
+  if (res.status === 401) throw new Error("unauthorized");
+  if (!res.ok) throw new Error("unavailable");
+  return res.json();
+}
+
+export async function getThread(threadId: string, opts?: { cursor?: string | null; turnId?: string }): Promise<{ thread: ChatThreadSummary; turns?: ChatTurnWire[]; turn?: ChatTurnWire; nextCursor?: string | null }> {
+  if (!opts?.cursor && !opts?.turnId) {
+    const prefetched = prefetchedThreads.get(threadId);
+    if (prefetched) {
+      prefetchedThreads.delete(threadId);
+      if (Date.now() - prefetched.at <= PREFETCH_TTL_MS) return prefetched.promise;
+    }
+  }
+  return fetchThread(threadId, opts);
+}
+
+/** Drop in-flight startup responses when signing out or switching accounts. */
+export function clearPrefetchedChat(): void {
+  prefetchedThreadList = null;
+  prefetchedThreads.clear();
+}
+
+export function prefetchThread(threadId: string): void {
+  if (!threadId) return;
+  const existing = prefetchedThreads.get(threadId);
+  if (existing && Date.now() - existing.at <= PREFETCH_TTL_MS) return;
+  const promise = fetchThread(threadId);
+  void promise.catch(() => {});
+  prefetchedThreads.set(threadId, { promise, at: Date.now() });
+}
+
+/** Kick off the chat screen's startup requests as soon as the signed-in user is known. */
+export function prefetchChatForCurrentRoute(): void {
+  if (typeof window === "undefined") return;
+  const path = window.location.pathname;
+  if (path === "/" || path === "/chat" || path === "/chat/") {
+    prefetchThreadsPage();
+    return;
+  }
+  if (!path.startsWith("/chat/")) return;
+  const raw = path.slice("/chat/".length).split("/")[0] || "";
+  if (!raw || raw === "incognito") return;
+  let threadId = raw;
+  try { threadId = decodeURIComponent(raw); } catch { /* use raw segment */ }
+  prefetchThreadsPage();
+  prefetchThread(threadId);
+}
+
+export async function createThread(input: { id: string; title: string; initialText?: string }): Promise<{ thread: ChatThreadSummary }> {
+  const res = await authed(`/api/chat/threads`, { method: "POST", body: JSON.stringify(input) });
   if (res.status === 401) throw new Error("unauthorized");
   if (!res.ok) throw new Error("unavailable");
   return res.json();

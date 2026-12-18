@@ -1,9 +1,16 @@
-type D1Database = {
-  prepare: (query: string) => {
-    bind: (...values: unknown[]) => { run: () => Promise<unknown> };
-    run: () => Promise<unknown>;
-  };
+type D1PreparedStatement = {
+  bind: (...values: unknown[]) => D1PreparedStatement;
+  run: () => Promise<unknown>;
+  first: <T = unknown>() => Promise<T | null>;
 };
+
+type D1Database = {
+  prepare: (query: string) => D1PreparedStatement;
+};
+
+// Bump this whenever a CREATE/ALTER statement is added or changed below.
+// Existing databases skip the full idempotent schema replay once the marker matches.
+const APP_SCHEMA_VERSION = "2026-12-18.1";
 
 const ensureSchemaPromises = new WeakMap<D1Database, Promise<void>>();
 
@@ -31,6 +38,22 @@ const runSchemaStatement = async (db: D1Database, sql: string): Promise<void> =>
 };
 
 const ensureSchemaInternal = async (db: D1Database): Promise<void> => {
+  // Fast path: one read on a warm/live database instead of ~39 sequential D1 statements.
+  try {
+    const marker = await db.prepare(`SELECT value FROM app_meta WHERE key = 'schema_version'`).first<{ value?: string }>();
+    if (marker?.value === APP_SCHEMA_VERSION) return;
+  } catch {
+    // app_meta is created below for databases initialized before the marker existed.
+  }
+
+  await runSchemaStatement(
+    db,
+    `CREATE TABLE IF NOT EXISTS app_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )`
+  );
+
   await runSchemaStatement(
     db,
     `CREATE TABLE IF NOT EXISTS users (
@@ -306,6 +329,15 @@ const ensureSchemaInternal = async (db: D1Database): Promise<void> => {
       updated_at TEXT NOT NULL
     )`
   );
+
+  try {
+    await db
+      .prepare(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('schema_version', ?)`)
+      .bind(APP_SCHEMA_VERSION)
+      .run();
+  } catch {
+    // A failed marker write only means the next isolate replays the idempotent statements.
+  }
 };
 
 export async function ensureAppSchema(db: D1Database): Promise<void> {

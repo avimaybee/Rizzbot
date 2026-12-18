@@ -24,6 +24,13 @@ import {
   type ReplyQuote,
 } from "../../services/chatApi";
 import { reconcileTurn, resumeChatTurn, sendChatTurn, type SendTurnInput, type StreamCallbacks } from "../../services/chatStream";
+import {
+  clearCachedThread,
+  readCachedThread,
+  readCachedThreads,
+  writeCachedThread,
+  writeCachedThreads,
+} from "../../services/chatCache";
 import { triggerPassiveVoiceLearning } from "../../services/voiceLearningService";
 import { ChatComposer, type ComposerAttachment } from "./chat/ChatComposer";
 import { ThreadDrawer } from "./chat/ThreadDrawer";
@@ -111,6 +118,15 @@ function formatShortTime(iso?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
   return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+/** Normalize wire/cached turns into the local UI shape shared by fresh loads and cache reads. */
+function normalizeWireTurns(wireTurns?: ChatTurnWire[]): UiTurn[] {
+  return (wireTurns || []).map((t) => (
+    t.status === "stopped"
+      ? { ...t, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", localKey: t.id }
+      : { ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id }
+  ));
 }
 
 function SwipeReplyWrap({
@@ -983,16 +999,33 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const { toast } = useToast();
   const isIncognito = Boolean(incognito);
 
-  const [threads, setThreads] = useState<ChatThreadSummary[]>([]);
-  const [threadsCursor, setThreadsCursor] = useState<string | null>(null);
-  const [threadsLoading, setThreadsLoading] = useState(() => !incognito);
-  const [threadsLoaded, setThreadsLoaded] = useState(false);
+  // Paint the last-known threads/transcript immediately on this device, then
+  // revalidate from the server below. Incognito never reads or writes chat cache.
+  const cacheUid = !isIncognito && authUser?.uid ? authUser.uid : "";
+  const bootCacheRef = useRef<{
+    threads: ReturnType<typeof readCachedThreads>;
+    thread: ReturnType<typeof readCachedThread>;
+  } | null>(null);
+  if (bootCacheRef.current === null) {
+    bootCacheRef.current = {
+      threads: cacheUid ? readCachedThreads(cacheUid) : null,
+      thread: cacheUid && routeThreadId ? readCachedThread(cacheUid, routeThreadId) : null,
+    };
+  }
+  const bootCache = bootCacheRef.current;
+
+  const [threads, setThreads] = useState<ChatThreadSummary[]>(() => bootCache.threads?.threads ?? []);
+  const [threadsCursor, setThreadsCursor] = useState<string | null>(() => bootCache.threads?.nextCursor ?? null);
+  const [threadsLoading, setThreadsLoading] = useState(() => !incognito && !bootCache.threads);
+  const [threadsLoaded, setThreadsLoaded] = useState(() => Boolean(bootCache.threads));
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [activeThread, setActiveThread] = useState<ChatThreadSummary | null>(null);
-  const [turns, setTurns] = useState<UiTurn[]>([]);
-  const [turnsCursor, setTurnsCursor] = useState<string | null>(null);
+  const [activeThread, setActiveThread] = useState<ChatThreadSummary | null>(() => bootCache.thread?.thread ?? null);
+  const [turns, setTurns] = useState<UiTurn[]>(() => normalizeWireTurns(bootCache.thread?.turns));
+  const [turnsCursor, setTurnsCursor] = useState<string | null>(() => bootCache.thread?.nextCursor ?? null);
   const [loadingThread, setLoadingThread] = useState(false);
+  const threadsRef = useRef(threads);
+  threadsRef.current = threads;
   const [threadReload, setThreadReload] = useState(0);
   const olderLoadRef = useRef(false);
   const threadsInFlightRef = useRef(false);
@@ -1147,7 +1180,8 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
     if (threadsInFlightRef.current) return;
     threadsInFlightRef.current = true;
-    setThreadsLoading(true);
+    const showLoading = !cursor && threadsRef.current.length === 0;
+    if (cursor || showLoading) setThreadsLoading(true);
     setThreadsError(null);
     try {
       const res = await listThreads(cursor || undefined);
@@ -1167,7 +1201,10 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
       threadsErrorCursorRef.current = null;
     } catch {
       threadsErrorCursorRef.current = cursor || null;
-      setThreadsError(cursor ? "Couldn’t load older chats. Try again." : "Couldn’t load chats. Try again.");
+      if (cursor || showLoading) {
+        setThreadsError(cursor ? "Couldn’t load older chats. Try again." : "Couldn’t load chats. Try again.");
+      }
+      // A silent background refresh failure keeps the cached list on screen.
     } finally {
       threadsInFlightRef.current = false;
       setThreadsLoading(false);
@@ -1183,6 +1220,11 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
     void loadThreads(null);
   }, [isIncognito, authUser, loadThreads]);
+
+  useEffect(() => {
+    if (isIncognito || !cacheUid || !threadsLoaded) return;
+    writeCachedThreads(cacheUid, { threads, nextCursor: threadsCursor });
+  }, [isIncognito, cacheUid, threads, threadsCursor, threadsLoaded]);
 
   // Restore unfinished draft/attachments per thread + auto-focus on desktop thread open.
   // Layout effect so thread switches never paint the previous thread's composer content.
@@ -1275,31 +1317,59 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     createdInViewRef.current = null;
     if (!authUser) return;
     let alive = true;
-    setActiveThread(null);
-    setTurns([]);
-    setLoadingThread(true);
-    setThreadError(null);
+    const uid = authUser.uid;
+    const cached = !isIncognito && uid ? readCachedThread(uid, tid) : null;
+    const manualAtLoad = manualTitlesRef.current[tid];
+    if (cached) {
+      setActiveThread(manualAtLoad && cached.thread.title !== manualAtLoad ? { ...cached.thread, title: manualAtLoad } : cached.thread);
+      setTurns(normalizeWireTurns(cached.turns));
+      setTurnsCursor(cached.nextCursor);
+      setThreadError(null);
+      setLoadingThread(false);
+    } else {
+      setActiveThread(null);
+      setTurns([]);
+      setTurnsCursor(null);
+      setThreadError(null);
+      setLoadingThread(true);
+    }
     getThread(tid)
       .then((res) => {
         if (!alive) return;
         const manual = manualTitlesRef.current[tid];
         setActiveThread(manual && res.thread.title !== manual ? { ...res.thread, title: manual } : res.thread);
-        setTurns((res.turns || []).map((t) => (
-          t.status === "stopped"
-            ? { ...t, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", localKey: t.id }
-            : { ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id }
-        )));
+        setTurns(normalizeWireTurns(res.turns));
         setTurnsCursor(res.nextCursor || null);
-        requestAnimationFrame(() => scrollToBottom(false));
+        setThreadError(null);
+        if (followRef.current) requestAnimationFrame(() => scrollToBottom(false));
       })
       .catch((e: any) => {
         if (!alive) return;
-        if (e?.message === "not_found") setThreadError("This chat isn’t available.");
-        else setThreadError("Couldn’t load this chat.");
+        if (e?.message === "not_found") {
+          if (!isIncognito && uid) clearCachedThread(uid, tid);
+          setThreadError("This chat isn’t available.");
+          setActiveThread(null);
+          setTurns([]);
+          setTurnsCursor(null);
+        } else if (!cached) {
+          setThreadError("Couldn’t load this chat.");
+        }
+        // With cached content, a transient refresh failure keeps the transcript visible.
       })
       .finally(() => { if (alive) setLoadingThread(false); });
     return () => { alive = false; };
   }, [isIncognito, routeThreadId, authUser, threadReload]);
+
+  useEffect(() => {
+    if (isIncognito || !cacheUid || !routeThreadId || !activeThread || activeThread.id !== routeThreadId) return;
+    if (loadingThread) return;
+    if (turns.some((turn) => turn.status === "pending" || turn.status === "drafting")) return;
+    writeCachedThread(cacheUid, routeThreadId, {
+      thread: activeThread,
+      turns,
+      nextCursor: turnsCursor,
+    });
+  }, [isIncognito, cacheUid, routeThreadId, activeThread, turns, turnsCursor, loadingThread]);
 
   useEffect(() => {
     viewAliveRef.current = true;
@@ -2685,6 +2755,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                 setDeletingId(id);
                 try {
                   await deleteThread(id);
+                  if (authUser?.uid) clearCachedThread(authUser.uid, id);
                   setThreads((p) => p.filter((x) => x.id !== id));
                   setActiveThread((a) => (a && a.id === id ? null : a));
                   if (activeThreadId === id) navigate("/chat");
@@ -2743,6 +2814,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                       if (!activeThreadId) return;
                       const id = activeThreadId;
                       await deleteThread(id);
+                      if (authUser?.uid) clearCachedThread(authUser.uid, id);
                       setThreads((p) => p.filter((x) => x.id !== id));
                       setActiveThread((a) => (a && a.id === id ? null : a));
                       navigate("/chat");
@@ -3372,6 +3444,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             setDeletingId(id);
             try {
               await deleteThread(id);
+              if (authUser?.uid) clearCachedThread(authUser.uid, id);
               setThreads((p) => p.filter((x) => x.id !== id));
               setActiveThread((a) => (a && a.id === id ? null : a));
               if (activeThreadId === id) navigate("/chat");

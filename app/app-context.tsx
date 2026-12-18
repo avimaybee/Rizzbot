@@ -30,7 +30,8 @@ import {
   triggerWellbeingCheckIn,
 } from "../services/feedbackService";
 import { UserStyleProfile, WellbeingState } from "../types";
-import { AppSettingsWire, getAppSettings, updateAppSettings } from "../services/chatApi";
+import { AppSettingsWire, clearPrefetchedChat, getAppSettings, prefetchChatForCurrentRoute, updateAppSettings } from "../services/chatApi";
+import { clearUserChatCache } from "../services/chatCache";
 
 const DEFAULT_APP_SETTINGS: AppSettingsWire = {
   vibe: "unfiltered",
@@ -130,6 +131,35 @@ const cacheProfile = (uid: string, profile: UserStyleProfile): void => {
   }
 };
 
+const readCachedSettings = (uid: string): AppSettingsWire | null => {
+  try {
+    const raw = localStorage.getItem(`userAppSettings_${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      ...DEFAULT_APP_SETTINGS,
+      vibe: parsed.vibe === "balanced" || parsed.vibe === "gentle" ? parsed.vibe : "unfiltered",
+      autoLearnVoice: parsed.autoLearnVoice !== false,
+      autoSaveMemory: parsed.autoSaveMemory !== false,
+      hapticsEnabled: parsed.hapticsEnabled !== false,
+      memoryCount: typeof parsed.memoryCount === "number" ? parsed.memoryCount : 0,
+      memoryCap: typeof parsed.memoryCap === "number" ? parsed.memoryCap : 40,
+      threadCount: typeof parsed.threadCount === "number" ? parsed.threadCount : 0,
+    };
+  } catch {
+    return null;
+  }
+};
+
+const cacheSettings = (uid: string, settings: AppSettingsWire): void => {
+  try {
+    localStorage.setItem(`userAppSettings_${uid}`, JSON.stringify(settings));
+  } catch {
+    // Storage unavailable — server remains source of truth.
+  }
+};
+
 /**
  * Remove user-scoped local data when signing out or switching accounts so a
  * shared device does not leak the previous account's profile, drafts, or data.
@@ -138,8 +168,11 @@ const clearUserLocalData = (uid: string): void => {
   if (!uid) return;
   try { clearUserSessionState(uid); } catch { /* ignore */ }
   try { clearLocalData(uid); } catch { /* ignore */ }
+  try { clearUserChatCache(uid); } catch { /* ignore */ }
+  try { clearPrefetchedChat(); } catch { /* ignore */ }
   try {
     localStorage.removeItem(`userStyleProfile_${uid}`);
+    localStorage.removeItem(`userAppSettings_${uid}`);
     localStorage.removeItem(`therapist_${uid}_messages`);
     localStorage.removeItem(`therapist_${uid}_notes`);
     localStorage.removeItem(`therapist_${uid}_interaction_id`);
@@ -243,6 +276,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const settingsLoadedRef = useRef(false);
   const settingsEpochRef = useRef(0);
   const settingsErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const userSyncRef = useRef<{ uid: string; promise: Promise<number | null> } | null>(null);
 
   const syncHapticsCache = useCallback((enabled: boolean) => {
     try { localStorage.setItem("rizzbot_haptics", enabled ? "on" : "off"); } catch { /* ignore */ }
@@ -274,6 +308,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     confirmedSettingsRef.current = next;
     setAppSettings(next);
     syncHapticsCache(next.hapticsEnabled);
+    const uid = activeUidRef.current || getCurrentUser()?.uid || "";
+    if (uid) cacheSettings(uid, next);
   }, [syncHapticsCache]);
 
   const fetchAndApplySettings = useCallback(async (uid: string, epoch: number): Promise<boolean> => {
@@ -303,6 +339,54 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [applyServerSettings, clearSettingsError, showSettingsError]);
 
+  const syncUserData = useCallback(async (user: AuthUser): Promise<number | null> => {
+    const uid = user.uid;
+    if (userSyncRef.current?.uid === uid) return userSyncRef.current.promise;
+    let promise: Promise<number | null>;
+    promise = (async (): Promise<number | null> => {
+      try {
+        const dbUser = await getOrCreateUser(uid, {
+          email: user.email,
+          display_name: user.displayName,
+          photo_url: user.photoURL,
+          provider: user.providerId,
+        });
+        if (getCurrentUser()?.uid !== uid) return null;
+        setUserId(dbUser.id);
+
+        // Retry any sessions that failed to save offline
+        void flushPendingSessions().catch(() => {});
+
+        const profile = await getStyleProfile(dbUser.id);
+        if (getCurrentUser()?.uid !== uid) return null;
+        if (profile) {
+          const mapped = mapDbProfileToUserProfile(profile as unknown as Record<string, unknown>);
+          userProfileRef.current = mapped;
+          setUserProfile(mapped);
+          cacheProfile(uid, mapped);
+        } else {
+          const local = readCachedProfile(uid);
+          userProfileRef.current = local;
+          setUserProfile(local);
+        }
+        logScreenView("chat");
+        return dbUser.id;
+      } catch {
+        if (getCurrentUser()?.uid === uid) {
+          // DB sync failed (offline/error) — keep the cached local profile visible.
+          const local = readCachedProfile(uid);
+          userProfileRef.current = local;
+          setUserProfile(local);
+        }
+        return null;
+      } finally {
+        if (userSyncRef.current?.promise === promise) userSyncRef.current = null;
+      }
+    })();
+    userSyncRef.current = { uid, promise };
+    return promise;
+  }, []);
+
   useEffect(() => {
     const unsubscribe = onAuthChange((user) => {
       const prevUid = activeUidRef.current;
@@ -316,19 +400,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         syncHapticsCache(DEFAULT_APP_SETTINGS.hapticsEnabled);
       }
       activeUidRef.current = nextUid;
+      userSyncRef.current = null;
       revokeCachedMediaUrls();
+      // Start the active chat's requests before React even mounts the lazy screen
+      // so they overlap with auth resolution and any chunk download.
+      if (nextUid) prefetchChatForCurrentRoute();
       settingsEpochRef.current++;
       settingsSaveRevision.current++;
       clearSettingsError();
-      settingsLoadedRef.current = false;
-      setSettingsLoaded(false);
+      const cachedSettings = nextUid ? readCachedSettings(nextUid) : null;
+      const cachedProfile = nextUid ? readCachedProfile(nextUid) : null;
+      const initialSettings = cachedSettings || DEFAULT_APP_SETTINGS;
+      settingsLoadedRef.current = Boolean(cachedSettings);
+      setSettingsLoaded(Boolean(cachedSettings));
       setSettingsLoadError(null);
       setUserId(null);
-      userProfileRef.current = null;
-      setUserProfile(null);
-      appSettingsRef.current = DEFAULT_APP_SETTINGS;
-      confirmedSettingsRef.current = DEFAULT_APP_SETTINGS;
-      setAppSettings(DEFAULT_APP_SETTINGS);
+      userProfileRef.current = cachedProfile;
+      setUserProfile(cachedProfile);
+      appSettingsRef.current = initialSettings;
+      confirmedSettingsRef.current = initialSettings;
+      setAppSettings(initialSettings);
+      if (cachedSettings) syncHapticsCache(cachedSettings.hapticsEnabled);
       setWellbeingCheckIn(null);
       setAuthUser(user);
       setAuthLoading(false);
@@ -341,7 +433,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!authUser) return;
-    let alive = true;
     const uid = authUser.uid;
     const epoch = settingsEpochRef.current;
 
@@ -349,47 +440,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     // failure still surfaces the settings load error/retry path.
     void fetchAndApplySettings(uid, epoch);
 
-    const sync = async () => {
-      try {
-        const user = await getOrCreateUser(authUser.uid, {
-          email: authUser.email,
-          display_name: authUser.displayName,
-          photo_url: authUser.photoURL,
-          provider: authUser.providerId,
-        });
-        if (!alive) return;
-        setUserId(user.id);
-
-        // Retry any sessions that failed to save offline
-        void flushPendingSessions().catch(() => {});
-
-        const profile = await getStyleProfile(user.id);
-        if (!alive) return;
-        if (profile) {
-          const mapped = mapDbProfileToUserProfile(profile as unknown as Record<string, unknown>);
-          userProfileRef.current = mapped;
-          setUserProfile(mapped);
-          cacheProfile(uid, mapped);
-        } else {
-          const local = readCachedProfile(uid);
-          userProfileRef.current = local;
-          setUserProfile(local);
-        }
-        logScreenView("chat");
-      } catch {
-        if (!alive) return;
-        // DB sync failed (offline/error) — fall back to the cached local profile
-        const local = readCachedProfile(uid);
-        userProfileRef.current = local;
-        setUserProfile(local);
-      }
+    // User/profile sync is only needed for saved style and later screens; let the
+    // first Chat paint/request go out before adding its D1 traffic.
+    let alive = true;
+    const scheduleSync = () => {
+      if (!alive) return;
+      void syncUserData(authUser);
     };
-
-    sync();
+    let idleId: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const idle = (window as any).requestIdleCallback;
+    if (typeof idle === "function") {
+      idleId = idle(scheduleSync, { timeout: 500 });
+    } else {
+      timer = setTimeout(scheduleSync, 120);
+    }
     return () => {
       alive = false;
+      if (idleId !== null && typeof (window as any).cancelIdleCallback === "function") {
+        (window as any).cancelIdleCallback(idleId);
+      }
+      if (timer !== null) clearTimeout(timer);
     };
-  }, [authUser, fetchAndApplySettings]);
+  }, [authUser, fetchAndApplySettings, syncUserData]);
 
   useEffect(() => {
     const flush = () => { void flushPendingSessions().catch(() => {}); };
@@ -413,11 +486,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const saveUserProfile = useCallback(
     async (profile: UserStyleProfile) => {
-      if (!userId) throw new Error("Your account is still loading. Try again in a moment.");
       const uid = authUser?.uid;
-      if (!uid || getCurrentUser()?.uid !== uid) throw new Error("account_changed");
+      if (!authUser || !uid || getCurrentUser()?.uid !== uid) throw new Error("account_changed");
+      let targetUserId = userId;
+      if (!targetUserId) targetUserId = await syncUserData(authUser);
+      if (!targetUserId) throw new Error("Your account is still loading. Try again in a moment.");
+      if (getCurrentUser()?.uid !== uid) throw new Error("account_changed");
       await saveStyleProfile({
-        user_id: userId,
+        user_id: targetUserId,
         emoji_usage: profile.emojiUsage,
         capitalization: profile.capitalization,
         punctuation: profile.punctuation,
@@ -440,7 +516,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       cacheProfile(uid, profile);
       setUserProfile(profile);
     },
-    [userId, authUser?.uid]
+    [userId, authUser, syncUserData]
   );
 
   const applyLearnedProfile = useCallback(
@@ -481,6 +557,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       clearUserSessionState(uid);
     }
     activeUidRef.current = null;
+    userSyncRef.current = null;
+    clearPrefetchedChat();
     settingsEpochRef.current++;
     settingsSaveRevision.current++;
     syncHapticsCache(DEFAULT_APP_SETTINGS.hapticsEnabled);
@@ -516,6 +594,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       appSettingsRef.current = next;
       confirmedSettingsRef.current = { ...confirmedSettingsRef.current, ...patch };
       setAppSettings(next);
+      if (activeUidRef.current) cacheSettings(activeUidRef.current, next);
     },
     []
   );

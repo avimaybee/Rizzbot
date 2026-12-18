@@ -36,12 +36,38 @@ const firebaseConfig = {
 let app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 let analytics: any = null;
+let analyticsInit: Promise<any> | null = null;
 
-// Initialize analytics only in browser environment
-if (typeof window !== 'undefined') {
-  void isSupported().then((supported) => {
-    if (supported) analytics = getAnalytics(app);
-  }).catch((error) => logger.warn("Analytics unavailable", error));
+/**
+ * Analytics is non-critical: load it only after the app is interactive/idle
+ * instead of racing Firebase Auth, firebaseinstallations and gtag network calls
+ * against the first screen.
+ */
+const loadAnalytics = (): Promise<any> => {
+  if (!analyticsInit) {
+    analyticsInit = isSupported()
+      .then((supported) => {
+        if (!supported || typeof window === "undefined") return null;
+        analytics = analytics || getAnalytics(app);
+        return analytics;
+      })
+      .catch((error) => {
+        logger.warn("Analytics unavailable", error);
+        return null;
+      });
+  }
+  return analyticsInit;
+};
+
+if (typeof window !== "undefined") {
+  const scheduleAnalytics = () => {
+    const run = () => { void loadAnalytics(); };
+    const ric = (window as any).requestIdleCallback;
+    if (typeof ric === "function") ric(run, { timeout: 5000 });
+    else setTimeout(run, 2500);
+  };
+  if (document.readyState === "complete") scheduleAnalytics();
+  else window.addEventListener("load", scheduleAnalytics, { once: true });
 }
 
 // ============================================
@@ -347,7 +373,15 @@ export const logScreenView = (screenName: string, screenClass?: string): void =>
       firebase_screen: screenName,
       firebase_screen_class: screenClass || screenName,
     });
+    return;
   }
+  void loadAnalytics().then((instance) => {
+    if (!instance) return;
+    logEvent(instance, 'screen_view', {
+      firebase_screen: screenName,
+      firebase_screen_class: screenClass || screenName,
+    });
+  });
 };
 
 /**
@@ -356,5 +390,9 @@ export const logScreenView = (screenName: string, screenClass?: string): void =>
 export const logCustomEvent = (eventName: string, eventData?: Record<string, any>): void => {
   if (analytics) {
     logEvent(analytics, eventName, eventData);
+    return;
   }
+  void loadAnalytics().then((instance) => {
+    if (instance) logEvent(instance, eventName, eventData);
+  });
 };

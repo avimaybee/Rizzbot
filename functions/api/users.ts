@@ -56,18 +56,25 @@ export async function onRequest(context: any) {
         });
       }
 
-      // Get user by verified firebase_uid
+      // Get user + latest payment status in one D1 round trip.
       let user;
       try {
         user = await db.prepare(
-          'SELECT id, anon_id, email, display_name, photo_url, provider, is_premium, premium_until, created_at, last_login_at FROM users WHERE anon_id = ?'
+          `SELECT u.id, u.anon_id, u.email, u.display_name, u.photo_url, u.provider, u.is_premium, u.premium_until, u.created_at, u.last_login_at,
+                  (SELECT p.status FROM payments p WHERE p.user_id = u.id ORDER BY p.created_at DESC LIMIT 1) AS payment_status
+           FROM users u WHERE u.anon_id = ?`
         ).bind(verifiedUid).first();
       } catch (columnError: any) {
-        // Columns might not exist yet - try basic query
-        console.warn('[users.ts] Extended columns query failed, trying basic:', columnError.message);
-        user = await db.prepare(
-          'SELECT id, anon_id, created_at FROM users WHERE anon_id = ?'
-        ).bind(verifiedUid).first();
+        // Fallback for a legacy database if ensureAppSchema hasn't completed migrations yet.
+        try {
+          user = await db.prepare(
+            'SELECT id, anon_id, email, display_name, photo_url, provider, is_premium, premium_until, created_at, last_login_at FROM users WHERE anon_id = ?'
+          ).bind(verifiedUid).first();
+        } catch {
+          user = await db.prepare(
+            'SELECT id, anon_id, created_at FROM users WHERE anon_id = ?'
+          ).bind(verifiedUid).first();
+        }
       }
 
       if (!user) {
@@ -78,26 +85,15 @@ export async function onRequest(context: any) {
         });
       }
 
-      // Update last_login_at (ignore if column doesn't exist)
-      try {
-        await db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?')
-          .bind(new Date().toISOString(), user.id).run();
-      } catch (e) {
-        // Column might not exist yet
-      }
+      // Last-seen timestamp is bookkeeping: write it after the response without blocking startup.
+      const touchLogin = db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), user.id).run().catch(() => undefined);
+      if (typeof context.waitUntil === 'function') context.waitUntil(touchLogin);
+      else void touchLogin;
 
       // Surface the user's latest payment status (e.g. PENDING_RECONCILIATION)
-      let paymentStatus: string | null = null;
-      try {
-        const payment = await db.prepare(
-          'SELECT status FROM payments WHERE user_id = ? ORDER BY created_at DESC LIMIT 1'
-        ).bind(user.id).first() as any;
-        paymentStatus = payment?.status || null;
-      } catch (e) {
-        // payments table may not exist yet
-      }
-
-      return new Response(JSON.stringify({ user: { ...user, payment_status: paymentStatus } }), {
+      const { payment_status: paymentStatus = null, ...userRow } = user as any;
+      return new Response(JSON.stringify({ user: { ...userRow, payment_status: paymentStatus ?? null } }), {
         headers: corsHeaders,
       });
     }

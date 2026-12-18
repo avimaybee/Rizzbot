@@ -1,41 +1,66 @@
 import { importX509, jwtVerify } from "jose";
 import { corsHeadersFor } from "../lib/cors";
 
-// Cached Google public keys
+// Cached Google public keys and imported verification keys (per isolate)
 let publicKeys: Record<string, any> = {};
 let keysExpiration = 0;
+let publicKeysPromise: Promise<Record<string, any>> | null = null;
+let importedPublicKeys = new Map<string, Promise<CryptoKey>>();
 
 /**
- * Fetch Google's public keys for Firebase token verification
+ * Fetch Google's public keys for Firebase token verification.
+ * Deduplicates concurrent cold-isolate requests and asks Cloudflare's cache to
+ * hold the cert response at the edge so cold isolates do not each pay a round trip.
  */
-async function getGooglePublicKeys() {
+async function getGooglePublicKeys(): Promise<Record<string, any>> {
     const now = Date.now();
     if (Object.keys(publicKeys).length > 0 && now < keysExpiration) {
         return publicKeys;
     }
+    if (publicKeysPromise) return publicKeysPromise;
 
-    const response = await fetch(
-        "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
-    );
-
-    if (!response.ok) {
-        throw new Error("Failed to fetch Google public keys");
-    }
-
-    publicKeys = await response.json();
-
-    // Cache keys based on Cache-Control header, default to 1 hour
-    const cacheControl = response.headers.get("cache-control");
-    let maxAge = 3600; // 1 hour default
-    if (cacheControl) {
-        const match = cacheControl.match(/max-age=(\d+)/);
-        if (match) {
-            maxAge = parseInt(match[1], 10);
+    publicKeysPromise = (async () => {
+        const response = await fetch(
+            "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
+            { cf: { cacheTtl: 3600, cacheEverything: true } } as RequestInit
+        );
+        if (!response.ok) {
+            throw new Error("Failed to fetch Google public keys");
         }
-    }
-    keysExpiration = now + maxAge * 1000;
+        const fetched = await response.json();
+        publicKeys = fetched;
+        importedPublicKeys = new Map();
+        // Cache keys based on Cache-Control header, default to 1 hour
+        const cacheControl = response.headers.get("cache-control");
+        let maxAge = 3600;
+        if (cacheControl) {
+            const match = cacheControl.match(/max-age=(\d+)/);
+            if (match) maxAge = parseInt(match[1], 10);
+        }
+        keysExpiration = Date.now() + maxAge * 1000;
+        return fetched;
+    })();
 
-    return publicKeys;
+    try {
+        return await publicKeysPromise;
+    } finally {
+        publicKeysPromise = null;
+    }
+}
+
+async function getGooglePublicKeyForKid(kid: string): Promise<CryptoKey> {
+    const keys = await getGooglePublicKeys();
+    const certificate = keys[kid];
+    if (!certificate) throw new Error("Public key not found for token kid");
+    let pending = importedPublicKeys.get(kid);
+    if (!pending) {
+        pending = importX509(certificate, "RS256");
+        importedPublicKeys.set(kid, pending);
+        pending.catch(() => {
+            if (importedPublicKeys.get(kid) === pending) importedPublicKeys.delete(kid);
+        });
+    }
+    return pending;
 }
 
 /**
@@ -51,15 +76,8 @@ async function verifyFirebaseToken(token: string, projectId: string) {
 
         if (!kid) throw new Error("Token missing kid in header");
 
-        const keys = await getGooglePublicKeys();
-        const certificate = keys[kid];
-
-        if (!certificate) {
-            throw new Error("Public key not found for token kid");
-        }
-
-        // 2. Import the public key certificate
-        const publicKey = await importX509(certificate, "RS256");
+        // 2. Import (and cache) the matching public key certificate
+        const publicKey = await getGooglePublicKeyForKid(kid);
 
         // 3. Verify the JWT
         const { payload } = await jwtVerify(token, publicKey, {

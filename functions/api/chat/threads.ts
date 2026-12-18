@@ -3,7 +3,6 @@ import {
   checkChatAllowlist,
   deriveTitleFromText,
   ensureChatSchema,
-  expireStalePendingForUser,
   isUuidLike,
   resolveChatDb,
   trimTitle,
@@ -26,7 +25,8 @@ export async function onRequest(context: any) {
   await ensureChatSchema(db);
 
   if (request.method === "GET") {
-    await expireStalePendingForUser(db, uid, Date.now()).catch(() => {});
+    // The thread list only reads chat_threads summaries; stale pending-turn
+    // expiry is handled when the active thread is fetched, so skip the extra write here.
     const url = new URL(request.url);
     const cursor = url.searchParams.get("cursor") || "";
     const limit = 30;

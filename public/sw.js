@@ -5,8 +5,9 @@
  * Reliability rules learned from real deploys:
  * - Fetch the app shell from "/" (never "/index.html", which Pages 308-redirects)
  *   and strip the redirected flag before caching or returning it to a navigation.
- * - Precache each file independently so one stale asset cannot abort a whole update;
- *   the shell itself is still required for install to succeed.
+ * - Precache only the shell during install so a deploy never competes with the
+ *   first screen for bandwidth/CPU; the page asks the active worker to fill in
+ *   the remaining route chunks after it becomes idle.
  * - Keep the current cache plus up to two previous generations so tabs that stayed
  *   open/frozen across a deploy can still lazy-load their hashed chunks.
  * - Never cache or return the Pages SPA HTML fallback for a missing asset path.
@@ -170,23 +171,51 @@ async function handleAsset(request) {
   }
 }
 
+let precachePromise = null;
+
+/**
+ * Fill the current cache with the remaining built assets after startup is idle.
+ * Already-cached URLs are skipped; one failed asset never blocks the others.
+ */
+function precacheRemainingAssets() {
+  if (precachePromise) return precachePromise;
+  precachePromise = (async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await Promise.allSettled(
+      PRECACHE_URLS.map(async (url) => {
+        if (url === "/") return;
+        if (await cache.match(url)) return;
+        const response = await fetch(new Request(url));
+        if (!response.ok || isHtmlResponse(response)) {
+          throw new Error(`Precache failed: ${url} (${response.status})`);
+        }
+        await cache.put(url, cleanResponse(response));
+      })
+    );
+  })().finally(() => {
+    precachePromise = null;
+  });
+  return precachePromise;
+}
+
+self.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!data || data.type !== "PRECACHE_ASSETS") return;
+  const task = precacheRemainingAssets().catch(() => {});
+  if (typeof event.waitUntil === "function") event.waitUntil(task);
+});
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      await Promise.allSettled(
-        PRECACHE_URLS.map(async (url) => {
-          const response = await fetch(new Request(url, { cache: "reload" }));
-          const isShell = url === "/";
-          if (!response.ok || (isShell ? !isHtmlResponse(response) : isHtmlResponse(response))) {
-            throw new Error(`Precache failed: ${url} (${response.status})`);
-          }
-          await cache.put(url, cleanResponse(response));
-        })
-      );
-      // A missing optional asset can be fetched on demand, but without the shell
-      // the worker must fail to install so the previous worker stays in control.
-      if (!(await cache.match("/"))) throw new Error("App shell precache failed");
+      // The shell is the only install-critical asset; without it, fail install
+      // so the previous worker stays in control and the browser retries later.
+      const response = await fetch(new Request("/", { cache: "reload" }));
+      if (!response.ok || !isHtmlResponse(response)) {
+        throw new Error(`App shell precache failed (${response.status})`);
+      }
+      await cache.put("/", cleanResponse(response));
       await self.skipWaiting();
     })()
   );
