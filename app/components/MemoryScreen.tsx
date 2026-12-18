@@ -368,7 +368,7 @@ export function MemoryScreen() {
   return (
     <div
       className="relative min-h-screen"
-      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(16px + env(safe-area-inset-bottom))" }}
     >
       <div
         className="relative z-10 px-3 sm:px-4 max-w-[520px] mx-auto"

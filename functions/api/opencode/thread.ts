@@ -1115,7 +1115,6 @@ export async function onRequest(context: any) {
           ? ledgerEntries : relevantMemories(ledgerEntries, text, [threadNote, ...historyChrono.map(row => row.user_text || "").filter(Boolean).slice(-3)], threadId),
         threadNote,
         styleHints,
-        vibe: userSettings.vibe,
         history: historyForCtx,
         currentTimestamp: formatMessageTimestamp(existingTurn?.created_at || now, timeRequest),
         currentText: text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)",
@@ -1997,10 +1996,9 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
     if (incRefCard) {
       refCardText = summarizeCardForContext(incRefCard).slice(0, 1800);
     }
-    const [{ entries }, styleHints, incSettings] = await Promise.all([
+    const [{ entries }, styleHints] = await Promise.all([
       loadLedger(db, incUid),
       loadStyleHints(db, incUid).catch(() => ""),
-      loadUserSettings(db, incUid),
     ]);
     const models = pickModels("incognito");
     const incSessionTag = typeof b?.sessionId === "string" && b.sessionId ? `rizzbot-chat-${b.sessionId}` : `rizzbot-chat-inc-${Date.now()}`;
@@ -2015,7 +2013,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
       };
     });
     const messages = buildConversationalMessages({
-      ledger: relevantMemories(entries, text, prior.filter(p => p.role === "user").map(p => p.text)), threadNote: "", styleHints, vibe: incSettings.vibe,
+      ledger: relevantMemories(entries, text, prior.filter(p => p.role === "user").map(p => p.text)), threadNote: "", styleHints,
       history: [...priorHistory, ...(refCardText ? [{ role: "assistant" as const, text: refCardText }] : [])],
       currentText: (text.trim() ? text : "(screenshots attached — respond to what is visible or ask what they want help with)") + (b?.draftInProgress ? "\n[Application status: earlier reply options are generating in the background. Continue the conversation normally.]" : ""),
       currentTimestamp: formatMessageTimestamp(new Date().toISOString(), timeRequest),

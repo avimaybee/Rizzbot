@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSessionState } from "../utils/useSessionState";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import { motion, useReducedMotion } from "motion/react";
 import {
   Camera,
@@ -11,7 +11,6 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { TabBar } from "./TabBar";
 import { GrainOverlay } from "./GrainOverlay";
 import { Skeleton } from "./ui/Skeleton";
 import { useToast } from "./ui/Toast";
@@ -119,6 +118,7 @@ type QuickSaveState =
 
 export function QuickModeScreen() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { toast } = useToast();
   const { authUser, userProfile, userId, appSettings, applyLearnedProfile, runWellbeingCheck } = useAppContext();
 
@@ -917,7 +917,7 @@ export function QuickModeScreen() {
   const analyzeBarBottom =
     keyboardInset > 0
       ? `calc(${keyboardInset}px + 6px)`
-      : "calc(54px + env(safe-area-inset-bottom, 0px))";
+      : "calc(4px + env(safe-area-inset-bottom, 0px))";
   const isAndroid = typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
   const isCoarsePointer =
     typeof window !== "undefined" &&
@@ -930,7 +930,7 @@ export function QuickModeScreen() {
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.22, ease: "easeOut" }}
-      className="relative min-h-screen pb-[64px]"
+      className="relative min-h-screen pb-[env(safe-area-inset-bottom)]"
       style={{ backgroundColor: "#F5EFE6" }}
     >
       <GrainOverlay />
@@ -941,7 +941,7 @@ export function QuickModeScreen() {
         >
           <button
             aria-label="Back to chat"
-            onClick={() => navigate("/chat")}
+            onClick={() => location.state?.fromChat ? navigate(-1) : navigate("/chat")}
             className="cursor-pointer flex items-center justify-center transition-transform active:scale-95 relative z-10"
             style={{
               width: 34,
@@ -1630,7 +1630,7 @@ export function QuickModeScreen() {
             </div>
           </div>
         ) : (
-          <div className="px-3 pb-20" ref={resultsTopRef}>
+          <div className="px-3 pb-5" ref={resultsTopRef}>
             {showWaitBanner && (
               <motion.div
                 initial={{ opacity: 0, y: 4 }}

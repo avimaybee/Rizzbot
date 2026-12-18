@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useBlocker, useNavigate, useParams } from "react-router";
-import { ArrowDown, ArrowUpRight, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, Globe, History as HistoryIcon, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, Settings as SettingsIcon, SquarePen, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUpRight, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, Globe, History as HistoryIcon, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, Settings as SettingsIcon, SquarePen, Trash2, X, Zap } from "lucide-react";
 import { useAppContext } from "../app-context";
 import {
   abortTurn,
@@ -38,7 +38,6 @@ import { ThreadDrawer } from "./chat/ThreadDrawer";
 import { ChatReplyCard } from "./quick/ChatReplyCard";
 import { R2Image } from "./ui/R2Image";
 import { useToast } from "./ui/Toast";
-import { TabBar } from "./TabBar";
 import { haptics } from "../utils/haptics";
 import { formatTimeAgo } from "../utils/formatTime";
 
@@ -1098,7 +1097,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const [leaveConfirm, setLeaveConfirm] = useState<LeaveConfirmState | null>(null);
   const [lightbox, setLightbox] = useState<{ keys: string[]; idx: number } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [droppedFiles, setDroppedFiles] = useState<File[] | null>(null);
   const dragDepthRef = useRef(0);
@@ -1142,7 +1140,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
 
   const hasContent = turns.length > 0 || draft.trim().length > 0 || attachments.length > 0 || sending;
 
-  // Blocks TabBar, drawer footer, system Back, and any other router navigation while incognito has content.
+  // Blocks Quick, drawer footer, system Back, and any other router navigation while incognito has content.
   const incognitoBlocker = useBlocker(
     ({ nextLocation }) => isIncognito && hasContent && nextLocation.pathname !== "/chat/incognito"
   );
@@ -1427,17 +1425,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     window.addEventListener("beforeunload", onBefore);
     return () => window.removeEventListener("beforeunload", onBefore);
   }, [isIncognito, hasContent]);
-
-  // Hide the mobile nav while the software keyboard is open
-  useEffect(() => {
-    const vv = window.visualViewport;
-    if (!vv) return;
-    const onResize = () => {
-      try { setKeyboardOpen(window.innerHeight - vv.height > 150); } catch { /* ignore */ }
-    };
-    vv.addEventListener("resize", onResize);
-    return () => vv.removeEventListener("resize", onResize);
-  }, []);
 
   // Chat is a fixed-height app shell: lock document scrolling so the page itself
   // can never be dragged past the composer or bounce the whole viewport.
@@ -2844,7 +2831,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         )}
 
         <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
-          <header style={{ position: "relative", height: 44, display: "flex", alignItems: "center", gap: 4, padding: "0 10px", boxShadow: "inset 0 -1px 0 rgba(26, 18, 8, 0.08)", backgroundColor: "rgba(245, 239, 230, 0.92)", backdropFilter: "blur(10px)", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <header style={{ position: "relative", zIndex: 30, flexShrink: 0, height: 44, display: "flex", alignItems: "center", gap: 4, padding: "0 10px", boxShadow: "inset 0 -1px 0 rgba(26, 18, 8, 0.08)", backgroundColor: "rgba(245, 239, 230, 0.92)", backdropFilter: "blur(10px)", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {!isDesktop && (
               <button type="button" onClick={() => setDrawerOpen(true)} aria-label="Open chats" className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#EFE6DA] active:scale-[0.94]" style={{ width: 34, height: 34, border: "none", background: "none", color: "#1A1208" }}>
                 <Menu size={18} strokeWidth={2} />
@@ -2865,6 +2852,14 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             ) : (
               <>
                 <span className="truncate" title={title} style={{ flex: 1, fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, fontWeight: 600, letterSpacing: "-0.015em", color: "#1A1208", paddingLeft: isDesktop ? 4 : 2 }}>{title}</span>
+                {!isDesktop && (
+                  <button type="button" aria-label="Quick mode" title="Quick mode"
+                    onClick={() => navigate("/quick", { state: { fromChat: true } })}
+                    className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#EFE6DA] active:scale-[0.94]"
+                    style={{ width: 34, height: 34, border: "none", background: "none", color: "#1A1208" }}>
+                    <Zap size={16} strokeWidth={1.8} />
+                  </button>
+                )}
                 {!isDesktop && activeThreadId && (
                   <button
                     type="button"
@@ -2918,7 +2913,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             </div>
           )}
 
-          <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="Conversation" style={{ flex: 1, minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: isDesktop ? "14px 20px" : "8px 12px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
+          <div ref={scrollRef} onScroll={onScroll} role="log" aria-label="Conversation" style={{ isolation: "isolate", flex: 1, minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: isDesktop ? "14px 20px" : "8px 12px", maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined }}>
             {threadError ? (
               <div style={{ backgroundColor: "#FDFAF5", borderRadius: 16, border: "1px solid #E8E0D4", padding: 20, textAlign: "center" }}>
                 <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, color: "#1A1208" }}>{threadError}</p>
@@ -3477,7 +3472,7 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
             </div>
           )}
 
-          <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "6px 20px" : "4px 10px", paddingBottom: (!isDesktop && !keyboardOpen) ? 4 : "calc(6px + env(safe-area-inset-bottom))" }}>
+          <div style={{ maxWidth: isDesktop ? 720 : undefined, width: "100%", margin: isDesktop ? "0 auto" : undefined, padding: isDesktop ? "6px 20px" : "4px 10px", paddingBottom: "calc(6px + env(safe-area-inset-bottom))" }}>
             <ChatComposer key={composerKey}
               pickerRef={pickerRef}
               draft={draft}
@@ -3499,7 +3494,6 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
               onDroppedFilesHandled={() => setDroppedFiles(null)}
             />
           </div>
-          {!isDesktop && !keyboardOpen && <TabBar embedded />}
         </div>
       </div>
 

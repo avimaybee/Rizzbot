@@ -23,24 +23,6 @@ import { haptics } from "../utils/haptics";
 import { clearUserChatCache } from "../../services/chatCache";
 import { useToast } from "./ui/Toast";
 
-const VIBE_OPTIONS = [
-  {
-    id: "unfiltered" as const,
-    label: "Unfiltered",
-    desc: "Blunt, funny best friend — calls it out straight with zero sugarcoating.",
-  },
-  {
-    id: "balanced" as const,
-    label: "Balanced",
-    desc: "Warm and candid banter, dialing back heavy roasting and swearing.",
-  },
-  {
-    id: "gentle" as const,
-    label: "Gentle",
-    desc: "Extra encouraging, supportive, and grounded — no harsh roasts.",
-  },
-];
-
 const SURFACE = "#FDFAF5";
 const CARD_SHADOW = "0 0 0 1px rgba(26,18,8,0.08), 0 1px 2px rgba(26,18,8,0.03)";
 const ROW_DIVIDER = "1px solid rgba(26,18,8,0.06)";
@@ -172,28 +154,6 @@ function SkeletonSwitchRow({ last = false, pulse = true }: { last?: boolean; pul
         className={pulse ? "shrink-0 animate-pulse" : "shrink-0"}
         style={{ width: 40, height: 24, borderRadius: 999, backgroundColor: "#EAE1D4" }}
       />
-    </div>
-  );
-}
-
-function VibeSkeleton({ pulse = true }: { pulse?: boolean }) {
-  return (
-    <div aria-hidden="true">
-      <div
-        className={`grid grid-cols-3 gap-1 p-0.5 rounded-[10px]${pulse ? " animate-pulse" : ""}`}
-        style={{ backgroundColor: "#F1E9DD" }}
-      >
-        {[0, 1, 2].map((i) => (
-          <span
-            key={i}
-            className="rounded-lg"
-            style={{ height: 34, backgroundColor: i === 0 ? "#E6DCCB" : "rgba(230,220,203,0.55)" }}
-          />
-        ))}
-      </div>
-      <div className="mt-2 mb-0.5 px-1">
-        <SkeletonBlock width="74%" height={9} pulse={pulse} />
-      </div>
     </div>
   );
 }
@@ -492,7 +452,7 @@ export function SettingsScreen() {
   return (
     <div
       className="relative min-h-screen"
-      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(16px + env(safe-area-inset-bottom))" }}
     >
       <div
         className="relative z-10 px-3 sm:px-4 max-w-[520px] mx-auto"
@@ -529,7 +489,7 @@ export function SettingsScreen() {
               Settings
             </h1>
             <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52" }}>
-              How Kai talks and remembers
+              Memory, voice and preferences
             </p>
           </div>
         </header>
@@ -566,55 +526,6 @@ export function SettingsScreen() {
             </button>
           </div>
         )}
-
-        <SectionLabel>Kai’s Vibe</SectionLabel>
-        <div style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW, padding: 8 }}>
-          {controlsReady ? (
-            <>
-              <div
-                role="radiogroup"
-                aria-label="Kai's vibe"
-                className="grid grid-cols-3 gap-0.5 p-[3px] rounded-[10px]"
-                style={{ backgroundColor: "#EFE8DC" }}
-              >
-                {VIBE_OPTIONS.map((opt) => {
-                  const active = appSettings.vibe === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      onClick={() => {
-                        haptics.light();
-                        void updateSetting({ vibe: opt.id });
-                      }}
-                      className="cursor-pointer px-2 rounded-[8px] text-[12.5px] font-semibold transition-all flex items-center justify-center active:scale-[0.98]"
-                      style={{
-                        height: 34,
-                        fontFamily: "'DM Sans', sans-serif",
-                        backgroundColor: active ? SURFACE : "transparent",
-                        color: active ? "#A8401C" : "rgba(26,18,8,0.6)",
-                        boxShadow: active ? "0 0 0 1px rgba(26,18,8,0.08), 0 1px 2px rgba(26,18,8,0.06)" : "none",
-                        border: "none",
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-              <p
-                className="mt-2 mb-0.5 px-1"
-                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, lineHeight: 1.4, color: "#6B5E52" }}
-              >
-                {VIBE_OPTIONS.find((v) => v.id === appSettings.vibe)?.desc}
-              </p>
-            </>
-          ) : (
-            <VibeSkeleton pulse={loadingSettings} />
-          )}
-        </div>
 
         <SectionLabel>Memory &amp; Your Style</SectionLabel>
         <div className="overflow-hidden" style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW }}>

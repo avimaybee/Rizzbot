@@ -307,6 +307,28 @@
         margin-right: 6px;
       }
     }
+    .turn {
+      margin: 18px 0 6px;
+      padding: 9px 14px;
+      background: #f0e3d6;
+      border-radius: 14px 14px 4px 14px;
+      width: fit-content;
+      max-width: 92%;
+      margin-left: auto;
+      overflow-wrap: anywhere;
+    }
+    .dialogue .card {
+      padding: 11px 14px;
+    }
+    .dialogue .line {
+      padding-top: 5px;
+    }
+    .dialogue .pair {
+      margin: 6px 0;
+    }
+    footer {
+      z-index: 2;
+    }
   </style>
   <main>
     <header>
@@ -424,7 +446,59 @@
       ">" +
       label +
       "</button>";
+    function dialogue(i, edit) {
+      const item = s.items[i];
+      return (
+        '<div class="dialogue">' +
+        pairs[i].turns
+          .map((prompt, j) => {
+            const replies = ["A", "B"]
+              .map((side) => {
+                const id = side + "-" + j;
+                const starred = item.stars.includes(id);
+                const star = edit
+                  ? '<button class="right star" aria-pressed="' +
+                    starred +
+                    '" aria-label="Star ' +
+                    side +
+                    " turn " +
+                    (j + 1) +
+                    '" data-action="star' +
+                    id +
+                    '">' +
+                    (starred ? "★" : "☆") +
+                    "</button>"
+                  : starred
+                    ? " ★"
+                    : "";
+                return (
+                  '<section class="card ' +
+                  (item.vote === side ? "picked" : "") +
+                  '"><div class="row"><span class="label">' +
+                  side +
+                  "</span>" +
+                  (s.revealed ? name(i, side) : "") +
+                  star +
+                  '</div><div class="line">' +
+                  esc(answer(i, side)[j]) +
+                  "</div></section>"
+                );
+              })
+              .join("");
+            return (
+              '<div class="turn">' +
+              esc(prompt) +
+              '</div><div class="pair">' +
+              replies +
+              "</div>"
+            );
+          })
+          .join("") +
+        "</div>"
+      );
+    }
     function cards(i, edit) {
+      if (pairs[i].turns) return dialogue(i, edit);
       const a = s.items[i];
       return (
         "<div class=pair>" +
@@ -528,9 +602,11 @@
         "</span><small class=right>" +
         count +
         " answered</small></nav><h1>" +
-        esc(p.q) +
+        (p.turns ? "Who would you keep talking to?" : esc(p.q)) +
         "</h1><p class=guide>" +
-        (prompts[p.kind] || "Which would you send or want to hear?") +
+        (p.turns
+          ? "A and B stay on their own sides for all four turns. Star standout replies, then pick a conversation."
+          : prompts[p.kind] || "Which would you send or want to hear?") +
         "</p>" +
         cards(i, true) +
         '<textarea rows=1 maxlength=600 aria-label="Optional note" placeholder="What landed or felt off? (optional)">' +
@@ -703,6 +779,7 @@
         id: i + 1,
         category: p.kind,
         question: p.q,
+        turns: p.turns,
         A: answer(i, "A"),
         B: answer(i, "B"),
         pick: s.items[i].vote,

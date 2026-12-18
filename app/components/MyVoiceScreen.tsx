@@ -1170,7 +1170,7 @@ export function MyVoiceScreen() {
   return (
     <div
       className="relative min-h-screen"
-      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(64px + env(safe-area-inset-bottom))" }}
+      style={{ backgroundColor: "#F5EFE6", paddingBottom: "calc(16px + env(safe-area-inset-bottom))" }}
     >
       <GrainOverlay />
       <div

@@ -50,7 +50,6 @@ export interface ChatTurnWire {
 }
 
 export interface AppSettingsWire {
-  vibe: "unfiltered" | "balanced" | "gentle";
   autoLearnVoice: boolean;
   autoSaveMemory: boolean;
   hapticsEnabled: boolean;
@@ -220,7 +219,7 @@ export async function getAppSettings(): Promise<AppSettingsWire> {
 }
 
 export async function updateAppSettings(
-  patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
+  patch: Partial<Pick<AppSettingsWire, "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
 ): Promise<AppSettingsWire> {
   const res = await authed(`/api/chat/settings`, { method: "PUT", body: JSON.stringify(patch) });
   if (res.status === 401) throw new Error("unauthorized");
@@ -233,7 +232,6 @@ export function normalizeSettingsResponse(data: any): AppSettingsWire {
   const s = data?.settings ?? data ?? {};
   const stats = data?.stats ?? {};
   return {
-    vibe: s.vibe === "balanced" || s.vibe === "gentle" ? s.vibe : "unfiltered",
     autoLearnVoice: s.autoLearnVoice !== false,
     autoSaveMemory: s.autoSaveMemory !== false,
     hapticsEnabled: s.hapticsEnabled !== false,

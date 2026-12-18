@@ -1,10 +1,10 @@
 import { corsHeadersFor } from "../../lib/cors";
 import { ensureChatSchema, resolveChatDb, utcNowIso, deleteChatMedia } from "../../lib/chatStore";
 
-export type AssistantVibe = "unfiltered" | "balanced" | "gentle";
 
 export interface AppSettingsWire {
-  vibe: AssistantVibe;
+  // Kept constant for clients built before the selector was retired.
+  vibe: "unfiltered";
   autoLearnVoice: boolean;
   autoSaveMemory: boolean;
   hapticsEnabled: boolean;
@@ -18,9 +18,8 @@ const DEFAULT_SETTINGS: AppSettingsWire = {
 };
 
 function sanitizeSettings(row: any): AppSettingsWire {
-  const vibe = row?.vibe === "balanced" || row?.vibe === "gentle" ? row.vibe : "unfiltered";
   return {
-    vibe,
+    vibe: "unfiltered",
     autoLearnVoice: row?.auto_learn_voice === 0 ? false : true,
     autoSaveMemory: row?.auto_save_memory === 0 ? false : true,
     hapticsEnabled: row?.haptics_enabled === 0 ? false : true,
@@ -29,7 +28,7 @@ function sanitizeSettings(row: any): AppSettingsWire {
 
 async function readSettings(db: any, uid: string): Promise<AppSettingsWire> {
   const row = await db
-    .prepare(`SELECT vibe, auto_learn_voice, auto_save_memory, haptics_enabled FROM user_settings WHERE uid=?`)
+    .prepare(`SELECT auto_learn_voice, auto_save_memory, haptics_enabled FROM user_settings WHERE uid=?`)
     .bind(uid)
     .first();
   return row ? sanitizeSettings(row) : DEFAULT_SETTINGS;
@@ -91,7 +90,7 @@ export async function onRequest(context: any) {
     // On conflict the SQL preserves every unspecified column.
     const cur = DEFAULT_SETTINGS;
     const next: AppSettingsWire = {
-      vibe: body?.vibe === "balanced" || body?.vibe === "gentle" || body?.vibe === "unfiltered" ? body.vibe : cur.vibe,
+      vibe: "unfiltered",
       autoLearnVoice: typeof body?.autoLearnVoice === "boolean" ? body.autoLearnVoice : cur.autoLearnVoice,
       autoSaveMemory: typeof body?.autoSaveMemory === "boolean" ? body.autoSaveMemory : cur.autoSaveMemory,
       hapticsEnabled: typeof body?.hapticsEnabled === "boolean" ? body.hapticsEnabled : cur.hapticsEnabled,
@@ -102,14 +101,13 @@ export async function onRequest(context: any) {
         `INSERT INTO user_settings (uid, vibe, auto_learn_voice, auto_save_memory, haptics_enabled, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(uid) DO UPDATE SET
-           vibe=CASE WHEN ? THEN excluded.vibe ELSE user_settings.vibe END,
+           vibe=excluded.vibe,
            auto_learn_voice=CASE WHEN ? THEN excluded.auto_learn_voice ELSE user_settings.auto_learn_voice END,
            auto_save_memory=CASE WHEN ? THEN excluded.auto_save_memory ELSE user_settings.auto_save_memory END,
            haptics_enabled=CASE WHEN ? THEN excluded.haptics_enabled ELSE user_settings.haptics_enabled END,
            updated_at=excluded.updated_at`
       )
       .bind(uid, next.vibe, next.autoLearnVoice ? 1 : 0, next.autoSaveMemory ? 1 : 0, next.hapticsEnabled ? 1 : 0, now,
-        ["unfiltered", "balanced", "gentle"].includes(body?.vibe) ? 1 : 0,
         typeof body?.autoLearnVoice === "boolean" ? 1 : 0,
         typeof body?.autoSaveMemory === "boolean" ? 1 : 0,
         typeof body?.hapticsEnabled === "boolean" ? 1 : 0)

@@ -672,7 +672,7 @@ test("partial settings writes preserve an independent change made after the read
   };
   const response = await settingsHandler({ env: { RIZZBOT_DATA: db }, data: { user: { uid: "test" } }, request: new Request("https://test/api/chat/settings", { method: "PUT", body: JSON.stringify({ vibe: "gentle" }) }) });
   const settings = await response.json() as any;
-  expect(settings.vibe).toBe("gentle");
+  expect(settings.vibe).toBe("unfiltered");
   expect(settings.hapticsEnabled).toBe(false);
   db.sqlite.close();
 });
@@ -1517,7 +1517,6 @@ test("structured person-aware dated memories round-trip via ledger API and rende
     expect(typeof added.entries[0].createdAt).toBe("string");
 
     const msgs = buildConversationalMessages({
-      vibe: "balanced",
       ledger: added.entries,
       threadNote: "",
       history: [],

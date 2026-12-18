@@ -21,6 +21,7 @@ const key = createHash("sha256")
   .slice(0, 16);
 const path = file + "." + key + ".votes.json";
 function lines(row) {
+  if (row.turns) return row.answers;
   if (row.kind === "Edit")
     return JSON.parse(row.text).variations.map((v) =>
       v.bubbles.map((b) => b.text).join("\n"),
@@ -39,6 +40,7 @@ const pairs = rows
   .filter((r) => r.id % 2 === 0)
   .map((r, i) => ({
     q: r.userContent,
+    turns: r.turns,
     kind: r.kind,
     answers: [lines(r), lines(rows[2 * i + 1])],
   }));

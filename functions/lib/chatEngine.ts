@@ -253,20 +253,14 @@ export function buildConversationalMessages(args: {
   ledger: LedgerEntryWire[];
   threadNote?: string;
   styleHints?: string;
-  vibe?: "unfiltered" | "balanced" | "gentle";
   history: HistoryTurnWire[];
   currentText: string;
   currentQuote?: ReplyQuoteWire;
   currentTimestamp?: string;
 }): Array<{ role: string; content: string }> {
-  const { ledger, threadNote, vibe, history, currentText, currentQuote, currentTimestamp } = args;
+  const { ledger, threadNote, history, currentText, currentQuote, currentTimestamp } = args;
   const messages: Array<{ role: string; content: string }> = [];
   const contextBlocks: string[] = [];
-  if (vibe === "balanced") {
-    contextBlocks.push(`User vibe preference: Keep banter warm and candid; skip harsh roasts and profanity.`);
-  } else if (vibe === "gentle") {
-    contextBlocks.push(`User vibe preference: Be extra warm, supportive, and gentle; skip teasing, roasts, and profanity.`);
-  }
   if (ledger.length) {
     const formatEntry = (e: LedgerEntryWire) => {
       const tags: string[] = [e.id];

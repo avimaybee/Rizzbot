@@ -23,7 +23,6 @@ import { TranscriptionResponse } from "../../services/voiceService";
 import { AnimatePresence, motion } from "motion/react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { TabBar } from "./TabBar";
 import { GrainOverlay } from "./GrainOverlay";
 import { useToast } from "./ui/Toast";
 import { haptics } from "../utils/haptics";

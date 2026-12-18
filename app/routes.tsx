@@ -3,7 +3,7 @@ import { createBrowserRouter, Navigate, Outlet, useLocation } from "react-router
 import { SplashScreen } from "./components/SplashScreen";
 import { AuthScreen } from "./components/AuthScreen";
 import { NotFoundScreen } from "./components/NotFoundScreen";
-import { TabBar } from "./components/TabBar";
+
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { useAppContext } from "./app-context";
 
@@ -139,22 +139,8 @@ function NotFoundRoute() {
   );
 }
 
-function TabBarLayoutRoute() {
-  return (
-    <RouteBoundary label="tabbar">
-      <TabBarLayout />
-    </RouteBoundary>
-  );
-}
-
-/** Layout that persists the TabBar across all main authenticated pages */
-function TabBarLayout() {
-  return (
-    <>
-      <Outlet />
-      <TabBar />
-    </>
-  );
+function MainLayout() {
+  return <RouteBoundary label="main"><Outlet /></RouteBoundary>;
 }
 
 function RedirectToChat() {
@@ -223,8 +209,7 @@ export const router = createBrowserRouter([
   { path: "/auth", Component: AuthRoute },
   { path: "*", Component: NotFoundRoute },
   {
-    // Layout route: renders TabBar once, persists across all child pages
-    Component: TabBarLayoutRoute,
+    Component: MainLayout,
     children: [
       { path: "/home", Component: RedirectToChat },
       { path: "/chat", Component: ProtectedChat },

@@ -34,7 +34,6 @@ import { AppSettingsWire, clearPrefetchedChat, getAppSettings, prefetchChatForCu
 import { clearUserChatCache } from "../services/chatCache";
 
 const DEFAULT_APP_SETTINGS: AppSettingsWire = {
-  vibe: "unfiltered",
   autoLearnVoice: true,
   autoSaveMemory: true,
   hapticsEnabled: true,
@@ -60,7 +59,7 @@ interface AppContextValue {
     patch: Partial<Pick<AppSettingsWire, "memoryCount" | "memoryCap" | "threadCount">>
   ) => void;
   saveAppSettings: (
-    patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
+    patch: Partial<Pick<AppSettingsWire, "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
   ) => Promise<boolean>;
   saveUserProfile: (profile: UserStyleProfile) => Promise<void>;
   applyLearnedProfile: (profile: UserStyleProfile) => void;
@@ -139,7 +138,6 @@ const readCachedSettings = (uid: string): AppSettingsWire | null => {
     if (!parsed || typeof parsed !== "object") return null;
     return {
       ...DEFAULT_APP_SETTINGS,
-      vibe: parsed.vibe === "balanced" || parsed.vibe === "gentle" ? parsed.vibe : "unfiltered",
       autoLearnVoice: parsed.autoLearnVoice !== false,
       autoSaveMemory: parsed.autoSaveMemory !== false,
       hapticsEnabled: parsed.hapticsEnabled !== false,
@@ -601,7 +599,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const saveAppSettings = useCallback(
     async (
-      patch: Partial<Pick<AppSettingsWire, "vibe" | "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
+      patch: Partial<Pick<AppSettingsWire, "autoLearnVoice" | "autoSaveMemory" | "hapticsEnabled">>
     ): Promise<boolean> => {
       if (!authUser) return false;
       const uid = authUser.uid;
