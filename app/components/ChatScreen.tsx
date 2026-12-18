@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useBlocker, useNavigate, useParams } from "react-router";
-import { ArrowDown, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, SquarePen, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUpRight, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, Globe, History as HistoryIcon, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, Settings as SettingsIcon, SquarePen, Trash2, X } from "lucide-react";
 import { useAppContext } from "../app-context";
 import {
   abortTurn,
@@ -32,6 +32,7 @@ import { R2Image } from "./ui/R2Image";
 import { useToast } from "./ui/Toast";
 import { TabBar } from "./TabBar";
 import { haptics } from "../utils/haptics";
+import { formatTimeAgo } from "../utils/formatTime";
 
 interface ChatScreenProps {
   incognito?: boolean;
@@ -541,68 +542,167 @@ function renderInlineText(text: string): React.ReactNode {
   });
 }
 
-/** Server-returned source links for sourced search turns (folded by default so they stay out of the reply flow). */
+function formatSourceHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
+/** Server-returned source links for sourced search turns (quiet hairline pill that unfolds into a single grouped list). */
 function TurnSources({ sources }: { sources?: ChatSource[] }) {
   const [open, setOpen] = useState(false);
-  const valid = (sources || []).filter((source) => /^https?:\/\//i.test(source.url));
+  const valid = (sources || []).filter((source) => /^https?:\/\//i.test(source.url)).slice(0, 4);
   if (!valid.length) return null;
-  const label = `${valid.length} source${valid.length === 1 ? "" : "s"}`;
+
+  const hosts = Array.from(new Set(valid.map((s) => formatSourceHost(s.url)).filter(Boolean)));
+  const countLabel = `${valid.length} source${valid.length === 1 ? "" : "s"}`;
+  const hostPreview = hosts.length === 1 ? hosts[0] : hosts.length > 1 ? `${hosts[0]} +${hosts.length - 1}` : "";
+
   return (
-    <div style={{ marginTop: 4, maxWidth: "min(85%, 520px)" }}>
+    <div style={{ marginTop: 6, maxWidth: "min(88%, 360px)" }}>
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        aria-label={`${label}: ${open ? "hide" : "show"} sources`}
-        className="cursor-pointer inline-flex items-center gap-1 rounded-lg transition-colors hover:bg-[#EFE6DA] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
+        aria-label={`${countLabel}: ${open ? "hide" : "show"} sources`}
+        className="cursor-pointer inline-flex items-center gap-1.5 rounded-full transition-all active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
         style={{
-          minHeight: 36,
-          padding: "4px 8px",
-          marginLeft: 2,
+          height: 24,
+          padding: "0 8px 0 7px",
           border: "none",
-          background: "none",
+          backgroundColor: open ? "#F5E8E0" : "rgba(253,250,245,0.78)",
+          boxShadow: open ? "0 0 0 1px rgba(168,64,28,0.22)" : "0 0 0 1px rgba(26,18,8,0.08)",
           fontFamily: "'DM Sans', sans-serif",
-          fontSize: 12,
-          fontWeight: 600,
-          color: "rgba(26,18,8,0.48)",
+          fontSize: 11.5,
+          fontWeight: 500,
+          color: open ? "#9E3B1A" : "#6B5E52",
         }}
       >
-        <span>Sources</span>
-        <span aria-hidden="true" style={{ color: "rgba(26,18,8,0.36)" }}>· {valid.length}</span>
+        <Globe size={11} strokeWidth={2} aria-hidden="true" style={{ opacity: open ? 0.9 : 0.7, flexShrink: 0 }} />
+        <span>{countLabel}</span>
+        {hostPreview && (
+          <span
+            aria-hidden="true"
+            className="truncate"
+            style={{
+              maxWidth: 140,
+              fontSize: 11,
+              color: open ? "rgba(158,59,26,0.72)" : "rgba(26,18,8,0.42)",
+            }}
+          >
+            · {hostPreview}
+          </span>
+        )}
         <ChevronDown
-          size={13}
+          size={11}
+          strokeWidth={2.2}
           aria-hidden="true"
-          style={{ transform: open ? "rotate(180deg)" : "none", transition: "transform 140ms ease" }}
+          style={{
+            flexShrink: 0,
+            opacity: 0.65,
+            transform: open ? "rotate(180deg)" : "none",
+            transition: "transform 160ms cubic-bezier(0.22, 1, 0.36, 1)",
+          }}
         />
       </button>
-      {open && (
-        <div aria-label="Sources" role="group" className="flex flex-wrap gap-1.5" style={{ marginTop: 2, paddingLeft: 2 }}>
-          {valid.slice(0, 4).map((source, idx) => (
-            <a
-              key={`${source.url}-${idx}`}
-              href={source.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-xl transition-colors hover:bg-[#F5E8E0] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
+
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            key="sources-panel"
+            aria-label="Sources"
+            role="group"
+            initial={{ opacity: 0, height: 0, marginTop: 0 }}
+            animate={{ opacity: 1, height: "auto", marginTop: 6 }}
+            exit={{ opacity: 0, height: 0, marginTop: 0 }}
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            style={{ overflow: "hidden" }}
+          >
+            <div
+              className="overflow-hidden"
               style={{
-                minHeight: 44,
-                maxWidth: "100%",
-                padding: "8px 12px",
+                borderRadius: 11,
                 backgroundColor: "#FDFAF5",
-                border: "1px solid rgba(26,18,8,0.1)",
-                fontFamily: "'DM Sans', sans-serif",
-                fontSize: 12.5,
-                fontWeight: 600,
-                color: "#9E3B1A",
-                textDecoration: "none",
+                boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 1px 3px rgba(26,18,8,0.04)",
               }}
             >
-              <span aria-hidden="true" style={{ fontSize: 11, color: "rgba(26,18,8,0.4)" }}>{idx + 1}</span>
-              <span className="truncate" style={{ maxWidth: 240 }}>{source.title || source.url}</span>
-            </a>
-          ))}
-        </div>
-      )}
+              {valid.map((source, idx) => {
+                const host = formatSourceHost(source.url);
+                const title = (source.title || "").trim() || host || source.url;
+                return (
+                  <a
+                    key={`${source.url}-${idx}`}
+                    href={source.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="group flex items-center gap-2 transition-colors hover:bg-[#F7F1E8] active:bg-[#F3E9DC] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
+                    style={{
+                      padding: "7px 9px",
+                      minHeight: 36,
+                      borderTop: idx === 0 ? "none" : "1px solid rgba(26,18,8,0.06)",
+                      textDecoration: "none",
+                    }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="shrink-0 flex items-center justify-center"
+                      style={{
+                        width: 18,
+                        height: 18,
+                        borderRadius: 5,
+                        backgroundColor: "#F2EAE0",
+                        fontFamily: "'JetBrains Mono', monospace",
+                        fontSize: 10,
+                        fontWeight: 600,
+                        color: "#6B5E52",
+                      }}
+                    >
+                      {idx + 1}
+                    </span>
+                    <span className="min-w-0 flex-1 block">
+                      <span
+                        className="block truncate"
+                        style={{
+                          fontFamily: "'DM Sans', sans-serif",
+                          fontSize: 12.5,
+                          fontWeight: 500,
+                          lineHeight: 1.25,
+                          color: "#1A1208",
+                        }}
+                      >
+                        {title}
+                      </span>
+                      {host && host !== title && (
+                        <span
+                          className="block truncate"
+                          style={{
+                            fontFamily: "'DM Sans', sans-serif",
+                            fontSize: 10.5,
+                            lineHeight: 1.25,
+                            color: "rgba(26,18,8,0.46)",
+                            marginTop: 1,
+                          }}
+                        >
+                          {host}
+                        </span>
+                      )}
+                    </span>
+                    <ArrowUpRight
+                      size={13}
+                      strokeWidth={2}
+                      aria-hidden="true"
+                      className="shrink-0 transition-transform group-hover:translate-x-[1px] group-hover:-translate-y-[1px]"
+                      style={{ color: "rgba(26,18,8,0.34)" }}
+                    />
+                  </a>
+                );
+              })}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -3507,7 +3607,6 @@ function ChatImage({ srcOrKey, index, total, onOpen, onImageLoad }: { srcOrKey: 
 }
 
 function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: string | null; hasMore: boolean; onLoadMore: () => void; loading: boolean; error?: string | null; onRetry?: () => void; onOpen: (id: string) => void; onNew: () => void; onNewIncognito: () => void; onRename: (id: string, t: string) => Promise<void>; onDelete: (id: string) => Promise<void>; deletingId: string | null }) {
-  const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
@@ -3548,91 +3647,275 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
 
   return (
     <div style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}>
-      <div style={{ padding: "12px 12px 8px", display: "flex", flexDirection: "column", gap: 6 }}>
-        <div style={{ display: "flex", gap: 6 }}>
+      <div style={{ padding: "12px 10px 8px", display: "flex", flexDirection: "column", gap: 6 }}>
+        <div
+          className="flex items-center"
+          style={{
+            gap: 2,
+            padding: 2,
+            borderRadius: 12,
+            backgroundColor: "rgba(26,18,8,0.05)",
+            boxShadow: "inset 0 0 0 1px rgba(26,18,8,0.035)",
+          }}
+        >
           <NavLink label="Chat" active to="/chat" />
           <NavLink label="Quick" to="/quick" />
         </div>
-        <button type="button" onClick={props.onNew} className="cursor-pointer flex items-center justify-center gap-1.5 transition-opacity hover:opacity-90" style={{ height: 42, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>
-          <Plus size={16} /> New chat
+        <button
+          type="button"
+          onClick={props.onNew}
+          className="cursor-pointer flex items-center justify-center gap-1.5 transition-all duration-150 hover:bg-[#2A2015] active:scale-[0.985]"
+          style={{
+            height: 38,
+            borderRadius: 11,
+            border: "none",
+            backgroundColor: "#1A1208",
+            color: "#FFFFFF",
+            boxShadow: "0 1px 2px rgba(26,18,8,0.18), inset 0 1px 0 rgba(255,255,255,0.07)",
+            fontFamily: "'DM Sans', sans-serif",
+            fontSize: 13.5,
+            fontWeight: 600,
+            letterSpacing: "-0.01em",
+          }}
+        >
+          <Plus size={15} strokeWidth={2.3} /> New chat
         </button>
-        <div className="relative">
-          <Search size={13} color="rgba(26,18,8,0.42)" style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", pointerEvents: "none" }} />
+        <div
+          className="relative flex items-center gap-2 transition-colors focus-within:bg-white"
+          style={{
+            height: 36,
+            padding: "0 10px",
+            borderRadius: 9,
+            backgroundColor: "#F5EFE6",
+            boxShadow: "0 0 0 1px rgba(26,18,8,0.08)",
+          }}
+        >
+          <Search size={14} strokeWidth={1.8} color="rgba(26,18,8,0.42)" className="shrink-0" />
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search chats…"
             aria-label="Search chats"
-            style={{
-              width: "100%",
-              height: 34,
-              borderRadius: 10,
-              border: "1px solid #E8E0D4",
-              backgroundColor: "#FBF7F0",
-              paddingLeft: 30,
-              paddingRight: searchQuery ? 26 : 10,
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 12.5,
-              color: "#1A1208",
-              outline: "none",
-            }}
+            className="flex-1 min-w-0 h-full bg-transparent outline-none text-[13px] text-[#1A1208] placeholder:text-[#7D6F61] [&::-webkit-search-cancel-button]:hidden"
+            style={{ fontFamily: "'DM Sans', sans-serif", border: "none" }}
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery("")}
               aria-label="Clear search"
-              className="cursor-pointer"
-              style={{ position: "absolute", right: 6, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", color: "rgba(26,18,8,0.45)", padding: 2 }}
+              className="cursor-pointer shrink-0 flex items-center justify-center rounded-md transition-all hover:bg-black/5 active:scale-90"
+              style={{ width: 24, height: 24, marginRight: -4, border: "none", background: "none", color: "#6B5E52", padding: 0 }}
             >
-              <X size={12} />
+              <X size={13} />
             </button>
           )}
         </div>
       </div>
-      <nav aria-label="Saved chats" className="flex-1 overflow-y-auto" style={{ padding: "4px 8px" }}>
+      <nav aria-label="Saved chats" className="flex-1 overflow-y-auto" style={{ padding: "2px 8px 8px" }}>
         {props.loading && props.threads.length === 0 ? (
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px" }}>Loading chats…</p>
+          <div role="status" aria-label="Loading chats" className="flex flex-col gap-1.5" style={{ padding: "2px 0" }}>
+            {[0, 1, 2, 3].map((i) => (
+              <div
+                key={i}
+                style={{
+                  padding: "8px 8px",
+                  borderRadius: 10,
+                  backgroundColor: i === 0 ? "#F5E8E0" : "transparent",
+                }}
+              >
+                <div
+                  className="animate-pulse"
+                  style={{ height: 12, width: `${68 - i * 9}%`, borderRadius: 6, backgroundColor: "rgba(26,18,8,0.11)" }}
+                />
+                <div
+                  className="animate-pulse"
+                  style={{ height: 8, width: 46, borderRadius: 5, backgroundColor: "rgba(26,18,8,0.06)", marginTop: 6 }}
+                />
+              </div>
+            ))}
+          </div>
         ) : props.error && props.threads.length === 0 ? (
-          <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px" }}>
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C" }}>{props.error}</span>
+          <div
+            role="alert"
+            style={{
+              margin: "4px 2px",
+              padding: 10,
+              borderRadius: 11,
+              backgroundColor: "#FBF7F0",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.08)",
+            }}
+          >
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.4, color: "#A8401C", margin: 0 }}>
+              {props.error}
+            </p>
             {props.onRetry && (
-              <button type="button" onClick={props.onRetry} disabled={props.loading} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}>
+              <button
+                type="button"
+                onClick={props.onRetry}
+                disabled={props.loading}
+                className="cursor-pointer mt-2 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
+                style={{
+                  height: 30,
+                  padding: "0 12px",
+                  borderRadius: 8,
+                  border: "none",
+                  backgroundColor: "#FDFAF5",
+                  boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
+                  fontFamily: "'DM Sans', sans-serif",
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: "#1A1208",
+                  opacity: props.loading ? 0.5 : 1,
+                }}
+              >
                 Retry
               </button>
             )}
           </div>
         ) : filteredThreads.length === 0 ? (
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.5)", padding: "8px" }}>
-            {q ? (props.hasMore ? "No matches in loaded chats yet." : "No matching chats") : "No saved chats yet"}
-          </p>
+          <div className="flex flex-col items-center text-center" style={{ padding: "20px 12px", gap: 6 }}>
+            <span
+              className="flex items-center justify-center"
+              style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: "#F5EFE6", color: "#C8522A" }}
+            >
+              <Search size={15} strokeWidth={1.9} />
+            </span>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.45, color: "rgba(26,18,8,0.55)", margin: 0 }}>
+              {q ? (props.hasMore ? "No matches in loaded chats yet." : "No matching chats") : "No saved chats yet"}
+            </p>
+          </div>
         ) : (
-          filteredThreads.map((t) => (
-            <div key={t.id} style={{ position: "relative" }}>
-              <div className="transition-colors hover:bg-[#F5E8E0]/60" style={{ display: "flex", alignItems: "center", borderRadius: 10, backgroundColor: props.activeId === t.id ? "#F5E8E0" : "transparent", opacity: props.deletingId === t.id ? 0.6 : 1 }}>
-                <button type="button" onClick={() => { setMenuFor(null); props.onOpen(t.id); }} aria-label={`Open chat ${t.title}`} className="cursor-pointer flex-1 text-left truncate" style={{ background: "none", border: "none", padding: "10px 8px 10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>
-                  {t.title}
-                </button>
-                <button type="button" onClick={(e) => { e.stopPropagation(); setDeleteError(null); setMenuFor(menuFor === t.id ? null : t.id); }} aria-label={`Chat options for ${t.title}`} aria-expanded={menuFor === t.id} className="cursor-pointer flex items-center justify-center shrink-0 rounded-lg hover:bg-black/5" style={{ width: 38, height: 38, border: "none", background: "none", color: "rgba(26,18,8,0.5)" }}>
-                  <MoreHorizontal size={16} />
-                </button>
-              </div>
-              {menuFor === t.id && (
-                <div role="menu" onClick={(e) => e.stopPropagation()} style={{ position: "absolute", right: 6, top: 42, zIndex: 40, minWidth: 140, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, boxShadow: "0 8px 24px rgba(26,18,8,0.14)" }}>
-                  <button type="button" role="menuitem" className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/50 rounded-t-xl" style={{ background: "none", border: "none", padding: "10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208" }} onClick={() => { setRenaming({ id: t.id, title: t.title }); setMenuFor(null); }}>
-                    <Pencil size={14} /> Rename
+          filteredThreads.map((t) => {
+            const active = props.activeId === t.id;
+            const menuOpen = menuFor === t.id;
+            const stamp = formatTimeAgo(t.updated_at);
+            return (
+              <div key={t.id} style={{ position: "relative" }}>
+                <div
+                  className="group flex items-center transition-all duration-150 hover:bg-[#F5E8E0]/65"
+                  style={{
+                    gap: 2,
+                    borderRadius: 10,
+                    backgroundColor: active ? "#F5E8E0" : "transparent",
+                    boxShadow: active ? "inset 0 0 0 1px rgba(168,64,28,0.09)" : "inset 0 0 0 1px transparent",
+                    opacity: props.deletingId === t.id ? 0.55 : 1,
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => { setMenuFor(null); props.onOpen(t.id); }}
+                    aria-label={`Open chat ${t.title}`}
+                    aria-current={active ? "page" : undefined}
+                    className="cursor-pointer flex-1 text-left min-w-0 origin-left transition-transform active:scale-[0.99]"
+                    style={{ background: "none", border: "none", padding: "7px 4px 7px 10px", borderRadius: 10 }}
+                  >
+                    <span
+                      className="block truncate"
+                      style={{
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 13.5,
+                        fontWeight: active ? 600 : 500,
+                        color: "#1A1208",
+                        lineHeight: 1.28,
+                        letterSpacing: "-0.01em",
+                      }}
+                    >
+                      {t.title}
+                    </span>
+                    {stamp && (
+                      <span
+                        className="flex items-center gap-1"
+                        style={{
+                          fontFamily: "'JetBrains Mono', monospace",
+                          fontSize: 10.5,
+                          color: active ? "rgba(158,59,26,0.7)" : "rgba(26,18,8,0.45)",
+                          marginTop: 1.5,
+                          lineHeight: 1.2,
+                        }}
+                      >
+                        <Clock size={10} strokeWidth={2} /> {stamp.replace(/^Just now$/, "just now")}
+                      </span>
+                    )}
                   </button>
-                  <button type="button" role="menuitem" className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-b-xl" style={{ background: "none", border: "none", padding: "10px 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#A8401C" }} onClick={() => { setConfirming({ id: t.id, title: t.title }); setMenuFor(null); }}>
-                    <Trash2 size={14} /> Delete
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); setDeleteError(null); setMenuFor(menuOpen ? null : t.id); }}
+                    aria-label={`Chat options for ${t.title}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    className={`cursor-pointer flex items-center justify-center shrink-0 rounded-lg transition-all hover:bg-black/5 active:scale-90 ${
+                      menuOpen
+                        ? "opacity-100"
+                        : active
+                          ? "opacity-60 group-hover:opacity-100 group-focus-within:opacity-100"
+                          : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                    }`}
+                    style={{
+                      width: 30,
+                      height: 30,
+                      marginRight: 4,
+                      border: "none",
+                      background: menuOpen ? "rgba(26,18,8,0.07)" : "none",
+                      color: "#6B5E52",
+                    }}
+                  >
+                    <MoreHorizontal size={16} />
                   </button>
                 </div>
-              )}
-            </div>
-          ))
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                      position: "absolute",
+                      right: 4,
+                      top: 38,
+                      zIndex: 40,
+                      minWidth: 148,
+                      padding: 4,
+                      backgroundColor: "#FDFAF5",
+                      boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 8px 24px rgba(26,18,8,0.14)",
+                      borderRadius: 12,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="cursor-pointer w-full flex items-center gap-2 text-left rounded-lg transition-colors hover:bg-[#F5E8E0]"
+                      style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#1A1208" }}
+                      onClick={() => { setRenaming({ id: t.id, title: t.title }); setMenuFor(null); }}
+                    >
+                      <Pencil size={14} /> Rename
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="cursor-pointer w-full flex items-center gap-2 text-left rounded-lg transition-colors hover:bg-[#FDF0F0]"
+                      style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#A8401C" }}
+                      onClick={() => { setConfirming({ id: t.id, title: t.title }); setMenuFor(null); }}
+                    >
+                      <Trash2 size={14} /> Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })
         )}
         {renaming && (
-          <div role="dialog" aria-label="Rename chat" style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, margin: "4px 8px", padding: 12 }}>
+          <div
+            role="dialog"
+            aria-label="Rename chat"
+            style={{
+              backgroundColor: "#FBF7F0",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 2px 8px rgba(26,18,8,0.04)",
+              borderRadius: 12,
+              margin: "4px 2px",
+              padding: 10,
+            }}
+          >
             <label htmlFor="desktop-rename" className="sr-only">Chat title</label>
             <input
               id="desktop-rename"
@@ -3645,22 +3928,58 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
                 if (e.key === "Escape") { if (!renameBusy) { setRenaming(null); setRenameError(null); } }
                 if (e.key === "Enter") { e.preventDefault(); void saveRename(); }
               }}
-              style={{ width: "100%", height: 40, borderRadius: 10, border: "1px solid #E8E0D4", padding: "0 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, backgroundColor: "#fff" }}
+              className="w-full outline-none transition-all focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15"
+              style={{ height: 36, borderRadius: 9, border: "1px solid #E8E0D4", padding: "0 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, backgroundColor: "#fff", color: "#1A1208" }}
             />
-            {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{renameError}</p>}
+            {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 5 }}>{renameError}</p>}
             <div className="flex gap-2 mt-2">
-              <button type="button" onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }} disabled={renameBusy} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontSize: 13, fontWeight: 600, opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
-              <button type="button" onClick={() => void saveRename()} disabled={renameBusy} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontSize: 13, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}>{renameBusy ? "Saving…" : "Save"}</button>
+              <button
+                type="button"
+                onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }}
+                disabled={renameBusy}
+                className="cursor-pointer flex-1 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
+                style={{ height: 34, borderRadius: 9, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "rgba(26,18,8,0.72)", opacity: renameBusy ? 0.5 : 1 }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void saveRename()}
+                disabled={renameBusy}
+                className="cursor-pointer flex-1 transition-all hover:opacity-95 active:scale-[0.98]"
+                style={{ height: 34, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}
+              >
+                {renameBusy ? "Saving…" : "Save"}
+              </button>
             </div>
           </div>
         )}
         {confirming && (
-          <div role="alertdialog" aria-label="Delete chat" style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 12, margin: "4px 8px", padding: 12 }}>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "#1A1208", fontWeight: 600 }}>Delete “{confirming.title}”?</p>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.6)", marginTop: 4 }}>This removes the conversation and its screenshots. Saved memory stays.</p>
-            {deleteError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{deleteError}</p>}
+          <div
+            role="alertdialog"
+            aria-label="Delete chat"
+            style={{
+              backgroundColor: "#FBF7F0",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 2px 8px rgba(26,18,8,0.04)",
+              borderRadius: 12,
+              margin: "4px 2px",
+              padding: 10,
+            }}
+          >
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#1A1208", fontWeight: 600, margin: 0 }}>Delete “{confirming.title}”?</p>
+            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.6)", marginTop: 4, lineHeight: 1.45 }}>This removes the conversation and its screenshots. Saved memory stays.</p>
+            {deleteError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 5 }}>{deleteError}</p>}
             <div className="flex gap-2 mt-2">
-              <button type="button" autoFocus onClick={() => { setConfirming(null); setDeleteError(null); }} disabled={deleteBusy} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontSize: 13, fontWeight: 600 }}>Cancel</button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => { setConfirming(null); setDeleteError(null); }}
+                disabled={deleteBusy}
+                className="cursor-pointer flex-1 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
+                style={{ height: 34, borderRadius: 9, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "rgba(26,18,8,0.72)" }}
+              >
+                Cancel
+              </button>
               <button
                 type="button"
                 disabled={deleteBusy}
@@ -3670,7 +3989,8 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
                   setDeleteError(null);
                   void props.onDelete(id).then(() => setConfirming(null)).catch(() => setDeleteError("Couldn’t finish deleting. Try again.")).finally(() => setDeleteBusy(false));
                 }}
-                className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontSize: 13, fontWeight: 600 }}
+                className="cursor-pointer flex-1 transition-all hover:opacity-95 active:scale-[0.98]"
+                style={{ height: 34, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, opacity: deleteBusy ? 0.6 : 1 }}
               >
                 {deleteError ? "Retry" : deleteBusy ? "Deleting…" : "Delete"}
               </button>
@@ -3678,35 +3998,64 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
           </div>
         )}
         {props.error && props.threads.length > 0 && (
-          <div role="alert" className="flex items-center justify-between gap-2" style={{ padding: "8px" }}>
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#A8401C" }}>{props.error}</span>
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2"
+            style={{ margin: "4px 2px", padding: "8px 10px", borderRadius: 10, backgroundColor: "#FBF7F0", boxShadow: "0 0 0 1px rgba(26,18,8,0.07)" }}
+          >
+            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C" }}>{props.error}</span>
             {props.onRetry && (
-              <button type="button" onClick={props.onRetry} disabled={props.loading} className="cursor-pointer shrink-0" style={{ height: 32, padding: "0 12px", borderRadius: 10, border: "1px solid #E8E0D4", background: "#FDFAF5", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}>
+              <button
+                type="button"
+                onClick={props.onRetry}
+                disabled={props.loading}
+                className="cursor-pointer shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
+                style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "none", backgroundColor: "#FDFAF5", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}
+              >
                 Retry
               </button>
             )}
           </div>
         )}
         {props.hasMore && (
-          <button type="button" onClick={props.onLoadMore} disabled={props.loading} className="cursor-pointer w-full mt-2 transition-colors hover:bg-[#EFE6DA]" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "rgba(26,18,8,0.65)", opacity: props.loading ? 0.55 : 1 }}>
+          <button
+            type="button"
+            onClick={props.onLoadMore}
+            disabled={props.loading}
+            className="cursor-pointer w-full mt-1.5 transition-all hover:bg-[#F5E8E0] active:scale-[0.99]"
+            style={{
+              height: 36,
+              borderRadius: 10,
+              border: "none",
+              background: "#FBF7F0",
+              boxShadow: "0 0 0 1px rgba(26,18,8,0.08)",
+              fontFamily: "'DM Sans', sans-serif",
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: "rgba(26,18,8,0.68)",
+              opacity: props.loading ? 0.55 : 1,
+            }}
+          >
             {props.loading ? "Loading…" : "Load older chats"}
           </button>
         )}
       </nav>
-      <div style={{ borderTop: "1px solid #E8E0D4", padding: 10, display: "flex", flexDirection: "column", gap: 2 }}>
-        <button type="button" onClick={() => props.onNewIncognito()} className="cursor-pointer text-left flex items-center gap-2 rounded-lg transition-colors hover:bg-[#F5E8E0]/60" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "rgba(26,18,8,0.75)" }}>
-          <Lock size={14} /> Incognito chat
+      <div style={{ borderTop: "1px solid rgba(26,18,8,0.08)", padding: "8px 8px 10px", display: "flex", flexDirection: "column", gap: 2 }}>
+        <button
+          type="button"
+          onClick={() => props.onNewIncognito()}
+          className="cursor-pointer w-full flex items-center gap-2 rounded-lg px-2.5 text-left transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.98]"
+          style={{ height: 34, border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.78)" }}
+        >
+          <Lock size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />
+          <span className="truncate">Incognito chat</span>
         </button>
         <div className="grid grid-cols-2 gap-1">
-          <button type="button" onClick={() => navigate("/settings/memory")} className="cursor-pointer text-left flex items-center gap-1.5 rounded-lg transition-colors hover:bg-[#F5E8E0]/60" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.75)" }}>
-            <Brain size={14} color="#C8522A" /> Memory
-          </button>
-          <button type="button" onClick={() => navigate("/voice")} className="cursor-pointer text-left flex items-center gap-1.5 rounded-lg transition-colors hover:bg-[#F5E8E0]/60" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.75)" }}>
-            <Mic size={14} color="#C8522A" /> My Voice
-          </button>
+          <FooterLink to="/settings/memory" label="Memory" icon={<Brain size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
+          <FooterLink to="/voice" label="My Voice" icon={<Mic size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
+          <FooterLink to="/history" label="History" icon={<HistoryIcon size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
+          <FooterLink to="/settings" label="Settings" icon={<SettingsIcon size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
         </div>
-        <FooterLink to="/history" label="History" />
-        <FooterLink to="/settings" label="Settings" />
       </div>
     </div>
   );
@@ -3715,16 +4064,53 @@ function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: stri
 function NavLink({ label, to, active }: { label: string; to: string; active?: boolean }) {
   const navigate = useNavigate();
   return (
-    <button type="button" onClick={() => navigate(to)} aria-current={active ? "page" : undefined} className="cursor-pointer transition-colors" style={{ flex: 1, textAlign: "center", padding: "10px 0", borderRadius: 10, backgroundColor: active ? "#1A1208" : "transparent", color: active ? "#fff" : "rgba(26,18,8,0.6)", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, border: active ? "none" : "1px solid #E8E0D4" }}>
+    <button
+      type="button"
+      onClick={() => navigate(to)}
+      aria-current={active ? "page" : undefined}
+      className={`cursor-pointer flex-1 text-center transition-all duration-150 active:scale-[0.97] ${
+        active ? "hover:bg-[#2A2015]" : "hover:bg-[#FDFAF5]/70"
+      }`}
+      style={{
+        height: 34,
+        borderRadius: 9,
+        backgroundColor: active ? "#1A1208" : "transparent",
+        color: active ? "#FFFFFF" : "rgba(26,18,8,0.6)",
+        boxShadow: active ? "0 1px 2px rgba(26,18,8,0.18)" : "none",
+        fontFamily: "'DM Sans', sans-serif",
+        fontSize: 13,
+        fontWeight: 600,
+        letterSpacing: "-0.01em",
+        border: "none",
+      }}
+    >
       {label}
     </button>
   );
 }
 
-function FooterLink({ to, label }: { to: string; label: string }) {
+function FooterLink({ to, label, icon }: { to: string; label: string; icon: React.ReactNode }) {
   const navigate = useNavigate();
   return (
-    <button type="button" onClick={() => navigate(to)} className="cursor-pointer text-left rounded-lg transition-colors hover:bg-[#F5E8E0]/60" style={{ padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, color: "rgba(26,18,8,0.7)", background: "none", border: "none", width: "100%" }}>{label}</button>
+    <button
+      type="button"
+      onClick={() => navigate(to)}
+      className="cursor-pointer flex items-center gap-2 text-left rounded-lg transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.98]"
+      style={{
+        height: 34,
+        border: "none",
+        background: "none",
+        padding: "0 9px",
+        minWidth: 0,
+        fontFamily: "'DM Sans', sans-serif",
+        fontSize: 13,
+        fontWeight: 500,
+        color: "rgba(26,18,8,0.78)",
+      }}
+    >
+      {icon}
+      <span className="truncate">{label}</span>
+    </button>
   );
 }
 
