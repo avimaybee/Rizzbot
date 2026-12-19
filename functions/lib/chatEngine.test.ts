@@ -1598,6 +1598,10 @@ test("isToolNarrationPreamble catches filler preambles and preserves substantive
   expect(isToolNarrationPreamble("I'll take a closer look before I answer.")).toBe(true);
   expect(isToolNarrationPreamble("I'll unpack this carefully for you.")).toBe(true);
   expect(isToolNarrationPreamble("let me sit with the details for a second")).toBe(true);
+  expect(isToolNarrationPreamble("Three great dates then that Monday slowdown, yeah, that shift is worth pausing on before you send the \"are you still interested\" check.")).toBe(true);
+  expect(isToolNarrationPreamble("that's worth unpacking before you text her")).toBe(true);
+  expect(isToolNarrationPreamble("that's worth a shot")).toBe(false);
+  expect(isToolNarrationPreamble("it's worth asking her directly")).toBe(false);
   expect(isToolNarrationPreamble("gimme a sec to look closer")).toBe(true);
   expect(isToolNarrationPreamble("let me look closer")).toBe(true);
   expect(isToolNarrationPreamble("aight bet, running it myself right now")).toBe(true);

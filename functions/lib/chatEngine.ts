@@ -39,7 +39,7 @@ export function sanitizeLedgerKind(raw: unknown): LedgerKind | undefined {
 // A long opening can announce an analysis after a short reaction. Keep it
 // buffered until the router confirms whether it actually called a tool.
 export function announcesAnalysis(text: string): boolean {
-  return /\b(?:let me|lemme|i['’]ll|i will)\s+(?:(?:unpack|weigh|break down|think through|read)\s+(?:how|why|whether|what|this|that|the situation)|take a closer look|look at (?:it|this|that) (?:properly|closely|more closely)|think (?:it|this|that) through|sit with (?:this|that|the|what))\b/i.test(text);
+  return /\b(?:(?:let me|lemme|i['’]ll|i will)\s+(?:(?:unpack|weigh|break down|think through|read)\s+(?:how|why|whether|what|this|that|the situation)|take a closer look|look at (?:it|this|that) (?:properly|closely|more closely)|think (?:it|this|that) through|sit with (?:this|that|the|what))|(?:is|that['’]s)\s+worth\s+(?:pausing on|unpacking|thinking through|looking (?:closely |more closely )?at))\b/i.test(text);
 }
 
 /**
