@@ -21,10 +21,12 @@ type ProviderAttempt =
   | { kind: "unavailable"; reason: string }
   | { kind: "cancelled" };
 
-const DEFAULT_SEARCH_DEADLINE_MS = 8_000;
+const DEFAULT_SEARCH_DEADLINE_MS = 10_000;
 const TAVILY_TIMEOUT_MS = 4_000;
+const GROQ_SEARCH_TIMEOUT_MS = 9_000;
 const JINA_TIMEOUT_MS = 5_000;
 const WIKI_TIMEOUT_MS = 3_000;
+const GROQ_SEARCH_MODEL = "openai/gpt-oss-20b";
 
 function decodeEntities(input: string): string {
   return input
@@ -386,15 +388,123 @@ async function searchWikipediaOutcome(
   }
 }
 
+function cleanGroqSummary(raw: string): string {
+  return String(raw || "")
+    .replace(/【[^】]*】/g, "")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1")
+    .replace(/[*_`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 600);
+}
+
+function cleanGroqPageExcerpt(raw: string): string {
+  return String(raw || "")
+    .replace(/^L\d+:\s?/gm, "")
+    .replace(/【[^】]*】/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500);
+}
+
+async function searchGroqOutcome(
+  query: string,
+  groqApiKey: string,
+  maxResults: number,
+  signal: AbortSignal | undefined,
+  deadlineAt: number,
+): Promise<ProviderAttempt> {
+  const budget = Math.min(GROQ_SEARCH_TIMEOUT_MS, remainingMs(deadlineAt));
+  if (budget <= 0) return { kind: "unavailable", reason: "timeout" };
+  if (signal?.aborted) return { kind: "cancelled" };
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${groqApiKey}`,
+      },
+      signal: timeoutSignal(signal, budget),
+      body: JSON.stringify({
+        model: GROQ_SEARCH_MODEL,
+        reasoning_effort: "low",
+        temperature: 0,
+        max_tokens: 450,
+        tools: [{ type: "browser_search" }],
+        tool_choice: "required",
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a fast web search relay. Call browser.search passing the user's query string verbatim (never drop short names like Ye, SZA, or acronyms). Open at most 1 top result only if search titles lack the key fact, then write a concise 2-3 sentence factual summary with exact names, numbers, and dates.",
+          },
+          { role: "user", content: `Query: ${query}` },
+        ],
+      }),
+    });
+    if (!res.ok) return { kind: "unavailable", reason: `http_${res.status}` };
+    let data: any;
+    try { data = await res.json(); } catch { return { kind: "unavailable", reason: "invalid_json" }; }
+    const msg = data?.choices?.[0]?.message;
+    const tools = Array.isArray(msg?.executed_tools) ? msg.executed_tools : [];
+    const summary = cleanGroqSummary(typeof msg?.content === "string" ? msg.content : "");
+
+    const openedSnippets = new Map<string, string>();
+    const rawItems: WebSearchResult[] = [];
+    let ranSearchTool = false;
+
+    for (const tool of tools) {
+      if (!tool || typeof tool !== "object") continue;
+      const toolName = String(tool.name || tool.type || "").toLowerCase();
+      if (toolName.includes("search") || toolName.includes("browser")) ranSearchTool = true;
+      const sr = tool.search_results;
+      const rows = Array.isArray(sr) ? sr : (Array.isArray(sr?.results) ? sr.results : []);
+      for (const row of rows) {
+        const url = normalizeResultUrl(row?.url);
+        if (!url) continue;
+        const rawTitle = String(row?.title || "").trim();
+        const rawContent = cleanGroqPageExcerpt(String(row?.content || row?.snippet || ""));
+        const isOpenView = /viewing lines \[\d+/i.test(rawTitle) || toolName.includes("open");
+        if (isOpenView) {
+          if (rawContent && !openedSnippets.has(url)) openedSnippets.set(url, rawContent);
+          continue;
+        }
+        rawItems.push({
+          title: rawTitle.slice(0, 240) || url,
+          url,
+          snippet: rawContent,
+        });
+      }
+    }
+
+    const enriched = rawItems.map((item, idx) => {
+      const opened = openedSnippets.get(item.url) || "";
+      let snippet = item.snippet || opened;
+      if (idx === 0 && summary) {
+        snippet = snippet ? `${summary} — ${snippet}`.slice(0, 600) : summary;
+      }
+      return { ...item, snippet };
+    });
+
+    const results = dedupeResults(enriched, maxResults);
+    if (results.length) return { kind: "results", results };
+    if (ranSearchTool) return { kind: "no_matches" };
+    return { kind: "unavailable", reason: "unexpected_response" };
+  } catch (error: any) {
+    return classifyFetchError(error, signal);
+  }
+}
+
 /**
- * One primary provider (Tavily when configured, otherwise Jina-backed DuckDuckGo
- * HTML) plus at most one bounded fallback (Wikipedia, encyclopedic queries only).
+ * One primary provider (Tavily when configured, else Groq browser_search when
+ * GROQ_API_KEY is configured, otherwise Jina-backed DuckDuckGo HTML) plus at
+ * most one bounded fallback (Wikipedia, encyclopedic queries only).
  * Lookup and quote-stripped retry share a single short deadline. Outcomes are
  * explicit so callers can distinguish no matches, provider failure and cancel.
  */
 export async function runWebSearch(
   query: string,
-  opts: { apiKey?: string; maxResults?: number; signal?: AbortSignal; deadlineMs?: number } = {},
+  opts: { apiKey?: string; groqApiKey?: string; maxResults?: number; signal?: AbortSignal; deadlineMs?: number } = {},
 ): Promise<WebSearchOutcome> {
   const startedAt = Date.now();
   const cleaned = cleanQuery(query);
@@ -403,7 +513,8 @@ export async function runWebSearch(
   const deadlineAt = startedAt + deadlineMs;
   const signal = opts.signal;
   const apiKey = opts.apiKey && opts.apiKey.trim() ? opts.apiKey.trim() : "";
-  const primaryProvider = apiKey ? "tavily" : "duckduckgo_jina";
+  const groqApiKey = opts.groqApiKey && opts.groqApiKey.trim() ? opts.groqApiKey.trim() : "";
+  const primaryProvider = apiKey ? "tavily" : groqApiKey ? "groq_search" : "duckduckgo_jina";
   const elapsed = () => Date.now() - startedAt;
 
   if (!cleaned) return { status: "no_matches", provider: primaryProvider, queryUsed: cleaned, elapsedMs: 0 };
@@ -411,7 +522,9 @@ export async function runWebSearch(
 
   const runPrimary = (q: string) => apiKey
     ? searchTavilyOutcome(q, apiKey, maxResults, signal, deadlineAt)
-    : searchDuckDuckGoViaJinaOutcome(q, maxResults, signal, deadlineAt);
+    : groqApiKey
+      ? searchGroqOutcome(q, groqApiKey, maxResults, signal, deadlineAt)
+      : searchDuckDuckGoViaJinaOutcome(q, maxResults, signal, deadlineAt);
 
   let queryUsed = cleaned;
   let attempt = await runPrimary(cleaned);
@@ -478,7 +591,7 @@ export async function runWebSearch(
 /** Compatibility wrapper for callers that only need result rows. */
 export async function webSearch(
   query: string,
-  opts: { apiKey?: string; maxResults?: number; signal?: AbortSignal; deadlineMs?: number } = {},
+  opts: { apiKey?: string; groqApiKey?: string; maxResults?: number; signal?: AbortSignal; deadlineMs?: number } = {},
 ): Promise<WebSearchResult[]> {
   const outcome = await runWebSearch(query, opts);
   return outcome.status === "results" ? outcome.results : [];

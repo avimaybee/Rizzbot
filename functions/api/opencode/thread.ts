@@ -1,4 +1,4 @@
-import { textingStream } from "../../lib/texting";
+import { textingStream, toolAwareStream } from "../../lib/texting";
 import { collectingScreenshots, requestsWeb, turnCapabilities, relevantMemories, mutualReferences, senderCorrection, CORRECTION_GUIDANCE } from "../../lib/turnIntent";
 import { mechanicalRevision } from "../../lib/chatEngine";
 import { CHAT_TURN_TIMEOUT_MS, modelTimeoutMs } from "../../lib/chatTiming";
@@ -16,6 +16,7 @@ import {
   SEARCH_WEB_TOOL,
   THINK_DEEPER_TOOL,
   UPDATE_LEDGER_TOOL,
+  announcesAnalysis,
   applyLedgerPatch,
   buildConversationalMessages,
   buildDraftUserData,
@@ -56,6 +57,7 @@ const MAX_IMAGES = 10;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const GENERATION_DEADLINE_MS = CHAT_TURN_TIMEOUT_MS;
 const SEARCH_LOOKUP_DEADLINE_MS = 10_000;
+const THINK_CONTINUATION = "[Internal continuation. The user already saw your opening. Continue in the same voice with only what is still missing. Skip greetings, recaps and repeated advice. Use blank lines between bubbles.]";
 const INCOGNITO_SEARCH_ADDENDUM = "\n\nIncognito mode: web search is disabled in this chat. If the user asks you to search the web or look something up online, say plainly that search isn't available in incognito and suggest starting a regular chat. Do not claim to have searched or invent live sources.";
 
 type Mode = "regular" | "incognito";
@@ -394,6 +396,7 @@ async function callConversationalStream(args: {
   system: string;
   messages: Array<{ role: string; content: any }>;
   tools?: any[];
+  requireSearch?: boolean;
   signal: AbortSignal;
   verbatim?: boolean;
   onText: (t: string) => Promise<void>;
@@ -402,9 +405,24 @@ async function callConversationalStream(args: {
   for (const cand of args.candidates) {
     if (args.signal.aborted) throw lastError || new Error("aborted");
     let streamedAny = false;
-    const write = args.verbatim ? args.onText : textingStream(args.onText);
+    // Delay only the short opening while the router decides. A direct answer
+    // always survives, even when it quotes something that sounds like filler.
+    let opening = "";
+    let buffering = Boolean(args.tools?.length);
+    const emit = async (chunk: string) => {
+      if (!buffering) return args.onText(chunk);
+      opening += chunk;
+      if (args.requireSearch || (opening.length <= 150 && !opening.includes("\n\n")) || announcesAnalysis(opening)) return;
+      buffering = false;
+      await args.onText(opening);
+      opening = "";
+    };
+    const write = args.verbatim ? emit : textingStream(emit);
+    const guarded = !args.verbatim && args.tools?.length
+      ? toolAwareStream(args.tools.map(tool => tool.function.name), write)
+      : undefined;
     try {
-      return await streamModelReply({
+      const result = await streamModelReply({
         apiKey: args.apiKey,
         sessionTag: args.sessionTag,
         model: cand.model,
@@ -413,8 +431,18 @@ async function callConversationalStream(args: {
         messages: args.messages,
         tools: args.tools,
         signal: AbortSignal.any([args.signal, AbortSignal.timeout(modelTimeoutMs(cand.model, cand.effort))]),
-        onText: async (t) => { streamedAny = true; await write(t); },
+        onText: async (t) => { streamedAny = true; await (guarded ?? write)(t); },
       });
+      await guarded?.("", true);
+      if (opening) {
+        const calls = result.toolCalls;
+        const missingSearch = args.requireSearch && !calls.some(c => c.name === "search_web");
+        const editing = calls.some(c => c.name === "think_deeper" && c.args?.tier === "line");
+        if (!missingSearch && !editing && !(calls.length && isToolNarrationPreamble(opening))) {
+          await args.onText(opening);
+        }
+      }
+      return result;
     } catch (e: any) {
       lastError = e;
       if (streamedAny) throw e;
@@ -1042,6 +1070,7 @@ export async function onRequest(context: any) {
         try {
           outcome = await runWebSearch(args.query, {
             apiKey: typeof env?.TAVILY_API_KEY === "string" ? env.TAVILY_API_KEY : undefined,
+            groqApiKey: typeof env?.GROQ_API_KEY === "string" ? env.GROQ_API_KEY : undefined,
             maxResults: 5,
             signal: turnAbort.signal,
             deadlineMs: SEARCH_LOOKUP_DEADLINE_MS,
@@ -1138,20 +1167,6 @@ export async function onRequest(context: any) {
 
       const t0 = Date.now();
       callsMade = 1;
-      // Hold short opening chunks while tools are active so filler narration
-      // ("let me check", "gimme a sec", "let me line up replies") never leaks
-      // to the UI or D1 when a tool call fires alongside it.
-      let preambleBuf = "";
-      let preambleFlushed = readBatch;
-      const flushPreamble = async () => {
-        if (preambleFlushed) return;
-        preambleFlushed = true;
-        if (preambleBuf) {
-          assistantText += preambleBuf;
-          await send({ type: "delta", text: preambleBuf });
-          preambleBuf = "";
-        }
-      };
       const conv = await callConversationalStream({
         verbatim: exactWording(text),
         apiKey,
@@ -1160,17 +1175,11 @@ export async function onRequest(context: any) {
         system: withTimeContext(readBatch ? capabilities() + "\nRead the screenshots together in order. Give your considered take directly. No tools on this turn. If a key detail is missing, ask only about that." : capabilities(activeTools), timeRequest),
         messages: openAiMessages,
         tools: readBatch ? undefined : activeTools,
+        requireSearch: requestsWeb(text),
         signal: turnAbort.signal,
         onText: async (t) => {
-          if (preambleFlushed) {
-            assistantText += t;
-            await send({ type: "delta", text: t });
-            return;
-          }
-          preambleBuf += t;
-          if (!requestsWeb(text) && (preambleBuf.length > 150 || preambleBuf.includes("\n\n"))) {
-            await flushPreamble();
-          }
+          assistantText += t;
+          await send({ type: "delta", text: t });
         },
       });
       telemetry(context, db, { endpoint: "opencode/thread", model: conv.model, latencyMs: Date.now() - t0, ok: true, uid });
@@ -1186,16 +1195,6 @@ export async function onRequest(context: any) {
         await commitTurn();
         return;
       }
-      const hasAnyToolCall = Boolean(draftCall || searchCall || thinkCall || ledgerCall || feedbackCalls.length);
-      if (!preambleFlushed) {
-        if (hasAnyToolCall && isToolNarrationPreamble(preambleBuf)) {
-          preambleBuf = "";
-          preambleFlushed = true;
-        } else {
-          await flushPreamble();
-        }
-      }
-
       if (feedbackCalls.length) {
         await persistChatFeedback(db, uid, feedbackCalls.map((c) => c.args));
       }
@@ -1379,7 +1378,7 @@ export async function onRequest(context: any) {
               ? [
                   ...openAiMessages,
                   { role: "assistant", content: assistantText },
-                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into natural bubbles, with fuller paragraphs for a careful read separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
+                  { role: "user", content: THINK_CONTINUATION },
                 ]
               : openAiMessages,
             signal: turnAbort.signal,
@@ -1491,7 +1490,7 @@ export async function onRequest(context: any) {
           args.imageParts.length <= 2;
         if (previewEligible) {
           const userData = buildDraftUserData({
-            currentRequest: text.trim() || (args.draftGoal || "What should I text back?"),
+            currentRequest: text.trim() || "What should I text back?",
             draftGoal: args.draftGoal,
             privateGoal: args.privateGoal,
             relationshipStage: args.relationshipStage,
@@ -1684,7 +1683,7 @@ export async function onRequest(context: any) {
       const { getSystemFor, buildDraftUserData } = await import("../../lib/chatEngine");
       const excerpts = (args.excerpts || []).map((s) => s.trim()).filter(Boolean).slice(-4);
       const userData = buildDraftUserData({
-        currentRequest: args.currentText.trim() || (args.draftGoal || "What should I text back?"),
+        currentRequest: args.currentText.trim() || "What should I text back?",
         draftGoal: args.draftGoal,
         privateGoal: args.privateGoal,
         relationshipStage: args.relationshipStage,
@@ -2128,8 +2127,9 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
 
     const incTurnId = typeof b?.turnId === "string" && b.turnId ? b.turnId : `inc-${crypto.randomUUID()}`;
     const currentCount = Number.isInteger(b?.currentImageCount) ? Math.min(parts.length, Math.max(0, b.currentImageCount)) : parts.length;
-    const incSystem = CHAT_SI_V1 + INCOGNITO_SEARCH_ADDENDUM + (senderCorrection(text) ? CORRECTION_GUIDANCE : "") + turnCapabilities(currentCount, parts.length - currentCount, 0,
-      "read only, no learning or saving", b?.draftInProgress ? ["think_deeper"] : ["draft_replies", "think_deeper"]);
+    const incTools = b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL];
+    const incSystem = (tools: typeof incTools = []) => CHAT_SI_V1 + INCOGNITO_SEARCH_ADDENDUM + (senderCorrection(text) ? CORRECTION_GUIDANCE : "") + turnCapabilities(currentCount, parts.length - currentCount, 0,
+      "read only, no learning or saving", tools.map(tool => tool.function.name));
     const actionInc = b?.action === "draft" || b?.action === "refine" ? b.action : undefined;
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
@@ -2187,7 +2187,7 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
           verbatim: exactWording(text),
           apiKey: key, sessionTag: incSessionTag,
           candidates: [{ model: models.chat.id, effort: models.chat.effort }],
-          system: withTimeContext(incSystem, timeRequest), messages: openAiMessages, tools: b?.draftInProgress ? [THINK_DEEPER_TOOL] : [DRAFT_REPLIES_TOOL, THINK_DEEPER_TOOL],
+          system: withTimeContext(incSystem(incTools), timeRequest), messages: openAiMessages, tools: incTools,
           signal: turnAbort.signal,
           onText: async (t) => { full += t; await send({ type: "delta", text: t }); },
         });
@@ -2237,12 +2237,12 @@ If nothing new or corrected is worth remembering, return {"upserts":[]}. Max 2 i
             apiKey: key,
             sessionTag: `${incSessionTag}-deeper`,
             candidates: [{ model: DEEPSEEK_MODEL_ID, effort: "high" }],
-            system: withTimeContext(incSystem + "\nContinuation: no tools available now.", timeRequest),
+            system: withTimeContext(incSystem(), timeRequest),
             messages: full.trim()
               ? [
                   ...openAiMessages,
                   { role: "assistant", content: full },
-                  { role: "user", content: "[INTERNAL CONTINUATION — never mention this cue. Pick up directly after the bubble you just sent with your full answer, split into natural bubbles, with fuller paragraphs for a careful read separated by blank lines. Do NOT re-greet, re-validate, or repeat what you already said.]" },
+                  { role: "user", content: THINK_CONTINUATION },
                 ]
               : [...openAiMessages, { role: "assistant", content: "(thinking it through — now answer directly)" }],
             signal: turnAbort.signal,

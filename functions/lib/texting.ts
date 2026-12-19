@@ -23,3 +23,36 @@ export function textingStream(write: (chunk: string) => Promise<void>) {
     await write(ready);
   };
 }
+
+// A router can emit "Call <tool> ..." as a separate line just before its
+// actual tool call. Hold only a possible command prefix across stream chunks.
+export function toolAwareStream(names: string[], write: (chunk: string) => Promise<void>) {
+  const commands = names.map(name => "call " + name.toLowerCase());
+  let pending = "";
+  let atStart = true;
+  let hidden = false;
+  return async (chunk: string, final = false) => {
+    if (hidden) return;
+    const value = pending + chunk;
+    pending = "";
+    const lines = value.split("\n");
+    let output = "";
+    for (const [i, line] of lines.entries()) {
+      const last = i === lines.length - 1;
+      if (atStart) {
+        const prefix = line.trimStart().toLowerCase();
+        if (commands.some(cmd => prefix.startsWith(cmd))) {
+          hidden = true;
+          break;
+        }
+        if (last && !final && commands.some(cmd => cmd.startsWith(prefix))) {
+          pending = line;
+          break;
+        }
+      }
+      output += line + (last ? "" : "\n");
+      atStart = !last;
+    }
+    if (output) await write(output);
+  };
+}

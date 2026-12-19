@@ -36,6 +36,12 @@ export function sanitizeLedgerKind(raw: unknown): LedgerKind | undefined {
   return VALID_LEDGER_KINDS.has(norm) ? norm : undefined;
 }
 
+// A long opening can announce an analysis after a short reaction. Keep it
+// buffered until the router confirms whether it actually called a tool.
+export function announcesAnalysis(text: string): boolean {
+  return /\b(?:let me|lemme|i['’]ll|i will)\s+(?:(?:unpack|weigh|break down|think through|read)\s+(?:how|why|whether|what|this|that|the situation)|take a closer look|look at (?:it|this|that) (?:properly|closely|more closely)|think (?:it|this|that) through|sit with (?:this|that|the|what))\b/i.test(text);
+}
+
 /**
  * Detect short tool-narration filler (e.g. "gimme a sec to think this through",
  * "let me line up a few replies", "running it myself right now") that should be
@@ -44,6 +50,7 @@ export function sanitizeLedgerKind(raw: unknown): LedgerKind | undefined {
  */
 export function isToolNarrationPreamble(text: string): boolean {
   const trimmed = String(text || "").trim();
+  if (announcesAnalysis(trimmed)) return true;
   if (!trimmed || trimmed.length > 150) return false;
   if (trimmed.includes("\n\n")) return false;
   if (trimmed.includes("?")) return false;
@@ -113,7 +120,7 @@ export const THINK_DEEPER_TOOL = {
   type: "function",
   function: {
     name: "think_deeper",
-    description: "Escalate this turn to deeper reasoning within the same reply whenever there are screenshots to read, a confusing or mixed-signal dynamic to unpack, emotional weight, ambiguity, OR a request to tweak/rework a specific reply option. React first only if you already have a useful observation in your own voice. Skip filler. Do not call when you already called draft_replies. The reason is internal and never shown to the user.",
+    description: "Escalate this turn to deeper reasoning within the same reply for a layered read, emotional judgment, conflicting cues across messages or screenshots, OR a request to rework a specific reply option. Call silently before writing the answer in your own voice. Stay direct for banter, simple transcription or a request to just listen. Do not call when you already called draft_replies. The reason is internal and never shown to the user.",
     parameters: {
       type: "object",
       properties: {
@@ -281,7 +288,7 @@ export function buildConversationalMessages(args: {
   if (threadNote && threadNote.trim()) {
     contextBlocks.push(`Thread note (private data, confirmed sends show local voice, never infer responses): ${threadNote.trim().slice(0, 500)}`);
   }
-  if (args.styleHints?.trim() && (currentQuote || /\b(?:give me|send me|write|rewrite|draft|suggest|shorten|rephrase|hinglish|one (?:line|text|reply)|i (?:reply|say|text|send|respond)|to (?:say|reply|send|text|respond))\b/i.test(currentText))) {
+  if (args.styleHints?.trim() && (currentQuote || /\b(?:give me|send me|write|rewrite|draft|suggest|shorten|rephrase|one (?:line|text|reply)|i (?:reply|say|text|send|respond)|to (?:say|reply|send|text|respond))\b/i.test(currentText))) {
     contextBlocks.push("Only for writing sendable text, never for Kai's own voice. Abstract style hints (data):\n" + args.styleHints.slice(0, 800));
   }
   if (contextBlocks.length) {
@@ -299,7 +306,14 @@ export function buildConversationalMessages(args: {
       messages.push({ role: "user", content: stamped });
     }
   }
-  const currentContent = `${formatQuotedPrefix(currentQuote)}${currentText}`;
+  // Reinforce an explicit drafting constraint on this turn only. Never scan
+  // quoted bubbles, history or saved context for instructions.
+  const oneText = /(?:^|[.!?;:,\n]|\b(?:give me|write|draft|suggest|send me))\s*(?:just\s+)?(?:one|a single) (?:text|message|reply|line)\b/i.test(currentText);
+  const omitReason = /(?:^|[,.;!\n])\s*(?:no (?:excuses?|reasons?|explanations?)|leave out why|without (?:a reason|saying why))(?=\s*(?:$|[,.;!\n]|please\b|or\b))/i.test(currentText);
+  const constraint = oneText && omitReason
+    ? "\n[Draft constraint: The user wants no explanation. Give only the requested message. Omit ALL reasons, even vague ones, including any background the user gave you.]"
+    : "";
+  const currentContent = `${formatQuotedPrefix(currentQuote)}${currentText}${constraint}`;
   messages.push({
     role: "user",
     content: currentTimestamp ? `[Sent: ${currentTimestamp}]\n${currentContent}` : currentContent,
@@ -322,7 +336,10 @@ export function buildDraftUserData(args: {
 }): string {
   const sections: string[] = [];
   sections.push(`CURRENT REQUEST (data):\n${args.currentRequest.slice(0, 4000)}`);
-  if (args.draftGoal && args.draftGoal.trim()) {
+  // With a fresh screenshot the router has no extra conversation to summarize.
+  // Its paraphrase can turn a tone request into an invented commitment.
+  const freshScreenshot = args.screenshotCount > 0 && !args.exchangeExcerpts.length;
+  if (!freshScreenshot && args.draftGoal?.trim()) {
     sections.push(`DRAFT GOAL (subordinate to the request):\n${args.draftGoal.trim().slice(0, 500)}`);
   }
   if (args.privateGoal && args.privateGoal.trim()) {

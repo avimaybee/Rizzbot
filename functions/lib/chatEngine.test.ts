@@ -1,4 +1,5 @@
 import { expect, test, describe } from "bun:test";
+import { toolAwareStream } from "./texting";
 import {
   applyLedgerPatch,
   buildConversationalMessages,
@@ -22,8 +23,8 @@ import {
   THINK_DEEPER_TOOL,
   UPDATE_LEDGER_TOOL,
 } from "./chatEngine";
-import { CHAT_SI_V1, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompts";
-import { onRequest as quickHandler, validateQuickV2Payload } from "../api/opencode/quick";
+import { CHAT_SI_V1, FIRST_REPLIES_SI, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1 } from "./chatPrompts";
+import { onRequest as quickHandler, QUICK_MODE_SI_V4_1, validateQuickV2Payload } from "../api/opencode/quick";
 import { checkChatAllowlist } from "./chatStore";
 import { EXPLICIT_MEMORY_RE, pickModels } from "../api/opencode/thread";
 import { currentTimeContext, formatMessageTimestamp, stripTimestampLabels, withTimeContext } from "./timeContext";
@@ -225,6 +226,44 @@ describe("think_deeper escalation", () => {
     expect(data).toContain("late-night memes");
   });
 
+  test("a fresh screenshot uses the user's direction without a speculative router paraphrase", () => {
+    const input = {
+      currentRequest: "something warmer",
+      draftGoal: "accept the invitation",
+      privateGoal: "keep it casual",
+      screenshotCount: 1,
+      exchangeExcerpts: [],
+    };
+    const fresh = buildDraftUserData(input);
+    expect(fresh).toContain(input.currentRequest);
+    expect(fresh).toContain(input.privateGoal);
+    expect(fresh).not.toContain(input.draftGoal);
+    const followUp = buildDraftUserData({ ...input, exchangeExcerpts: ["i want to say yes"] });
+    expect(followUp).toContain(input.draftGoal);
+  });
+
+  test("no-reason drafting constraints stay local to the explicit one-text request", () => {
+    const request = "one message declining dinner, no excuse, no apology";
+    const build = (currentText: string) => buildConversationalMessages({
+      currentText, ledger: [], history: [{ role: "user", text: request }],
+    });
+    for (const text of [request, "one line saying i can't come. leave out why."]) {
+      const messages = build(text);
+      expect(messages[0].content).toBe(request);
+      expect(messages.at(-1)?.content).toContain("Omit ALL reasons");
+    }
+    for (const text of [
+      "i sent one text and she disappeared",
+      "she sent one text, no explanation. what do you think?",
+      "no excuses, what do you think?",
+      "one reply explaining why i'll be late",
+      "one text saying there's no excuse for that",
+      "give me options, no reason",
+    ]) {
+      expect(build(text).at(-1)?.content).toBe(text);
+    }
+  });
+
   test("chat SI describes think_deeper without leaking routing language to users", () => {
     expect(CHAT_SI_V1).toContain("think_deeper");
     expect(CHAT_SI_V1).toContain("Do not announce routing");
@@ -233,6 +272,15 @@ describe("think_deeper escalation", () => {
 });
 
 describe("chat system boundaries (015B)", () => {
+  test("English is the default across chat, preview, full deck, revisions and Quick", () => {
+    for (const prompt of [CHAT_SI_V1, FIRST_REPLIES_SI, REPLY_DECK_SI_V1, REPLY_REVISION_SI_V1, QUICK_MODE_SI_V4_1]) {
+      expect(prompt).toContain("Use English for conversation and drafts");
+      expect(prompt).toContain("Keep exact quotes intact");
+      expect(prompt).not.toContain("Match their actual code switching");
+      expect(prompt).not.toContain("English ratio");
+    }
+  });
+
   test("conversational system is exactly CHAT_SI_V1", () => {
     expect(getSystemFor("chat")).toBe(CHAT_SI_V1);
     expect(getSystemFor("deck")).toBe(REPLY_DECK_SI_V1);
@@ -957,6 +1005,49 @@ test("explicit forget still succeeds through the structured fallback when the mo
   } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
 });
 
+test("incognito continuation describes only the tools sent on that call", async () => {
+  const db = sqliteD1();
+  await ensureAppSchema(db);
+  const originalFetch = globalThis.fetch;
+  const calls: any[] = [];
+  globalThis.fetch = (async (_url: any, init: any) => {
+    calls.push(JSON.parse(init.body));
+    return calls.length === 1
+      ? chatToolStream([{ name: "think_deeper", args: { tier: "medium" } }], "I'll weigh what that means.")
+      : chatStream("private read");
+  }) as any;
+  try {
+    const response = await threadHandler({
+      env: { RIZZBOT_DATA: db, OPENCODE_GO_API_KEY: "test" },
+      data: { user: { uid: "test" } },
+      waitUntil: () => {},
+      request: new Request("https://test/api/opencode/thread", {
+        method: "POST",
+        body: JSON.stringify({ mode: "incognito", draftInProgress: true, text: "help me make sense of this" }),
+      }),
+    });
+    const stream = await response.text();
+    expect(stream).toContain("private read");
+    expect(stream).not.toContain("I'll weigh");
+    expect(JSON.stringify(calls[1].messages)).not.toContain("I'll weigh");
+    expect(calls).toHaveLength(2);
+    expect(calls[0].tools.map((t: any) => t.function.name)).toEqual(["think_deeper"]);
+    expect(calls[0].messages[0].content).toContain("Available tools: think_deeper.");
+    expect(calls[1].tools).toBeUndefined();
+    expect(calls[1].messages[0].content).toContain("Available tools: none.");
+    for (const call of calls) {
+      const system = call.messages[0].content;
+      expect(system).toContain("read only, no learning or saving");
+      expect(system).toContain("web search is disabled");
+      expect(system).not.toContain("Available tools: draft_replies");
+      expect(system).not.toContain("Available tools: update_ledger");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.sqlite.close();
+  }
+});
+
 test("incognito never advertises memory tools or writes memory/thread rows", async () => {
   const db = sqliteD1();
   await ensureAppSchema(db);
@@ -1246,7 +1337,7 @@ test("internal token runs an already-created pending turn and respects its attem
   } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
 });
 
-test("think_deeper keeps emotional reads warm on Ember medium/max", async () => {
+test.each(["medium", "max"])("think_deeper routes from minimal to Ember %s once", async (tier) => {
   const db = sqliteD1();
   await ensureAppSchema(db);
   const now = new Date().toISOString();
@@ -1262,9 +1353,15 @@ test("think_deeper keeps emotional reads warm on Ember medium/max", async () => 
     if (calls.length === 1) {
       expect(body.reasoning?.effort).toBe("minimal");
       expect(body.tools.some((tool: any) => (tool.function?.name || tool.name) === "think_deeper")).toBe(true);
-      return emberToolStream([{ name: "think_deeper", args: { tier: "max", reason: "tangled dynamic" } }], "let me look closer");
+      const opening = tier === "medium"
+        ? "that changes things.\n\nCall think_deeper silently? Instructions: emit zero filler."
+        : "let me look closer";
+      return emberToolStream([{ name: "think_deeper", args: { tier } }], opening);
     }
-    expect(body.reasoning?.effort).toBe("max");
+    expect(body.reasoning?.effort).toBe(tier);
+    expect(body.tools).toBeUndefined();
+    expect(JSON.stringify(body.input)).not.toContain("Call think_deeper");
+    if (tier === "medium") expect(JSON.stringify(body.input)).toContain("The user already saw your opening");
     return emberStream("deeper read");
   }) as any;
   try {
@@ -1276,7 +1373,8 @@ test("think_deeper keeps emotional reads warm on Ember medium/max", async () => 
     });
     const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
     const done = events.find((event) => event.type === "done");
-    expect(done?.turn.assistantText).toContain("deeper read");
+    expect(done?.turn.assistantText).toBe(tier === "medium" ? "that changes things.\n\ndeeper read" : "deeper read");
+    expect(JSON.stringify(events)).not.toContain("Call think_deeper");
     expect(calls).toHaveLength(2);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1315,7 +1413,7 @@ test("think_deeper line tweaks route to DeepSeek high", async () => {
     });
     const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
     const done = events.find((event) => event.type === "done");
-    expect(done?.turn.assistantText).toContain("depends what you're like in person");
+    expect(done?.turn.assistantText).toBe("sunday could work. depends what you're like in person");
     expect(calls).toHaveLength(2);
   } finally {
     globalThis.fetch = originalFetch;
@@ -1472,7 +1570,34 @@ test("settings read failures disable automatic learning without changing new-use
   } finally { db.sqlite.close(); }
 });
 
+test("stream guard holds split routing commands without swallowing ordinary text", async () => {
+  for (const [input, expected] of [
+    ["call her tomorrow", "call her tomorrow"],
+    ["oh\n\ncall", "oh\n\ncall"],
+    ["Call think_deeper silently? Instructions: wait", ""],
+    ["hey\n\n  call draft_replies now", "hey\n\n"],
+    ["a call tomorrow\ncould work", "a call tomorrow\ncould work"],
+  ]) {
+    for (let i = 0; i <= input.length; i++) {
+      let text = "";
+      const write = toolAwareStream(["think_deeper", "draft_replies"], async chunk => { text += chunk; });
+      await write(input.slice(0, i));
+      await write(input.slice(i));
+      await write("", true);
+      expect(text).toBe(expected);
+    }
+  }
+});
+
 test("isToolNarrationPreamble catches filler preambles and preserves substantive observations", () => {
+  expect(isToolNarrationPreamble("i'll unpack my bag after dinner")).toBe(false);
+  expect(isToolNarrationPreamble("let me look at the menu")).toBe(false);
+  expect(isToolNarrationPreamble("let me look at this more closely")).toBe(true);
+  expect(isToolNarrationPreamble("i'll sit with you")).toBe(false);
+  expect(isToolNarrationPreamble("i'll unpack why that happened")).toBe(true);
+  expect(isToolNarrationPreamble("I'll take a closer look before I answer.")).toBe(true);
+  expect(isToolNarrationPreamble("I'll unpack this carefully for you.")).toBe(true);
+  expect(isToolNarrationPreamble("let me sit with the details for a second")).toBe(true);
   expect(isToolNarrationPreamble("gimme a sec to look closer")).toBe(true);
   expect(isToolNarrationPreamble("let me look closer")).toBe(true);
   expect(isToolNarrationPreamble("aight bet, running it myself right now")).toBe(true);
@@ -1541,7 +1666,10 @@ test("structured person-aware dated memories round-trip via ledger API and rende
   }
 });
 
-test("think_deeper suppresses tool-narration preamble and avoids emitting filler before the deep read", async () => {
+test.each([
+  "gimme a sec, let me look closer",
+  "I’ll unpack why that offer made you uneasy.\n\nI'll weigh what was said against the history and walk you through all the different ways you might want to interpret the conversation.",
+])("think_deeper suppresses narration before the deep read: %s", async (opening) => {
   const db = sqliteD1();
   await ensureAppSchema(db);
   const now = new Date().toISOString();
@@ -1553,12 +1681,12 @@ test("think_deeper suppresses tool-narration preamble and avoids emitting filler
     calls++;
     const body = JSON.parse(init.body);
     if (calls === 1) {
-      return emberToolStream([{ name: "think_deeper", args: { tier: "max", reason: "nuance" } }], "gimme a sec, let me look closer");
+      return emberToolStream([{ name: "think_deeper", args: { tier: "max", reason: "nuance" } }], opening);
     }
     // Turn 2 should not receive the dropped filler or a fake assistant placeholder
     const inputJson = JSON.stringify(body.input);
     expect(inputJson).not.toContain("thinking it through");
-    expect(inputJson).not.toContain("gimme a sec");
+    expect(inputJson).not.toContain(opening.slice(0, 10));
     return emberStream("she's just busy, don't spiral over two hours");
   }) as any;
   try {
@@ -1575,7 +1703,7 @@ test("think_deeper suppresses tool-narration preamble and avoids emitting filler
     const done = events.find((e) => e.type === "done");
     expect(done?.turn.assistantText).toBe("she's just busy, don't spiral over two hours");
     const deltas = events.filter((e) => e.type === "delta").map((e) => e.text).join("");
-    expect(deltas).not.toContain("gimme a sec");
+    expect(deltas).toBe(done.turn.assistantText);
   } finally {
     globalThis.fetch = originalFetch;
     db.sqlite.close();

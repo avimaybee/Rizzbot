@@ -620,3 +620,79 @@ test("model-selected search_web is honored even when draft_replies is emitted al
     db.sqlite.close();
   }
 });
+
+test("runWebSearch uses Groq browser_search when GROQ_API_KEY is configured without Tavily", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const calls: Array<{ url: string; body: any }> = [];
+    globalThis.fetch = (async (url: any, init: any) => {
+      const target = String(url);
+      calls.push({ url: target, body: init?.body ? JSON.parse(init.body) : null });
+      if (target === "https://api.groq.com/openai/v1/chat/completions") {
+        return Response.json({
+          choices: [{
+            message: {
+              content: "Ye released “Out of My Mind” on November 27, 2026【1†L5-L8】.",
+              executed_tools: [
+                {
+                  name: "browser.search",
+                  type: "browser_search",
+                  search_results: {
+                    results: [
+                      { title: "Kanye West Releases ‘Out of My Mind’ Single", url: "https://www.billboard.com/music/out-of-my-mind/", content: "" },
+                      { title: "OUT OF MY MIND - Spotify", url: "https://open.spotify.com/track/abc", content: "" },
+                    ],
+                  },
+                },
+                {
+                  name: "browser.open",
+                  type: "browser_search",
+                  search_results: {
+                    results: [
+                      { title: "www.billboard.com - viewing lines [0 - 50] of 50", url: "https://www.billboard.com/music/out-of-my-mind/", content: "L0: Kanye West dropped Out of My Mind on Friday." },
+                    ],
+                  },
+                },
+              ],
+            },
+          }],
+        });
+      }
+      throw new Error(`unexpected fetch ${target}`);
+    }) as any;
+
+    const outcome = await runWebSearch("ye latest song released", { groqApiKey: "gsk-test" });
+    expect(outcome.status).toBe("results");
+    if (outcome.status === "results") {
+      expect(outcome.provider).toBe("groq_search");
+      expect(outcome.results).toHaveLength(2);
+      expect(outcome.results[0].title).toBe("Kanye West Releases ‘Out of My Mind’ Single");
+      expect(outcome.results[0].url).toBe("https://www.billboard.com/music/out-of-my-mind/");
+      expect(outcome.results[0].snippet).toContain("Out of My Mind");
+      expect(outcome.results[0].snippet).not.toContain("【");
+      expect(outcome.results[0].snippet).toContain("dropped Out of My Mind");
+      expect(outcome.results[1].url).toBe("https://open.spotify.com/track/abc");
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body?.model).toBe("openai/gpt-oss-20b");
+    expect(calls[0].body?.tools).toEqual([{ type: "browser_search" }]);
+
+    // Empty search results from Groq map to no_matches, not provider_unavailable.
+    globalThis.fetch = (async () => Response.json({
+      choices: [{ message: { content: "No results.", executed_tools: [{ name: "browser.search", search_results: { results: [] } }] } }],
+    })) as any;
+    const empty = await runWebSearch("latest nonexistent thing", { groqApiKey: "gsk-test" });
+    expect(empty.status).toBe("no_matches");
+
+    // HTTP errors map cleanly to provider_unavailable.
+    globalThis.fetch = (async () => new Response("rate limited", { status: 429 })) as any;
+    const err = await runWebSearch("latest AI news", { groqApiKey: "gsk-test" });
+    expect(err.status).toBe("provider_unavailable");
+    if (err.status === "provider_unavailable") {
+      expect(err.provider).toBe("groq_search");
+      expect(err.reason).toBe("http_429");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
