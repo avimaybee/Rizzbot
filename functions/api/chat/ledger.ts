@@ -15,7 +15,7 @@ export interface LedgerEntry {
   sourceTurnId?: string;
 }
 
-const MAX_ENTRIES = 40;
+const MAX_ENTRIES = 60;
 const MAX_TEXT = 250;
 
 function sanitizeIso(raw: unknown): string | undefined {

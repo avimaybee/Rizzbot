@@ -352,7 +352,11 @@ export function MemoryScreen() {
   const query = filter.trim().toLowerCase();
   const inferredKind = (e: LedgerEntry): LedgerKind => e.kind ?? (e.person ? "person" : "self");
   const visibleEntries = entries.filter((e) => {
-    if (kindFilter !== "all" && inferredKind(e) !== kindFilter) return false;
+    if (kindFilter === "person") {
+      if (!e.person && inferredKind(e) !== "person") return false;
+    } else if (kindFilter !== "all" && inferredKind(e) !== kindFilter) {
+      return false;
+    }
     if (!query) return true;
     return [
       e.text,
@@ -362,6 +366,15 @@ export function MemoryScreen() {
       e.source === "agent" ? "From Kai" : "Saved by you",
     ].some((field) => field?.toLowerCase().includes(query));
   });
+  const peopleGroups = kindFilter === "person"
+    ? Object.entries(
+        visibleEntries.reduce<Record<string, LedgerEntry[]>>((acc, entry) => {
+          const key = entry.person?.trim() || "Other";
+          (acc[key] ||= []).push(entry);
+          return acc;
+        }, {}),
+      ).sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    : null;
   const atCap = entries.length >= cap;
   const hasAnyStructured = entries.some((e) => e.kind || e.person);
 
@@ -625,7 +638,84 @@ export function MemoryScreen() {
                   </button>
                 </p>
               )}
-              {visibleEntries.map((e) => {
+              {peopleGroups ? peopleGroups.map(([personName, groupEntries]) => (
+                <section
+                  key={personName}
+                  style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW, overflow: "hidden" }}
+                >
+                  <div
+                    className="flex items-center justify-between px-3 py-2"
+                    style={{ borderBottom: "1px solid rgba(26,18,8,0.06)", backgroundColor: "#FBF6EE" }}
+                  >
+                    <span className="inline-flex items-center gap-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 700, color: "#1A1208" }}>
+                      <User size={13} strokeWidth={2.2} color="#9E3B1A" />
+                      {personName}
+                    </span>
+                    <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#746354" }}>
+                      {groupEntries.length} {groupEntries.length === 1 ? "note" : "notes"}
+                    </span>
+                  </div>
+                  <div className="divide-y divide-[rgba(26,18,8,0.05)]">
+                    {groupEntries.map((e) => {
+                      const dateLabel = formatMemoryDate(e.updatedAt || e.createdAt);
+                      return (
+                        <div key={e.id} className="flex items-start gap-2 px-3 py-2.5">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
+                              {e.kind && e.kind !== "person" && (
+                                <span style={{ padding: "1px 6px", borderRadius: 6, backgroundColor: "rgba(26,18,8,0.05)", color: "#56483C", fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 500 }}>
+                                  {KIND_LABELS[e.kind]}
+                                </span>
+                              )}
+                              {e.label && (
+                                <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#56483C" }}>{e.label}</span>
+                              )}
+                              {dateLabel && (
+                                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, color: "#746354" }}>{dateLabel}</span>
+                              )}
+                              {e.sourceThreadId && (
+                                <button
+                                  type="button"
+                                  onClick={() => navigate(`/chat/${e.sourceThreadId}`)}
+                                  className="cursor-pointer inline-flex items-center gap-0.5 hover:underline"
+                                  style={{ background: "none", border: "none", padding: 0, fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 600, color: "#A8401C" }}
+                                >
+                                  Chat <ArrowUpRight size={10} strokeWidth={2.3} />
+                                </button>
+                              )}
+                            </div>
+                            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, lineHeight: 1.45, color: "#1A1208", margin: 0, overflowWrap: "anywhere" }}>
+                              {e.text}
+                            </p>
+                          </div>
+                          <div className="flex items-center shrink-0">
+                            <button
+                              type="button"
+                              aria-label="Edit memory"
+                              disabled={busy !== null}
+                              onClick={() => openEditor({ id: e.id, text: e.text, label: e.label, person: e.person, kind: e.kind ?? "" })}
+                              className="cursor-pointer flex items-center justify-center rounded-md hover:bg-[#EFE6DA]"
+                              style={{ width: 28, height: 28, border: "none", background: "transparent", color: "#6B5E52" }}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Delete memory"
+                              disabled={busy !== null}
+                              onClick={() => setConfirmDelete(e)}
+                              className="cursor-pointer flex items-center justify-center rounded-md hover:bg-[#FCECE8]"
+                              style={{ width: 28, height: 28, border: "none", background: "transparent", color: "#9E3B1A" }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              )) : visibleEntries.map((e) => {
                 const dateLabel = formatMemoryDate(e.updatedAt || e.createdAt);
                 const sourceLabel = e.source === "agent" ? "Kai" : "You";
                 return (

@@ -148,8 +148,22 @@ async function handleNavigation() {
 }
 
 async function handleAsset(request) {
+  const url = new URL(request.url);
+  // Always try network first for manifest and favicon so PWA icon updates propagate fast.
+  if (url.pathname === "/manifest.webmanifest" || url.pathname === "/favicon.ico") {
+    try {
+      const fresh = await fetch(request);
+      if (fresh.ok && !isHtmlResponse(fresh) && fresh.headers.get("content-length") !== "0") {
+        try {
+          const cache = await caches.open(CACHE_NAME);
+          await cache.put(request, cleanResponse(fresh.clone()));
+        } catch { /* ignore */ }
+        return fresh;
+      }
+    } catch { /* fall back to cache below */ }
+  }
   const cached = await matchAsset(request);
-  if (cached) return cached;
+  if (cached && cached.headers.get("content-length") !== "0") return cached;
   try {
     const response = await fetch(request);
     if (response.ok && isHtmlResponse(response)) {
@@ -157,7 +171,7 @@ async function handleAsset(request) {
       // Treat it as a miss so a bad chunk is never cached as HTML/JS.
       return new Response("", { status: 404, statusText: "Not Found" });
     }
-    if (response.ok) {
+    if (response.ok && response.headers.get("content-length") !== "0") {
       try {
         const cache = await caches.open(CACHE_NAME);
         await cache.put(request, cleanResponse(response.clone()));
@@ -248,31 +262,108 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// Installed PWA share target. Keep files in memory, never cache them or forward
-// them to a server. A one-use fragment distinguishes concurrent shares.
+// Installed PWA share target. Store shared images in IndexedDB (+ memory fallback)
+// so cold-start Android SW restarts never drop files before /chat claims them.
+const SHARE_DB_NAME = "rizzbot-share-db";
+const SHARE_STORE = "shares";
 const shares = new Map();
+
+function openShareDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SHARE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SHARE_STORE)) db.createObjectStore(SHARE_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function putShareRecord(token, payload) {
+  shares.set(token, payload);
+  if (shares.size > 4) shares.delete(shares.keys().next().value);
+  setTimeout(() => shares.delete(token), 120_000);
+  try {
+    const db = await openShareDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(SHARE_STORE, "readwrite");
+      tx.objectStore(SHARE_STORE).put(payload, token);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch { /* Memory map still holds it for this isolate */ }
+}
+
+async function takeShareRecord(token) {
+  const mem = shares.get(token);
+  shares.delete(token);
+  let rec = mem;
+  try {
+    const db = await openShareDb();
+    const fromDb = await new Promise((resolve, reject) => {
+      const tx = db.transaction(SHARE_STORE, "readwrite");
+      const store = tx.objectStore(SHARE_STORE);
+      const getReq = store.get(token);
+      getReq.onsuccess = () => {
+        store.delete(token);
+        resolve(getReq.result || null);
+      };
+      getReq.onerror = () => reject(getReq.error);
+    });
+    db.close();
+    if (!rec && fromDb) rec = fromDb;
+  } catch { /* ignore */ }
+  return rec && rec.expires > Date.now() ? rec : null;
+}
+
+function normalizeSharedImage(f) {
+  if (!(f instanceof File) || f.size <= 0) return null;
+  const rawType = (f.type || "").toLowerCase().trim();
+  let mime = rawType === "image/jpg" ? "image/jpeg" : rawType;
+  if (!mime || mime === "application/octet-stream") {
+    const name = (f.name || "").toLowerCase();
+    if (name.endsWith(".png")) mime = "image/png";
+    else if (name.endsWith(".jpg") || name.endsWith(".jpeg")) mime = "image/jpeg";
+    else if (name.endsWith(".webp")) mime = "image/webp";
+    else if (name.endsWith(".gif")) mime = "image/gif";
+  }
+  if (!/^image\/(png|jpeg|webp|gif|avif|heic|heif)$/i.test(mime)) return null;
+  if (mime === f.type) return f;
+  return new File([f], f.name || "screenshot.jpg", { type: mime, lastModified: f.lastModified });
+}
+
 async function receiveShare(request) {
   let token = "invalid";
   try {
     const form = await request.formData();
-    const files = form.getAll("screenshots");
-    if (files.length && files.length <= 10 &&
-        files.every(f => f instanceof File && /^image\/(png|jpeg|webp)$/.test(f.type)) &&
-        files.reduce((size, f) => size + f.size, 0) <= 50 * 1024 * 1024) {
+    const rawFiles = form.getAll("screenshots");
+    const files = rawFiles.map(normalizeSharedImage).filter(Boolean).slice(0, 10);
+    const sharedText = [form.get("title"), form.get("text")]
+      .filter(v => typeof v === "string" && v.trim())
+      .map(v => v.trim())
+      .join("\n")
+      .slice(0, 2000);
+    const totalBytes = files.reduce((size, f) => size + f.size, 0);
+    if ((files.length > 0 && totalBytes <= 50 * 1024 * 1024) || sharedText) {
       token = crypto.randomUUID();
-      if (shares.size >= 3) shares.delete(shares.keys().next().value);
-      shares.set(token, { files, expires: Date.now() + 60000 });
-      setTimeout(() => shares.delete(token), 60000);
+      await putShareRecord(token, { files, text: sharedText, expires: Date.now() + 120_000 });
     }
   } catch { /* Open the composer with a recoverable error. */ }
-  return Response.redirect(new URL("/chat#share=" + token, self.location.origin), 303);
+  return Response.redirect(new URL("/chat?shared=" + encodeURIComponent(token), self.location.origin), 303);
 }
 
 self.addEventListener("message", event => {
   if (event.data?.type !== "claim-screenshots" || !event.ports[0]) return;
-  const share = shares.get(event.data.token);
-  shares.delete(event.data.token);
-  event.ports[0].postMessage(share && share.expires > Date.now() ? share.files : []);
+  const port = event.ports[0];
+  const token = event.data.token;
+  const job = takeShareRecord(token).then(rec => {
+    port.postMessage(rec ? { files: rec.files || [], text: rec.text || "" } : { files: [], text: "" });
+  }).catch(() => {
+    port.postMessage({ files: [], text: "" });
+  });
+  if (typeof event.waitUntil === "function") event.waitUntil(job);
 });
 
 self.addEventListener("fetch", (event) => {

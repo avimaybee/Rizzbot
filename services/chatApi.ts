@@ -2,10 +2,19 @@ import { cacheAfterUpload } from "./mediaService";
 import { authenticatedFetch } from "./authHeaders";
 import { getAuthHeaders } from "./authHeaders";
 
+export interface SentLogItem {
+  text: string;
+  originalText?: string;
+  tone?: string;
+  turnId?: string;
+  sentAt?: string;
+}
+
 export interface ChatThreadSummary {
   id: string;
   title: string;
   context_note?: string;
+  sentLog?: SentLogItem[];
   title_manual?: number;
   created_at: string;
   updated_at: string;
@@ -323,6 +332,68 @@ export async function patchLedger(body: {
     err.data = data;
     throw err;
   }
+  return res.json();
+}
+
+export async function recordThreadSent(
+  threadId: string,
+  payload: { text: string; originalText?: string; tone?: string; turnId?: string },
+): Promise<SentLogItem[]> {
+  const res = await authed(`/api/chat/threads/${encodeURIComponent(threadId)}`, {
+    method: "POST",
+    body: JSON.stringify({ action: "record_sent", ...payload }),
+  });
+  if (!res.ok) throw new Error("unavailable");
+  const data = (await res.json()) as { sentLog?: SentLogItem[] };
+  return Array.isArray(data.sentLog) ? data.sentLog : [];
+}
+
+export async function learnVoiceSamples(payload: {
+  sampleTexts?: string[];
+  images?: Array<{ data: string; mimeType: string }>;
+}): Promise<{ updated: boolean; newMessages?: number; profile?: any; error?: string }> {
+  const res = await authed(`/api/voice/learn`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({ updated: false }));
+  if (!res.ok) throw new Error((data as any)?.error || "unavailable");
+  return data as any;
+}
+
+export async function removeVoiceSample(sample: string): Promise<{ updated: boolean; learnedSamples: string[]; sampleCount: number }> {
+  const res = await authed(`/api/voice/learn`, {
+    method: "POST",
+    body: JSON.stringify({ removeSample: sample }),
+  });
+  if (!res.ok) throw new Error("unavailable");
+  return res.json();
+}
+
+export interface AdminHealthSummary {
+  windowHours: number;
+  endpoints: Array<{
+    endpoint: string;
+    model: string;
+    total: number;
+    ok: number;
+    failed: number;
+    p50Ms: number;
+    p95Ms: number;
+  }>;
+  recentErrors: Array<{
+    endpoint: string;
+    model: string;
+    latencyMs: number;
+    error: string;
+    createdAt: string;
+  }>;
+}
+
+export async function getAdminHealth(): Promise<AdminHealthSummary | null> {
+  const res = await authed(`/api/admin/health`);
+  if (res.status === 401 || res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw new Error("unavailable");
   return res.json();
 }
 

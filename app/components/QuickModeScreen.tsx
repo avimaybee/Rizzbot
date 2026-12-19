@@ -1830,6 +1830,38 @@ export function QuickModeScreen() {
                 Start over
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                const topReplies = Object.values(result.suggestions || {})
+                  .flat()
+                  .map((opt: any) => (Array.isArray(opt?.bubbles) ? opt.bubbles.map((b: any) => b?.text).filter(Boolean).join("\n") : opt?.text || ""))
+                  .filter(Boolean)
+                  .slice(0, 4);
+                navigate("/chat", {
+                  state: {
+                    seedFromQuick: {
+                      headline: theirMessage?.trim()?.slice(0, 120) || "Quick scan",
+                      summary: result.summary || result.vibeCheck || "",
+                      suggestions: topReplies,
+                    },
+                  },
+                });
+              }}
+              className="cursor-pointer mt-2 w-full active:scale-[0.99] transition-opacity hover:opacity-95"
+              style={{
+                height: 38,
+                borderRadius: 10,
+                border: "none",
+                backgroundColor: "#1A1208",
+                color: "#FDFAF5",
+                fontFamily: "'DM Sans', sans-serif",
+                fontSize: 13,
+                fontWeight: 600,
+              }}
+            >
+              Talk it through with Kai →
+            </button>
 
           </div>
         )}

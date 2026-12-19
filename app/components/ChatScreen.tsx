@@ -1,27 +1,25 @@
-import { withConfirmedSend } from "../utils/sentContext";
 import { suggestsReplies, pendingDraftIntent, editingSelection } from "../utils/replyIntent";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useBlocker, useNavigate, useParams } from "react-router";
-import { ArrowDown, ArrowUpRight, Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, Globe, History as HistoryIcon, ImagePlus, Lock, Menu, Mic, MoreHorizontal, NotebookPen, Pencil, Plus, Reply, Search, Settings as SettingsIcon, SquarePen, Trash2, X, Zap } from "lucide-react";
+import { useBlocker, useLocation, useNavigate, useParams } from "react-router";
+import { ArrowDown, Brain, ImagePlus, Lock, Menu, NotebookPen, SquarePen, X, Zap } from "lucide-react";
 import { useAppContext } from "../app-context";
 import {
   abortTurn,
   createThread,
   deleteThread,
   getThread,
+  learnVoiceSamples,
   listThreads,
   newThreadId,
   newTurnId,
+  recordThreadSent,
   renameThread,
   rewindThread,
   updateThreadNote,
   uploadChatImages,
   type ChatThreadSummary,
   type ChatRef,
-  type ChatSource,
-  type ChatTurnWire,
   type ReplyQuote,
 } from "../../services/chatApi";
 import { reconcileTurn, resumeChatTurn, sendChatTurn, type SendTurnInput, type StreamCallbacks } from "../../services/chatStream";
@@ -35,965 +33,39 @@ import {
 import { triggerPassiveVoiceLearning } from "../../services/voiceLearningService";
 import { ChatComposer, type ComposerAttachment } from "./chat/ChatComposer";
 import { ThreadDrawer } from "./chat/ThreadDrawer";
-import { ChatReplyCard } from "./quick/ChatReplyCard";
-import { R2Image } from "./ui/R2Image";
 import { useToast } from "./ui/Toast";
 import { haptics } from "../utils/haptics";
-import { formatTimeAgo } from "../utils/formatTime";
+import {
+  type BackgroundNotice,
+  type LeaveConfirmState,
+  type QuickSeedState,
+  type RefineSelection,
+  type UiTurn,
+  backgroundFailureText,
+  completeBubbleText,
+  formatQuickSeedDraft,
+  humanStatusLabel,
+  normalizeWireTurns,
+  splitAssistantBubbles,
+  statusWhisperFor,
+} from "./chat/chatHelpers";
+import { ChatTurnRow } from "./chat/ChatTurnRow";
+import { AssistantBubbles, TypingDots } from "./chat/AssistantBubbles";
+import {
+  DesktopThreadList,
+  ThreadOverflowMenu,
+  useIsDesktop,
+} from "./chat/DesktopSidebarControls";
+import { ChatLightboxModal, LeaveIncognitoModal, ThreadContextModal } from "./chat/ChatModals";
+import { useSharedScreenshots } from "./chat/useSharedScreenshots";
 
 interface ChatScreenProps {
   incognito?: boolean;
 }
 
-type UiTurn = ChatTurnWire & {
-  localKey: string;
-  failedCode?: string;
-  failedMessage?: string;
-  localImages?: ComposerAttachment[];
-  draftStartedAt?: number;
-  previewCard?: unknown;
-  pendingUpload?: ComposerAttachment[];
-};
-
-interface RefineSelection {
-  sourceTurnId: string;
-  tone?: string;
-  optionIndex?: number;
-  bubbleIndex?: number;
-  label: string;
-}
-
-interface BackgroundNotice {
-  threadId: string | null;
-  title: string;
-  text: string;
-  kind: "ready" | "error";
-}
-
-interface LeaveConfirmState {
-  kind: "leave" | "restart";
-  onConfirm: () => void;
-}
-
-const NON_RETRYABLE_FAILURE_CODES = new Set([
-  "draft_active",
-  "invalid_input",
-  "unauthorized",
-  "not_found",
-]);
-
-function isRetryableFailure(code?: string): boolean {
-  return !code || !NON_RETRYABLE_FAILURE_CODES.has(code);
-}
-
-function failedCopyFor(turn: UiTurn): string {
-  if (turn.failedMessage) return turn.failedMessage;
-  if (turn.failedCode === "allowance") return "Chat is at its usage limit. Try again later.";
-  if (turn.failedCode === "aborted") return "Stopped.";
-  if (turn.failedCode === "draft_active") return "Options are still generating. Wait for them or cancel them first.";
-  if (turn.failedCode === "invalid_input") return "That message couldn’t be sent. Edit it and try again.";
-  if (turn.failedCode === "timeout") return "That reply took too long. Try again.";
-  if (turn.failedCode === "interrupted") return "Connection interrupted. Retry to recover your reply.";
-  if (turn.failedCode === "upload") return "Couldn’t upload those images.";
-  if (turn.failedCode === "not_found") return "This chat isn’t available.";
-  if (turn.failedCode === "search_unavailable") return "Web search is unavailable right now. Try again in a moment.";
-  if (turn.failedCode === "search_answer_failed") return "Search worked, but I couldn't finish the answer. Retry to try again.";
-  if (turn.failedCode === "search_invalid") return "Couldn't run that search. Try again.";
-  if (turn.failedCode === "search_failed") return "Web search failed. Try again in a moment.";
-  if (turn.failedCode === "unauthorized") return "Sign in to use Chat.";
-  return "Couldn’t finish that reply.";
-}
-
-function backgroundFailureText(code: string, message: string): string {
-  if (code === "allowance") return "Chat is at its usage limit. Try again later.";
-  if (code === "unauthorized") return "Sign in to use Chat.";
-  if (code === "not_found") return "This chat isn’t available.";
-  if (message && /option/i.test(message)) return message;
-  if (code === "interrupted") return "Connection interrupted. Open the chat to retry your options.";
-  return "Couldn’t finish those options.";
-}
-
-function formatShortTime(iso?: string): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-}
-
-/** Normalize wire/cached turns into the local UI shape shared by fresh loads and cache reads. */
-function normalizeWireTurns(wireTurns?: ChatTurnWire[]): UiTurn[] {
-  return (wireTurns || []).map((t) => (
-    t.status === "stopped"
-      ? { ...t, status: "failed", failedCode: "aborted", failedMessage: "Stopped.", localKey: t.id }
-      : { ...t, status: t.status === "expired" ? "failed" : t.status, localKey: t.id }
-  ));
-}
-
-function SwipeReplyWrap({
-  onQuote,
-  children,
-}: {
-  onQuote: () => void;
-  children: React.ReactNode;
-}) {
-  const [dx, setDx] = useState(0);
-  const [dragging, setDragging] = useState(false);
-  const startRef = useRef<{ x: number; y: number; active: boolean; locked: boolean; firedHaptic: boolean; lastDx: number; pointerId: number } | null>(null);
-
-  const onPointerDown = (e: React.PointerEvent) => {
-    if (!e.isPrimary || e.button > 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest?.("input, textarea, button, a, [role='button']")) return;
-    startRef.current = { x: e.clientX, y: e.clientY, active: true, locked: false, firedHaptic: false, lastDx: 0, pointerId: e.pointerId };
-  };
-
-  const onPointerMove = (e: React.PointerEvent) => {
-    const st = startRef.current;
-    if (!st || !st.active || e.pointerId !== st.pointerId) return;
-    const diffX = e.clientX - st.x;
-    const diffY = e.clientY - st.y;
-    if (!st.locked) {
-      if (Math.abs(diffY) > 10 && Math.abs(diffY) > Math.abs(diffX)) {
-        st.active = false;
-        return;
-      }
-      if (diffX > 10 && diffX > Math.abs(diffY) * 1.25) {
-        st.locked = true;
-        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* capture is best-effort */ }
-        setDragging(true);
-      } else {
-        return;
-      }
-    }
-    const clamped = Math.max(0, Math.min(68, diffX * 0.65));
-    st.lastDx = clamped;
-    if (clamped >= 44 && !st.firedHaptic) {
-      st.firedHaptic = true;
-      haptics.light();
-    }
-    setDx(clamped);
-  };
-
-  const finish = (e?: React.PointerEvent) => {
-    const st = startRef.current;
-    if (st && e && e.pointerId !== st.pointerId) return;
-    startRef.current = null;
-    if (st) {
-      try {
-        if (e?.currentTarget?.hasPointerCapture?.(st.pointerId)) e.currentTarget.releasePointerCapture(st.pointerId);
-      } catch { /* ignore */ }
-      if (st.lastDx >= 44 && st.locked) {
-        onQuote();
-      }
-    }
-    setDragging(false);
-    setDx(0);
-  };
-
-  const progress = Math.min(1, dx / 44);
-
-  return (
-    <div
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={finish}
-      onPointerCancel={finish}
-      style={{ position: "relative", width: "100%", touchAction: "pan-y", userSelect: dragging ? "none" : undefined }}
-    >
-      {dx > 4 && (
-        <div
-          aria-hidden="true"
-          style={{
-            position: "absolute",
-            left: 2,
-            top: "50%",
-            transform: `translateY(-50%) scale(${0.7 + progress * 0.35})`,
-            opacity: progress,
-            width: 30,
-            height: 30,
-            borderRadius: 15,
-            backgroundColor: progress >= 1 ? "#C8522A" : "#EAD7CA",
-            color: progress >= 1 ? "#fff" : "#9E3B1A",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            pointerEvents: "none",
-          }}
-        >
-          <Reply size={14} />
-        </div>
-      )}
-      <div
-        style={{
-          transform: `translateX(${dx}px)`,
-          transition: dragging ? "none" : "transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)",
-        }}
-      >
-        {children}
-      </div>
-    </div>
-  );
-}
-
-interface MessageAction {
-  label: string;
-  icon: React.ReactNode;
-  onSelect: () => void;
-  ariaLabel?: string;
-}
-
-interface MessageSurfaceProps extends React.HTMLAttributes<HTMLDivElement> {
-  actions?: MessageAction[];
-  actionsLabel?: string;
-  children: React.ReactNode;
-}
-
-/**
- * Message bubble surface:
- * - Desktop reveals the quiet inline actions on hover/focus (CSS).
- * - Touch/pen long-press opens a small anchored action menu (Instagram-style).
- * - Keyboard/assistive users can focus the bubble and press Enter to open it.
- */
-function MessageSurface({
-  actions = [],
-  actionsLabel = "Message options",
-  children,
-  style,
-  className = "",
-  onClickCapture,
-  onPointerDown,
-  onPointerMove,
-  onPointerUp,
-  onPointerCancel,
-  onKeyDown,
-  onContextMenu,
-  ...rest
-}: MessageSurfaceProps) {
-  const surfaceRef = useRef<HTMLDivElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const holdTimerRef = useRef<number | null>(null);
-  const holdOriginRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
-  const suppressClickRef = useRef(false);
-  const [menu, setMenu] = useState<{ left: number; top: number; above: boolean } | null>(null);
-  const hasActions = actions.length > 0;
-
-  const clearHoldTimer = useCallback(() => {
-    if (holdTimerRef.current !== null) {
-      window.clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
-  }, []);
-
-  const cancelHold = useCallback(() => {
-    clearHoldTimer();
-    holdOriginRef.current = null;
-  }, [clearHoldTimer]);
-
-  const openMenu = useCallback(() => {
-    const rect = surfaceRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const estimatedHalfWidth = Math.min((actions.length * 78 + 12) / 2, (window.innerWidth - 24) / 2);
-    const center = rect.left + rect.width / 2;
-    const left = Math.min(Math.max(center, estimatedHalfWidth + 12), Math.max(estimatedHalfWidth + 12, window.innerWidth - estimatedHalfWidth - 12));
-    const above = rect.top > 104;
-    setMenu({ left, top: above ? rect.top - 8 : rect.bottom + 8, above });
-  }, [actions.length]);
-
-  const dismissMenu = useCallback((restoreFocus: boolean) => {
-    setMenu(null);
-    if (restoreFocus) {
-      window.requestAnimationFrame(() => {
-        try { surfaceRef.current?.focus({ preventScroll: true }); } catch { /* ignore */ }
-      });
-    }
-  }, []);
-
-  // Track the armed pointer at window level: SwipeReplyWrap captures the pointer when a
-  // horizontal swipe locks, so the bubble's own move/up handlers stop receiving events.
-  useEffect(() => {
-    const onWindowMove = (e: PointerEvent) => {
-      const origin = holdOriginRef.current;
-      if (!origin || origin.pointerId !== e.pointerId) return;
-      if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 10) cancelHold();
-    };
-    const onWindowEnd = (e: PointerEvent) => {
-      const origin = holdOriginRef.current;
-      if (!origin || origin.pointerId !== e.pointerId) return;
-      cancelHold();
-    };
-    window.addEventListener("pointermove", onWindowMove);
-    window.addEventListener("pointerup", onWindowEnd);
-    window.addEventListener("pointercancel", onWindowEnd);
-    return () => {
-      window.removeEventListener("pointermove", onWindowMove);
-      window.removeEventListener("pointerup", onWindowEnd);
-      window.removeEventListener("pointercancel", onWindowEnd);
-      clearHoldTimer();
-    };
-  }, [cancelHold, clearHoldTimer]);
-
-  useEffect(() => {
-    if (!menu) return;
-    const first = menuRef.current?.querySelector<HTMLButtonElement>("button");
-    first?.focus({ preventScroll: true });
-    const close = () => dismissMenu(false);
-    const onDocPointerDown = (e: PointerEvent) => {
-      if (!menuRef.current?.contains(e.target as Node)) close();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        dismissMenu(true);
-      }
-    };
-    document.addEventListener("pointerdown", onDocPointerDown, true);
-    document.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", close);
-    window.addEventListener("scroll", close, true);
-    return () => {
-      document.removeEventListener("pointerdown", onDocPointerDown, true);
-      document.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("resize", close);
-      window.removeEventListener("scroll", close, true);
-    };
-  }, [menu, dismissMenu]);
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    onPointerDown?.(e);
-    if (!hasActions || e.pointerType === "mouse" || !e.isPrimary) return;
-    clearHoldTimer();
-    holdOriginRef.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
-    holdTimerRef.current = window.setTimeout(() => {
-      holdTimerRef.current = null;
-      holdOriginRef.current = null;
-      suppressClickRef.current = true;
-      try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
-      haptics.light();
-      openMenu();
-      window.setTimeout(() => { suppressClickRef.current = false; }, 450);
-    }, 420);
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    onPointerMove?.(e);
-    const origin = holdOriginRef.current;
-    if (!origin || origin.pointerId !== e.pointerId) return;
-    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 10) cancelHold();
-  };
-
-  const finishHold = (e: React.PointerEvent<HTMLDivElement>) => {
-    cancelHold();
-    if (e.type === "pointercancel") onPointerCancel?.(e);
-    else onPointerUp?.(e);
-  };
-
-  const menuWidth = actions.length * 78 + 12;
-  const menuNode = menu && createPortal(
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={actionsLabel}
-      data-message-action
-      style={{
-        position: "fixed",
-        left: menu.left,
-        top: menu.top,
-        transform: menu.above ? "translate(-50%, -100%)" : "translate(-50%, 0)",
-        zIndex: 130,
-        display: "flex",
-        alignItems: "center",
-        gap: 4,
-        width: menuWidth,
-        padding: 5,
-        borderRadius: 14,
-        border: "1px solid rgba(26,18,8,0.10)",
-        backgroundColor: "#FDFAF5",
-        boxShadow: "0 6px 20px rgba(26,18,8,0.12)",
-        fontFamily: "'DM Sans', sans-serif",
-      }}
-      onKeyDown={(e) => {
-        if (e.key !== "Tab") return;
-        const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button") || []);
-        if (!items.length) return;
-        const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-        const next = e.shiftKey ? (idx <= 0 ? items.length - 1 : idx - 1) : (idx === items.length - 1 ? 0 : idx + 1);
-        e.preventDefault();
-        items[next]?.focus({ preventScroll: true });
-      }}
-    >
-      {actions.map((action) => (
-        <button
-          key={action.label}
-          type="button"
-          role="menuitem"
-          data-message-action
-          aria-label={action.ariaLabel || action.label}
-          onClick={() => {
-            setMenu(null);
-            action.onSelect();
-          }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            height: 44,
-            padding: "0 8px",
-            display: "inline-flex",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 6,
-            border: "none",
-            borderRadius: 10,
-            background: "transparent",
-            color: "#1A1208",
-            fontFamily: "'DM Sans', sans-serif",
-            fontSize: 13,
-            fontWeight: 600,
-            cursor: "pointer",
-            whiteSpace: "nowrap",
-          }}
-          onPointerEnter={(e) => { e.currentTarget.style.backgroundColor = "#F5E8E0"; }}
-          onPointerLeave={(e) => { e.currentTarget.style.backgroundColor = "transparent"; }}
-          onFocus={(e) => { e.currentTarget.style.backgroundColor = "#F5E8E0"; }}
-          onBlur={(e) => { e.currentTarget.style.backgroundColor = "transparent"; }}
-        >
-          <span aria-hidden="true" style={{ display: "inline-flex", flexShrink: 0 }}>{action.icon}</span>
-          <span>{action.label}</span>
-        </button>
-      ))}
-    </div>,
-    document.body,
-  );
-
-  return (
-    <>
-      <div
-        {...rest}
-        ref={surfaceRef}
-        tabIndex={hasActions ? 0 : undefined}
-        role={hasActions ? "group" : undefined}
-        aria-label={hasActions ? actionsLabel : undefined}
-        aria-haspopup={hasActions ? "menu" : undefined}
-        aria-expanded={hasActions && menu ? true : undefined}
-        className={`hold-surface ${className}`.trim()}
-        style={{
-          ...style,
-          transform: menu ? "scale(0.985)" : style?.transform,
-          transition: style?.transition || "transform 140ms ease",
-          WebkitTouchCallout: "none",
-        }}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={finishHold}
-        onPointerCancel={finishHold}
-        onContextMenu={(e) => {
-          if (hasActions) {
-            onContextMenu?.(e);
-            if (window.matchMedia("(hover: none), (pointer: coarse)").matches) {
-              e.preventDefault();
-              openMenu();
-            }
-          }
-        }}
-        onClickCapture={(e) => {
-          if (suppressClickRef.current) {
-            e.preventDefault();
-            e.stopPropagation();
-            suppressClickRef.current = false;
-            return;
-          }
-          onClickCapture?.(e);
-        }}
-        onKeyDown={(e) => {
-          if (e.target === e.currentTarget && hasActions && (e.key === "Enter" || e.key === " " || e.key === "ContextMenu")) {
-            e.preventDefault();
-            openMenu();
-          } else {
-            onKeyDown?.(e);
-          }
-        }}
-      >
-        {children}
-      </div>
-      {menuNode}
-    </>
-  );
-}
-
-function splitAssistantBubbles(text: string): string[] {
-  return text
-    .split(/\n{2,}/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-/** Drop an unfinished trailing bubble from a stopped stream; keep only completed bubbles. */
-function completeBubbleText(raw: string): string {
-  if (!raw || !/\n{2,}/.test(raw)) return "";
-  const parts = raw.split(/\n{2,}/);
-  if (parts.length < 2) return "";
-  return parts.slice(0, -1).map((part) => part.trim()).filter(Boolean).join("\n\n");
-}
-
-// Human-ish typing pause before each follow-up bubble lands (first bubble is never delayed).
-const BUBBLE_TYPING_MIN_MS = 90;
-const BUBBLE_TYPING_MAX_MS = 240;
-function bubbleLandingDelayMs(text: string): number {
-  const chars = text.replace(/\s+/g, " ").trim().length;
-  return Math.min(BUBBLE_TYPING_MAX_MS, Math.max(BUBBLE_TYPING_MIN_MS, 70 + chars * 2));
-}
-
-/** Lightweight safe inline emphasis (**bold**, *italic*) so markdown symbols don't leak raw. */
-function renderInlineText(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|\*[^*\n]+\*)/g);
-  if (parts.length === 1) return text;
-  return parts.map((part, idx) => {
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return <strong key={idx} style={{ fontWeight: 700 }}>{part.slice(2, -2)}</strong>;
-    }
-    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
-      return <em key={idx}>{part.slice(1, -1)}</em>;
-    }
-    return part;
-  });
-}
-
-function formatSourceHost(rawUrl: string): string {
-  try {
-    return new URL(rawUrl).hostname.replace(/^www\./i, "");
-  } catch {
-    return "";
-  }
-}
-
-/** Server-returned source links for sourced search turns (quiet hairline pill that unfolds into a single grouped list). */
-function TurnSources({ sources }: { sources?: ChatSource[] }) {
-  const [open, setOpen] = useState(false);
-  const valid = (sources || []).filter((source) => /^https?:\/\//i.test(source.url)).slice(0, 4);
-  if (!valid.length) return null;
-
-  const hosts = Array.from(new Set(valid.map((s) => formatSourceHost(s.url)).filter(Boolean)));
-  const countLabel = `${valid.length} source${valid.length === 1 ? "" : "s"}`;
-  const hostPreview = hosts.length === 1 ? hosts[0] : hosts.length > 1 ? `${hosts[0]} +${hosts.length - 1}` : "";
-
-  return (
-    <div style={{ marginTop: 6, maxWidth: "min(88%, 360px)" }}>
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        aria-label={`${countLabel}: ${open ? "hide" : "show"} sources`}
-        className="cursor-pointer inline-flex items-center gap-1.5 rounded-full transition-all active:scale-[0.98] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A8401C]"
-        style={{
-          height: 24,
-          padding: "0 8px 0 7px",
-          border: "none",
-          backgroundColor: open ? "#F5E8E0" : "rgba(253,250,245,0.78)",
-          boxShadow: open ? "0 0 0 1px rgba(168,64,28,0.22)" : "0 0 0 1px rgba(26,18,8,0.08)",
-          fontFamily: "'DM Sans', sans-serif",
-          fontSize: 11.5,
-          fontWeight: 500,
-          color: open ? "#9E3B1A" : "#6B5E52",
-        }}
-      >
-        <Globe size={11} strokeWidth={2} aria-hidden="true" style={{ opacity: open ? 0.9 : 0.7, flexShrink: 0 }} />
-        <span>{countLabel}</span>
-        {hostPreview && (
-          <span
-            aria-hidden="true"
-            className="truncate"
-            style={{
-              maxWidth: 140,
-              fontSize: 11,
-              color: open ? "rgba(158,59,26,0.72)" : "rgba(26,18,8,0.42)",
-            }}
-          >
-            · {hostPreview}
-          </span>
-        )}
-        <ChevronDown
-          size={11}
-          strokeWidth={2.2}
-          aria-hidden="true"
-          style={{
-            flexShrink: 0,
-            opacity: 0.65,
-            transform: open ? "rotate(180deg)" : "none",
-            transition: "transform 160ms cubic-bezier(0.22, 1, 0.36, 1)",
-          }}
-        />
-      </button>
-
-      <AnimatePresence initial={false}>
-        {open && (
-          <motion.div
-            key="sources-panel"
-            aria-label="Sources"
-            role="group"
-            initial={{ opacity: 0, height: 0, marginTop: 0 }}
-            animate={{ opacity: 1, height: "auto", marginTop: 6 }}
-            exit={{ opacity: 0, height: 0, marginTop: 0 }}
-            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-            style={{ overflow: "hidden" }}
-          >
-            <div
-              className="overflow-hidden"
-              style={{
-                borderRadius: 11,
-                backgroundColor: "#FDFAF5",
-                boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 1px 3px rgba(26,18,8,0.04)",
-              }}
-            >
-              {valid.map((source, idx) => {
-                const host = formatSourceHost(source.url);
-                const title = (source.title || "").trim() || host || source.url;
-                return (
-                  <a
-                    key={`${source.url}-${idx}`}
-                    href={source.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="group flex items-center gap-2 transition-colors hover:bg-[#F7F1E8] active:bg-[#F3E9DC] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#A8401C]"
-                    style={{
-                      padding: "7px 9px",
-                      minHeight: 36,
-                      borderTop: idx === 0 ? "none" : "1px solid rgba(26,18,8,0.06)",
-                      textDecoration: "none",
-                    }}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="shrink-0 flex items-center justify-center"
-                      style={{
-                        width: 18,
-                        height: 18,
-                        borderRadius: 5,
-                        backgroundColor: "#F2EAE0",
-                        fontFamily: "'JetBrains Mono', monospace",
-                        fontSize: 10,
-                        fontWeight: 600,
-                        color: "#6B5E52",
-                      }}
-                    >
-                      {idx + 1}
-                    </span>
-                    <span className="min-w-0 flex-1 block">
-                      <span
-                        className="block truncate"
-                        style={{
-                          fontFamily: "'DM Sans', sans-serif",
-                          fontSize: 12.5,
-                          fontWeight: 500,
-                          lineHeight: 1.25,
-                          color: "#1A1208",
-                        }}
-                      >
-                        {title}
-                      </span>
-                      {host && host !== title && (
-                        <span
-                          className="block truncate"
-                          style={{
-                            fontFamily: "'DM Sans', sans-serif",
-                            fontSize: 10.5,
-                            lineHeight: 1.25,
-                            color: "rgba(26,18,8,0.46)",
-                            marginTop: 1,
-                          }}
-                        >
-                          {host}
-                        </span>
-                      )}
-                    </span>
-                    <ArrowUpRight
-                      size={13}
-                      strokeWidth={2}
-                      aria-hidden="true"
-                      className="shrink-0 transition-transform group-hover:translate-x-[1px] group-hover:-translate-y-[1px]"
-                      style={{ color: "rgba(26,18,8,0.34)" }}
-                    />
-                  </a>
-                );
-              })}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
-}
-
-function AssistantBubbles({
-  text,
-  hasCard,
-  settled,
-  createdAt,
-  onQuote,
-  animateBubbles,
-  prefersReducedMotion,
-  paceBubbles,
-  streaming,
-  onPacingDone,
-  onCopiedFromMenu,
-}: {
-  text: string;
-  hasCard?: boolean;
-  settled?: boolean;
-  createdAt?: string;
-  onQuote?: (quotedText: string) => void;
-  animateBubbles?: boolean;
-  prefersReducedMotion?: boolean | null;
-  paceBubbles?: boolean;
-  streaming?: boolean;
-  onPacingDone?: () => void;
-  onCopiedFromMenu?: () => void;
-}) {
-  const rawBubbles = splitAssistantBubbles(text);
-  // Never reveal a partial bubble while the model is still streaming: hold the
-  // trailing in-progress chunk until a blank-line boundary or stream completion.
-  const hidePartialLast = Boolean(streaming) && !settled;
-  const bubbles = hidePartialLast ? rawBubbles.slice(0, Math.max(0, rawBubbles.length - 1)) : rawBubbles;
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
-  const [copyFailedIdx, setCopyFailedIdx] = useState<number | null>(null);
-  const bubbleTextRefs = useRef<Record<number, HTMLParagraphElement | null>>({});
-  const pacingActive = Boolean(paceBubbles) && !prefersReducedMotion;
-  const [revealedCount, setRevealedCount] = useState(1);
-  const pacingDoneRef = useRef(false);
-  const visibleCount = pacingActive
-    ? Math.min(bubbles.length, Math.max(1, revealedCount))
-    : bubbles.length;
-  const visibleBubbles = bubbles.slice(0, visibleCount);
-  const pacingInProgress = pacingActive && revealedCount < bubbles.length;
-  const actionsReady = Boolean(settled) && !pacingInProgress;
-  const shouldShowTyping = Boolean(streaming) || (pacingActive && revealedCount < bubbles.length);
-  const shouldAnimateIn = (Boolean(animateBubbles) || pacingActive) && !prefersReducedMotion;
-
-  useEffect(() => {
-    if (!pacingActive) return;
-    if (revealedCount >= bubbles.length) return;
-    const nextIdx = revealedCount;
-    // Reveal only complete bubbles (all but the last partial one), or the final bubble once streaming settles.
-    const nextComplete = nextIdx < bubbles.length - 1 || Boolean(settled);
-    if (!nextComplete) return;
-    const delay = bubbleLandingDelayMs(bubbles[nextIdx] || "");
-    const timer = window.setTimeout(() => {
-      setRevealedCount((count) => Math.max(count, nextIdx + 1));
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [pacingActive, revealedCount, bubbles.length, settled]);
-
-  useEffect(() => {
-    if (!pacingActive || pacingDoneRef.current) return;
-    if (revealedCount < bubbles.length || !settled) return;
-    pacingDoneRef.current = true;
-    onPacingDone?.();
-  }, [pacingActive, revealedCount, bubbles.length, settled, onPacingDone]);
-
-  if (!rawBubbles.length) return null;
-
-  const handleCopyBubble = async (chunk: string, idx: number, fromMenu = false) => {
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
-      await navigator.clipboard.writeText(chunk);
-      setCopiedIdx(idx);
-      setCopyFailedIdx(null);
-      haptics.light();
-      if (fromMenu) onCopiedFromMenu?.();
-      window.setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1400);
-    } catch {
-      setCopiedIdx(null);
-      setCopyFailedIdx(idx);
-      const el = bubbleTextRefs.current[idx];
-      if (el) {
-        try {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          const selection = window.getSelection();
-          selection?.removeAllRanges();
-          selection?.addRange(range);
-        } catch { /* selection fallback is best-effort */ }
-      }
-      haptics.error();
-      window.setTimeout(() => setCopyFailedIdx((c) => (c === idx ? null : c)), 6000);
-    }
-  };
-
-  const ts = formatShortTime(createdAt);
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2.5, marginBottom: hasCard ? 6 : 0 }}>
-      {visibleBubbles.map((chunk, i) => {
-        const isFirst = i === 0;
-        const isLast = i === bubbles.length - 1;
-        const radius =
-          bubbles.length === 1
-            ? "15px 15px 15px 4px"
-            : isFirst
-              ? "15px 15px 15px 5px"
-              : isLast
-                ? "5px 15px 15px 4px"
-                : "5px 15px 15px 5px";
-        const bubbleActions: MessageAction[] = actionsReady
-          ? [
-              {
-                label: copiedIdx === i ? "Copied" : "Copy",
-                icon: copiedIdx === i ? <Check size={14} /> : <Copy size={14} />,
-                ariaLabel: "Copy message",
-                onSelect: () => void handleCopyBubble(chunk, i, true),
-              },
-              ...(onQuote
-                ? [{
-                    label: "Reply",
-                    icon: <Reply size={14} />,
-                    ariaLabel: `Reply to this message: ${chunk.slice(0, 60)}`,
-                    onSelect: () => onQuote(chunk),
-                  }]
-                : []),
-            ]
-          : [];
-        const row = (
-          <div className="flex items-end gap-1.5 max-w-full" style={{ width: "100%" }}>
-            <MessageSurface
-              actions={bubbleActions}
-              actionsLabel="Message options"
-              className="assistant-bubble"
-              style={{
-                maxWidth: actionsReady ? "min(86%, calc(100% - 62px))" : "86%",
-                width: "fit-content",
-                backgroundColor: "#FDFAF5",
-                boxShadow: "0 0 0 1px rgba(26, 18, 8, 0.08)",
-                borderRadius: radius,
-                padding: "7px 11px",
-                overflowWrap: "anywhere",
-              }}
-            >
-              <p
-                ref={(el) => { bubbleTextRefs.current[i] = el; }}
-                style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, lineHeight: 1.44, letterSpacing: "-0.008em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0, userSelect: "text" }}
-              >
-                {renderInlineText(chunk)}
-              </p>
-            </MessageSurface>
-            {actionsReady && (
-              <div className="message-actions flex items-center gap-0.5 shrink-0 mb-0.5">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyBubble(chunk, i)}
-                  aria-label="Copy message"
-                  title="Copy"
-                  className="cursor-pointer flex items-center justify-center rounded-full transition-colors hover:bg-[#EFE6DA]"
-                  style={{ width: 26, height: 26, border: "none", background: "none", color: copiedIdx === i ? "#58745A" : "rgba(26,18,8,0.34)" }}
-                >
-                  {copiedIdx === i ? <Check size={13} /> : <Copy size={13} />}
-                </button>
-                {onQuote && (
-                  <button
-                    type="button"
-                    onClick={() => onQuote(chunk)}
-                    aria-label={`Reply to this message: ${chunk.slice(0, 60)}`}
-                    title="Reply"
-                    className="cursor-pointer flex items-center justify-center rounded-full transition-colors hover:bg-[#EFE6DA]"
-                    style={{ width: 44, height: 44, margin: "-9px -9px -9px 0", border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
-                  >
-                    <Reply size={13} />
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        );
-        return (
-          <motion.div
-            key={i}
-            initial={shouldAnimateIn ? { opacity: 0, y: 5 } : false}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-            className="group/bubble message-block"
-            style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", width: "100%" }}
-          >
-            {actionsReady && onQuote ? (
-              <SwipeReplyWrap onQuote={() => onQuote(chunk)}>{row}</SwipeReplyWrap>
-            ) : (
-              row
-            )}
-            {copyFailedIdx === i && (
-              <span role="status" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "#A8401C", marginLeft: 4, marginTop: 2 }}>
-                Couldn’t copy automatically — text selected, copy it manually.
-              </span>
-            )}
-          </motion.div>
-        );
-      })}
-      {shouldShowTyping && (
-        <motion.div
-          key="bubble-typing"
-          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.14 }}
-          role="status"
-          aria-label="Kai is typing"
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            marginTop: visibleBubbles.length ? 4 : 0,
-            backgroundColor: "#FDFAF5",
-            border: "1px solid rgba(26, 18, 8, 0.09)",
-            borderRadius: "18px 18px 18px 5px",
-            padding: "7px 13px",
-          }}
-        >
-          <TypingDots label="Kai is typing" />
-        </motion.div>
-      )}
-      {actionsReady && !hasCard && ts && (
-        <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10, color: "rgba(26,18,8,0.42)", marginTop: 1, marginLeft: 4 }}>
-          {ts}
-        </span>
-      )}
-    </div>
-  );
-}
-
-function statusWhisperFor(code: string): string | null {
-  if (code === "uploading") return "Uploading…";
-  if (code === "thinking") return "Thinking…";
-  if (code === "drafting") return "Writing options…";
-  if (code === "refining") return "Reworking…";
-  if (code === "searching") return "Searching the web...";
-  if (code === "reading") return "Reading screenshots…";
-  if (code === "reconnecting") return "Reconnecting…";
-  return null;
-}
-
-function humanStatusLabel(code: string): string {
-  return statusWhisperFor(code) || "Thinking…";
-}
-
-function TypingDots({ label }: { label?: string }) {
-  return (
-    <span
-      aria-label={label || "Typing"}
-      style={{ display: "inline-flex", alignItems: "center", gap: 5, height: 22, padding: "2px 0" }}
-    >
-      {[0, 1, 2].map((i) => (
-        <span
-          key={i}
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            backgroundColor: "rgba(26,18,8,0.4)",
-            animation: "rizzbot-dot 1.2s ease-in-out infinite",
-            animationDelay: `${i * 0.18}s`,
-          }}
-        />
-      ))}
-    </span>
-  );
-}
-
 export function ChatScreen({ incognito }: ChatScreenProps) {
   const { threadId: routeThreadId } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const { authUser, signOut, appSettings, applyLearnedProfile } = useAppContext();
   const { toast } = useToast();
@@ -1247,26 +319,29 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
     }
   }, [draftBucketKey]);
 
-  // Hand shared files to the same image preparation queue as paste and drag.
+  // Claim screenshots (and optional text) shared directly from Android's Share Sheet.
+  useSharedScreenshots({
+    disabled: Boolean(isIncognito || routeThreadId),
+    onFiles: (files) => setDroppedFiles(files),
+    onText: (sharedText) => {
+      if (!sharedText.trim()) return;
+      setDraft(draft ? `${draft}\n${sharedText}` : sharedText);
+    },
+    onError: (msg) => setSkippedNote(msg),
+  });
+
+  // Hand off Quick Mode / Quick Archive context into a fresh Chat draft when requested.
   useEffect(() => {
-    if (isIncognito || routeThreadId || !window.location.hash.startsWith("#share=")) return;
-    const token = window.location.hash.slice(7);
-    const channel = new MessageChannel();
-    const finish = (files: File[]) => {
-      channel.port1.close();
-      window.clearTimeout(timeout);
-      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
-      if (files.length) setDroppedFiles(files);
-      else setSkippedNote("Couldn’t open that share. Attach up to 10 screenshots here.");
-    };
-    const timeout = window.setTimeout(() => finish([]), 4000);
-    channel.port1.onmessage = event => finish(event.data);
-    // Defer the single-use claim until after React's development effect replay.
-    const claim = window.setTimeout(() => {
-      navigator.serviceWorker?.controller?.postMessage({ type: "claim-screenshots", token }, [channel.port2]);
-    }, 0);
-    return () => { window.clearTimeout(claim); window.clearTimeout(timeout); channel.port1.close(); };
-  }, [isIncognito, routeThreadId]);
+    if (isIncognito || routeThreadId) return;
+    const state = location.state as { seedFromQuick?: QuickSeedState } | null;
+    if (!state?.seedFromQuick) return;
+    const seeded = formatQuickSeedDraft(state.seedFromQuick);
+    if (seeded) {
+      setDraft(seeded);
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+    navigate("/chat", { replace: true, state: null });
+  }, [isIncognito, routeThreadId, location.state, setDraft, navigate]);
 
   // Press `/` on desktop (when not typing in a field) to focus composer
   useEffect(() => {
@@ -2686,27 +1761,30 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
   const handleMarkSentReply = useCallback(async (sentText: string, original?: string) => {
     const snippet = sentText.replace(/\s+/g, " ").trim().slice(0, 240);
     if (!snippet || isIncognito || !activeThreadId) return false;
-    const existing = (activeThread?.context_note || "").trim();
-    const nextNote = withConfirmedSend(existing, snippet, appSettings.autoLearnVoice);
-    if (nextNote.length > 500) {
-      toast("Chat note is full. Shorten it before saving this reply.", "error");
-      return false;
-    }
     try {
-      const updated = await updateThreadNote(activeThreadId, nextNote);
+      const sentLog = await recordThreadSent(activeThreadId, {
+        text: snippet,
+        originalText: original?.trim() || undefined,
+      });
       if (activeThreadIdRef.current !== activeThreadId) return true;
-      setActiveThread(updated.thread);
-      setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, context_note: updated.thread.context_note } : th)));
+      setActiveThread((cur) => (cur && cur.id === activeThreadId ? { ...cur, sentLog } : cur));
+      setThreads((p) => p.map((th) => (th.id === activeThreadId ? { ...th, sentLog } : th)));
       toast("Saved what you sent for Kai", "success");
-      if (appSettings.autoLearnVoice && original && original.trim() !== sentText.trim()) {
-        void triggerPassiveVoiceLearning([], profile => applyLearnedProfile(profile), { original, sent: sentText });
+      if (appSettings.autoLearnVoice) {
+        if (original && original.trim() !== sentText.trim()) {
+          void triggerPassiveVoiceLearning([], profile => applyLearnedProfile(profile), { original, sent: sentText });
+        } else {
+          void learnVoiceSamples({ sampleTexts: [snippet] }).then((res) => {
+            if (res.profile) applyLearnedProfile(res.profile);
+          }).catch(() => {});
+        }
       }
       return true;
     } catch {
       toast("Couldn’t save what you sent. Try again.", "error");
       return false;
     }
-  }, [isIncognito, activeThreadId, activeThread?.context_note, toast, appSettings.autoLearnVoice, applyLearnedProfile]);
+  }, [isIncognito, activeThreadId, toast, appSettings.autoLearnVoice, applyLearnedProfile]);
 
   const handleNewIncognito = () => {
     if (isIncognito) {
@@ -2952,389 +2030,92 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
                     </div>}
                   </>
                 )}
-                {turns.map((t, turnIdx) => {
-                  const isEditingThis = editingTurnKey === t.localKey;
-                  const userTs = formatShortTime(t.createdAt);
-                  const quoteUser = () => {
-                    const snippet = t.userText.trim() || (t.attachments.length ? `Screenshot${t.attachments.length > 1 ? "s" : ""}` : "");
-                    if (!snippet) return;
-                    applyQuoteReply({ author: "You", text: snippet.slice(0, 400), turnId: t.id });
-                    textareaRef.current?.focus();
-                  };
-                  const quoteAssistantBubble = (chunk: string) => {
-                    const snippet = chunk.trim();
-                    if (!snippet) return;
-                    applyQuoteReply({ author: "Kai", text: snippet.slice(0, 400), turnId: t.id });
-                    textareaRef.current?.focus();
-                  };
-                  const snapOnImageLoad = () => {
-                    if (followRef.current && scrollRef.current) {
-                      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-                    }
-                  };
-                  const copyUserMessage = async (announceCopied = false) => {
-                    if (!t.userText) return;
-                    try {
-                      if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
-                      await navigator.clipboard.writeText(t.userText);
-                      setCopiedUserKey(t.localKey);
+                {turns.map((t, turnIdx) => (
+                  <ChatTurnRow
+                    key={t.localKey}
+                    turn={t}
+                    isLatest={turnIdx === turns.length - 1}
+                    isIncognito={isIncognito}
+                    sending={sending}
+                    preparing={preparing}
+                    draftRunning={draftRunning}
+                    isEditing={editingTurnKey === t.localKey}
+                    editingDraft={editingDraft}
+                    editingBusy={editingBusy}
+                    editError={editError}
+                    copiedUser={copiedUserKey === t.localKey}
+                    isThisTurnPending={Boolean(pendingTurnId) && (t.localKey === pendingTurnId || t.id === pendingTurnId)}
+                    pendingText={pendingText}
+                    pendingStatusCode={pendingStatusCode}
+                    waitingSeconds={waitingSeconds}
+                    isLiveReply={liveReplyKeysRef.current.has(t.localKey)}
+                    prefersReducedMotion={prefersReducedMotion}
+                    draftCancelBusy={draftCancelBusyKey === t.localKey}
+                    draftCancelError={draftCancelError?.key === t.localKey ? draftCancelError.message : null}
+                    canCopyFailed={canCopyFailedTurn(t)}
+                    onQuote={(q) => {
+                      applyQuoteReply(q);
+                      textareaRef.current?.focus();
+                    }}
+                    onRefine={(r) => {
+                      applyRefine(r);
+                      textareaRef.current?.focus();
                       haptics.light();
-                      if (announceCopied) toast("Copied to clipboard", "success");
-                      setTimeout(() => setCopiedUserKey((c) => (c === t.localKey ? null : c)), 1400);
-                    } catch {
-                      haptics.error();
-                      if (announceCopied) toast("Couldn't copy", "error");
-                      setSkippedNote("Couldn’t copy — press and hold the message to try again.");
-                    }
-                  };
-                  const startEditUser = () => {
-                    setEditingTurnKey(t.localKey);
-                    setEditingDraft(t.userText);
-                    setEditError(null);
-                    setEditingBusy(false);
-                  };
-                  const userActions: MessageAction[] = [];
-                  if (!sending && t.status !== "pending") {
-                    userActions.push({ label: "Edit", icon: <Pencil size={14} />, ariaLabel: "Edit and rewind to here", onSelect: startEditUser });
-                  }
-                  if (t.userText) {
-                    userActions.push({
-                      label: copiedUserKey === t.localKey ? "Copied" : "Copy",
-                      icon: copiedUserKey === t.localKey ? <Check size={14} /> : <Copy size={14} />,
-                      ariaLabel: "Copy your message",
-                      onSelect: () => void copyUserMessage(true),
-                    });
-                  }
-                  userActions.push({ label: "Reply", icon: <Reply size={14} />, ariaLabel: "Reply to your message", onSelect: () => { quoteUser(); } });
-                  return (
-                    <motion.article
-                      key={t.localKey}
-                      data-turn={t.id}
-                      initial={prefersReducedMotion || turnIdx < turns.length - 1 ? false : { opacity: 0, y: 8 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                      style={{ marginBottom: 10 }}
-                    >
-                      {isEditingThis ? (
-                        <motion.div
-                          initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.97 }}
-                          animate={{ opacity: 1, scale: 1 }}
-                          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                          className="flex justify-end mb-2.5"
-                        >
-                          <div
-                            style={{
-                              width: "min(92%, 480px)",
-                              backgroundColor: "#FDFAF5",
-                              border: "1.5px solid #C8522A",
-                              borderRadius: 18,
-                              padding: 12,
-                              boxShadow: "0 4px 16px rgba(26,18,8,0.08)",
-                            }}
-                          >
-                            <textarea
-                              autoFocus
-                              value={editingDraft}
-                              maxLength={12_000}
-                              disabled={editingBusy}
-                              onChange={(e) => { setEditingDraft(e.target.value); if (editError) setEditError(null); }}
-                              rows={3}
-                              onKeyDown={(e) => {
-                                if (e.key === "Escape") { if (!editingBusy) { setEditingTurnKey(null); setEditingDraft(""); setEditError(null); } return; }
-                                if (e.nativeEvent.isComposing) return;
-                                const isFinePointer = window.matchMedia("(pointer: fine)").matches;
-                                if (e.key === "Enter" && ((e.metaKey || e.ctrlKey) || (!e.shiftKey && isFinePointer))) {
-                                  e.preventDefault();
-                                  void handleSaveEdit(t, turnIdx);
-                                }
-                              }}
-                              style={{
-                                width: "100%",
-                                border: "none",
-                                outline: "none",
-                                resize: "vertical",
-                                background: "transparent",
-                                fontFamily: "'DM Sans', sans-serif",
-                                fontSize: 15,
-                                lineHeight: 1.5,
-                                color: "#1A1208",
-                              }}
-                            />
-                            {editError && (
-                              <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{editError}</p>
-                            )}
-                            <div className="flex items-center justify-between gap-2 mt-2 pt-2 border-t border-[#E8E0D4]">
-                              <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.5)" }}>
-                                Resending rewinds chat to here · {editingDraft.length.toLocaleString()} / 12,000
-                              </span>
-                              <div className="flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={editingBusy}
-                                  onClick={() => { if (!editingBusy) { setEditingTurnKey(null); setEditingDraft(""); setEditError(null); } }}
-                                  className="cursor-pointer px-3 py-1.5 rounded-full text-xs font-semibold"
-                                  style={{ border: "1px solid #E8E0D4", background: "transparent", color: "#1A1208", opacity: editingBusy ? 0.5 : 1 }}
-                                >
-                                  Cancel
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={editingBusy}
-                                  onClick={() => void handleSaveEdit(t, turnIdx)}
-                                  className="cursor-pointer px-3.5 py-1.5 rounded-full text-xs font-semibold text-white"
-                                  style={{ border: "none", backgroundColor: "#A8401C", opacity: editingBusy ? 0.6 : 1 }}
-                                >
-                                  {editingBusy ? "Resending…" : "Save & resend"}
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        </motion.div>
-                      ) : (t.userText.trim() || t.replyQuote || t.attachments.length > 0) ? (
-                        <SwipeReplyWrap onQuote={quoteUser}>
-                          <div className="group message-block flex flex-col items-end mb-1.5">
-                            <div className="flex items-end justify-end gap-1 max-w-full" style={{ width: "100%" }}>
-                              <div className="message-actions flex items-center gap-0.5 shrink-0 mb-0.5">
-                                {!sending && t.status !== "pending" && (
-                                  <button
-                                    type="button"
-                                    onClick={startEditUser}
-                                    aria-label="Edit and rewind to here"
-                                    title="Edit"
-                                    className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
-                                    style={{ width: 26, height: 26, border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
-                                  >
-                                    <Pencil size={12} />
-                                  </button>
-                                )}
-                                {t.userText && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void copyUserMessage()}
-                                    aria-label="Copy your message"
-                                    title="Copy"
-                                    className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
-                                    style={{ width: 26, height: 26, border: "none", background: "none", color: copiedUserKey === t.localKey ? "#58745A" : "rgba(26,18,8,0.42)" }}
-                                  >
-                                    {copiedUserKey === t.localKey ? <Check size={12} /> : <Copy size={12} />}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => quoteUser()}
-                                  aria-label="Reply to your message"
-                                  title="Reply"
-                                  className="cursor-pointer flex items-center justify-center rounded-full hover:bg-[#EFE6DA]"
-                                  style={{ width: 26, height: 26, border: "none", background: "none", color: "rgba(26,18,8,0.42)" }}
-                                >
-                                  <Reply size={12} />
-                                </button>
-                              </div>
-                              <MessageSurface
-                                actions={userActions}
-                                actionsLabel="Your message options"
-                                className="user-bubble"
-                                style={{ maxWidth: "calc(100% - 72px)", width: "fit-content", flexShrink: 0, backgroundColor: "#F5E8E0", boxShadow: "0 0 0 1px rgba(168, 64, 28, 0.14)", borderRadius: "15px 15px 4px 15px", padding: t.userText || t.replyQuote ? "7px 11px" : "5px", overflowWrap: "anywhere" }}
-                              >
-                                {t.replyQuote && (
-                                  <div
-                                    className="mb-1 px-2 py-1 rounded-lg"
-                                    style={{
-                                      backgroundColor: "rgba(253, 250, 245, 0.78)",
-                                      borderLeft: "2px solid #C8522A",
-                                    }}
-                                  >
-                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 10.5, fontWeight: 600, color: "#9E3B1A", margin: 0 }}>
-                                      {t.replyQuote.author}
-                                    </p>
-                                    <p className="truncate" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, color: "rgba(26,18,8,0.7)", margin: 0 }}>
-                                      {t.replyQuote.text}
-                                    </p>
-                                  </div>
-                                )}
-                                {t.attachments.length > 0 && (
-                                  <div className="flex gap-1.5 flex-wrap" style={{ marginBottom: t.userText ? 5 : 0 }}>
-                                    {t.attachments.map((k, i) => (
-                                      <ChatImage
-                                        key={`${t.localKey}-${i}`}
-                                        srcOrKey={k}
-                                        index={i}
-                                        total={t.attachments.length}
-                                        onImageLoad={snapOnImageLoad}
-                                        onOpen={() => setLightbox({ keys: t.attachments, idx: i })}
-                                      />
-                                    ))}
-                                  </div>
-                                )}
-                                {t.userText ? <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14.5, lineHeight: 1.42, letterSpacing: "-0.008em", color: "#1A1208", whiteSpace: "pre-wrap", margin: 0 }}>{t.userText}</p> : null}
-                              </MessageSurface>
-                            </div>
-                          </div>
-                        </SwipeReplyWrap>
-                      ) : null}
-                      {t.status === "failed" || t.status === "draft_failed" ? (() => {
-                        if (t.failedCode === "aborted") {
-                          const stoppedText = completeBubbleText(t.assistantText || "");
-                          const isDraftStop = t.status === "draft_failed";
-                          const latestFailed = turns[turns.length - 1]?.localKey === t.localKey;
-                          const willRetry = isDraftStop || latestFailed;
-                          const retryDisabled = willRetry ? (sending || draftRunning) : (sending || preparing);
-                          const retryButton = (
-                            <button
-                              type="button"
-                              onClick={() => void retryTurn(t)}
-                              disabled={retryDisabled}
-                              className="cursor-pointer"
-                              style={{ border: "none", background: "none", padding: "4px 2px", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "#9E3B1A", opacity: retryDisabled ? 0.5 : 1 }}
-                            >
-                              {willRetry ? "Retry" : "Copy to composer"}
-                            </button>
-                          );
-                          if (stoppedText) {
-                            return (
-                              <div style={{ marginBottom: 12, maxWidth: "65ch" }}>
-                                <AssistantBubbles
-                                  text={stoppedText}
-                                  settled
-                                  createdAt={t.createdAt}
-                                  onQuote={quoteAssistantBubble}
-                                  prefersReducedMotion={prefersReducedMotion}
-                                  onCopiedFromMenu={() => toast("Copied to clipboard", "success")}
-                                />
-                                {isDraftStop && (
-                                  <div className="flex items-center gap-2" style={{ marginTop: 4, marginLeft: 4 }}>
-                                    <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.52)" }}>Options stopped.</span>
-                                    {retryButton}
-                                  </div>
-                                )}
-                                <TurnSources sources={t.sources} />
-                              </div>
-                            );
-                          }
-                          return (
-                            <div className="flex items-center gap-2" style={{ marginBottom: 12, marginLeft: 4, maxWidth: "65ch" }}>
-                              <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{isDraftStop ? "Options stopped." : "Stopped."}</span>
-                              {retryButton}
-                            </div>
-                          );
+                    }}
+                    onImageLoad={() => {
+                      if (followRef.current && scrollRef.current) {
+                        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+                      }
+                    }}
+                    onOpenLightbox={(keys, idx) => setLightbox({ keys, idx })}
+                    onStartEdit={() => {
+                      setEditingTurnKey(t.localKey);
+                      setEditingDraft(t.userText);
+                      setEditError(null);
+                      setEditingBusy(false);
+                    }}
+                    onChangeEditingDraft={(val) => {
+                      setEditingDraft(val);
+                      if (editError) setEditError(null);
+                    }}
+                    onCancelEdit={() => {
+                      setEditingTurnKey(null);
+                      setEditingDraft("");
+                      setEditError(null);
+                    }}
+                    onSaveEdit={() => void handleSaveEdit(t, turnIdx)}
+                    onCopyUser={(announceCopied = false) => {
+                      if (!t.userText) return;
+                      void (async () => {
+                        try {
+                          if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+                          await navigator.clipboard.writeText(t.userText);
+                          setCopiedUserKey(t.localKey);
+                          haptics.light();
+                          if (announceCopied) toast("Copied to clipboard", "success");
+                          setTimeout(() => setCopiedUserKey((c) => (c === t.localKey ? null : c)), 1400);
+                        } catch {
+                          haptics.error();
+                          if (announceCopied) toast("Couldn't copy", "error");
+                          setSkippedNote("Couldn’t copy — press and hold the message to try again.");
                         }
-                        const latestFailed = turns[turns.length - 1]?.localKey === t.localKey;
-                        const retryable = isRetryableFailure(t.failedCode);
-                        return (
-                          <>
-                            {t.assistantText && (
-                              <div style={{ marginBottom: 8, maxWidth: "85%" }}>
-                                <AssistantBubbles text={t.assistantText} settled={false} prefersReducedMotion={prefersReducedMotion} />
-                              </div>
-                            )}
-                            <div style={{ backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 16, padding: "12px 14px", maxWidth: "85%" }}>
-                              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208" }}>
-                                {failedCopyFor(t)}
-                              </p>
-                              <div className="flex gap-2 mt-2 items-center flex-wrap">
-                                {(t.status === "draft_failed" || latestFailed) && retryable ? (
-                                  <button type="button" onClick={() => void retryTurn(t)} disabled={sending || draftRunning} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, opacity: sending || draftRunning ? 0.55 : 1 }}>Retry</button>
-                                ) : (
-                                  <button type="button" onClick={() => reuseFailedTurn(t)} className="cursor-pointer" style={{ height: 40, padding: "0 16px", borderRadius: 12, border: "1px solid #E8E0D4", background: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208" }}>{canCopyFailedTurn(t) ? "Copy to composer" : "Edit to resend"}</button>
-                                )}
-                              </div>
-                              {draftRunning && (t.status === "draft_failed" || latestFailed) && retryable && (
-                                <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.55)", marginTop: 6 }}>
-                                  Reply options are still generating. Wait for them or cancel them to retry.
-                                </p>
-                              )}
-                            </div>
-                            <TurnSources sources={t.sources} />
-                          </>
-                        );
-                      })() : (() => {
-                        const isThisTurnPending = Boolean(pendingTurnId) && (t.localKey === pendingTurnId || t.id === pendingTurnId);
-                        const displayAssistantText = isThisTurnPending ? (pendingText || t.assistantText) : t.assistantText;
-                        const pendingStreaming = isThisTurnPending && sending;
-                        const hasCompleteBubble = Boolean(completeBubbleText(displayAssistantText));
-                        const showBubbles = Boolean(displayAssistantText) && (!pendingStreaming || hasCompleteBubble);
-                        const whisperBase = statusWhisperFor(pendingStatusCode) || "Thinking…";
-                        const whisper = pendingStreaming && !showBubbles && whisperBase
-                          ? (waitingSeconds >= 20 ? `${whisperBase} · ${waitingSeconds}s` : whisperBase)
-                          : null;
-                        const typingLabel = whisper || humanStatusLabel(pendingStatusCode);
-                        return (
-                          <div style={{ maxWidth: "65ch" }} aria-busy={pendingStreaming ? true : undefined}>
-                            {showBubbles ? (
-                              <AssistantBubbles
-                                text={displayAssistantText}
-                                hasCard={Boolean(t.card)}
-                                settled={t.status === "complete" && !isThisTurnPending}
-                                createdAt={t.createdAt}
-                                onQuote={quoteAssistantBubble}
-                                animateBubbles={isThisTurnPending}
-                                prefersReducedMotion={prefersReducedMotion}
-                                paceBubbles={isThisTurnPending || liveReplyKeysRef.current.has(t.localKey)}
-                                streaming={pendingStreaming}
-                                onPacingDone={() => liveReplyKeysRef.current.delete(t.localKey)}
-                                onCopiedFromMenu={() => toast("Copied to clipboard", "success")}
-                              />
-                            ) : null}
-                            {pendingStreaming && !showBubbles && (
-                              <motion.div
-                                key="inline-typing"
-                                initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.94 }}
-                                animate={{ opacity: 1, scale: 1 }}
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  marginTop: 0,
-                                  backgroundColor: "#FDFAF5",
-                                  border: "1px solid rgba(26, 18, 8, 0.09)",
-                                  borderRadius: "18px 18px 18px 5px",
-                                  padding: "7px 13px",
-                                }}
-                              >
-                                <TypingDots label={typingLabel} />
-                                {whisper && (
-                                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.52)" }}>{whisper}</span>
-                                )}
-                              </motion.div>
-                            )}
-                            {t.card || (t.status === "drafting" && !!t.previewCard) ? (
-                              <ChatReplyCard
-                                turnId={t.id}
-                                card={t.card || t.previewCard}
-                                preview={t.status === "drafting"}
-                                privateSession={isIncognito}
-                                onMarkSent={isIncognito ? undefined : handleMarkSentReply}
-                                onMore={draftRunning || sending || preparing ? undefined : (tone, optionIndex) => void executeSend({
-                                  overrideText: "More like this", overrideAttachments: [], overrideQuote: null, clearComposer: false,
-                                  overrideRefine: { sourceTurnId: t.id, tone, optionIndex },
-                                })}
-                                onQuoteBubble={(q) => {
-                                  applyQuoteReply(q);
-                                  textareaRef.current?.focus();
-                                }}
-                                onRefine={draftRunning ? undefined : (r) => {
-                                  applyRefine(r);
-                                  textareaRef.current?.focus();
-                                  haptics.light();
-                                }}
-                              />
-                            ) : null}
-                            {t.status === "drafting" && (
-                              <DraftProgress
-                                hasPreview={!!t.previewCard}
-                                startedAt={t.draftStartedAt || (t.createdAt && Number.isFinite(Date.parse(t.createdAt)) ? Date.parse(t.createdAt) : undefined)}
-                                onCancel={() => void cancelDraft(t)}
-                                busy={draftCancelBusyKey === t.localKey}
-                                error={draftCancelError?.key === t.localKey ? draftCancelError.message : null}
-                              />
-                            )}
-                            <TurnSources sources={t.sources} />
-                          </div>
-                        );
-                      })()}
-                    </motion.article>
-                  );
-                })}
+                      })();
+                    }}
+                    onRetryTurn={() => void retryTurn(t)}
+                    onReuseFailed={() => reuseFailedTurn(t)}
+                    onCancelDraft={() => void cancelDraft(t)}
+                    onMarkSent={isIncognito ? undefined : handleMarkSentReply}
+                    onMore={draftRunning || sending || preparing ? undefined : (tone, optionIndex) => void executeSend({
+                      overrideText: "More like this",
+                      overrideAttachments: [],
+                      overrideQuote: null,
+                      clearComposer: false,
+                      overrideRefine: { sourceTurnId: t.id, tone, optionIndex },
+                    })}
+                    onPacingDone={() => liveReplyKeysRef.current.delete(t.localKey)}
+                    onCopiedToast={() => toast("Copied to clipboard", "success")}
+                  />
+                ))}
                 <AnimatePresence>
                   {(sending || pendingText) && !turns.some((x) => Boolean(pendingTurnId) && (x.localKey === pendingTurnId || x.id === pendingTurnId)) && (
                     <motion.article
@@ -3531,866 +2312,32 @@ export function ChatScreen({ incognito }: ChatScreenProps) {
         />
       )}
 
-      <AnimatePresence>
-        {editingThreadNote && activeThreadId && (
-          <motion.div
-            key="thread-note-modal"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            style={{ position: "fixed", inset: 0, zIndex: 92, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
-            onClick={() => { if (!threadNoteBusy && threadNoteDraft.trim() === threadNoteInitial.trim()) closeThreadNote(); }}
-          >
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-label="Thread context note"
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => { if (e.key === "Escape") closeThreadNote(); }}
-              style={{ width: "100%", maxWidth: 390, backgroundColor: "#FDFAF5", borderRadius: 16, padding: 16, boxShadow: "0 14px 40px rgba(26,18,8,0.2)" }}
-            >
-              <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 15, fontWeight: 600, letterSpacing: "-0.015em", color: "#1A1208", margin: 0 }}>Thread context</h3>
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "rgba(26,18,8,0.58)", marginTop: 3 }}>
-                Background just for this chat — who it’s about, screenshot side corrections, or what you want.
-              </p>
-              <div className="flex flex-wrap gap-1.5 mt-2.5">
-                {[
-                  "My texts are on the left",
-                  "My texts are on the right",
-                  "Snapchat: Me = me",
-                ].map((chip) => {
-                  const active = threadNoteDraft.includes(chip);
-                  return (
-                    <button
-                      key={chip}
-                      type="button"
-                      disabled={threadNoteBusy}
-                      onClick={() => {
-                        haptics.light();
-                        setThreadNoteDraft((cur) => {
-                          if (cur.includes(chip)) return cur.replace(chip, "").replace(/\s*\n\s*\n/g, "\n").trim();
-                          const next = cur.trim() ? `${cur.trim()}\n${chip}` : chip;
-                          return next.slice(0, 500);
-                        });
-                      }}
-                      className="cursor-pointer rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors"
-                      style={{
-                        border: "none",
-                        backgroundColor: active ? "#1A1208" : "#F5EFE6",
-                        color: active ? "#FDFAF5" : "rgba(26,18,8,0.72)",
-                        boxShadow: active ? "none" : "0 0 0 1px rgba(26,18,8,0.09)",
-                      }}
-                    >
-                      {chip}
-                    </button>
-                  );
-                })}
-              </div>
-              <textarea
-                autoFocus
-                rows={3}
-                maxLength={500}
-                disabled={threadNoteBusy}
-                value={threadNoteDraft}
-                onChange={(e) => { setThreadNoteDraft(e.target.value); if (threadNoteError) setThreadNoteError(null); }}
-                placeholder="e.g., Maya from Hinge, met last Friday, keep it low-key…"
-                style={{ width: "100%", marginTop: 10, borderRadius: 10, border: "1px solid #E8E0D4", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", backgroundColor: "#fff", resize: "vertical" }}
-              />
-              {threadNoteError && (
-                <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 4 }}>{threadNoteError}</p>
-              )}
-              <div className="flex gap-2 mt-3">
-                <button type="button" disabled={threadNoteBusy} onClick={closeThreadNote} className="cursor-pointer flex-1" style={{ height: 36, borderRadius: 9, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, color: "#1A1208", opacity: threadNoteBusy ? 0.5 : 1 }}>Cancel</button>
-                <button
-                  type="button"
-                  disabled={threadNoteBusy}
-                  onClick={() => void saveThreadNote()}
-                  className="cursor-pointer flex-1" style={{ height: 36, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 600, opacity: threadNoteBusy ? 0.6 : 1 }}
-                >
-                  {threadNoteBusy ? "Saving…" : "Save"}
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {leaveModalOpen && (
-          <motion.div
-            key="leave-incognito-modal"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            style={{ position: "fixed", inset: 0, zIndex: 90, backgroundColor: "rgba(26,18,8,0.45)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}
-            onClick={cancelLeaveConfirm}
-          >
-            <motion.div
-              role="dialog"
-              aria-modal="true"
-              aria-label={leaveModalRestart ? "Start a new incognito chat" : "Leave incognito chat"}
-              initial={{ opacity: 0, scale: 0.96, y: 8 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: 8 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => { if (e.key === "Escape") cancelLeaveConfirm(); }}
-              style={{ width: "100%", maxWidth: 380, backgroundColor: "#FDFAF5", borderRadius: 14, padding: 16 }}
-            >
-              <h3 style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 16, fontWeight: 700, color: "#1A1208" }}>{leaveModalRestart ? "Start a new incognito chat?" : "Leave incognito chat?"}</h3>
-              <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "rgba(26,18,8,0.6)", marginTop: 8 }}>
-                {leaveModalRestart ? "This clears the current incognito chat. Messages, draft, and images are discarded." : "This chat won’t be saved. Leaving discards it."}
-              </p>
-              <div className="flex gap-2 mt-4">
-                <button type="button" autoFocus onClick={cancelLeaveConfirm} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 9, border: "1px solid #E8E0D4", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600, color: "#1A1208" }}>{leaveModalRestart ? "Cancel" : "Stay"}</button>
-                <button type="button" onClick={confirmLeave} className="cursor-pointer flex-1" style={{ height: 38, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 14, fontWeight: 600 }}>{leaveModalRestart ? "Start new chat" : "Leave chat"}</button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <AnimatePresence>
-        {lightbox && lightbox.keys[lightbox.idx] && (
-          <motion.div
-            key="chat-lightbox"
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Image ${lightbox.idx + 1} of ${lightbox.keys.length}`}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.16 }}
-            style={{ position: "fixed", inset: 0, zIndex: 95, backgroundColor: "rgba(26,18,8,0.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
-            onClick={() => setLightbox(null)}
-          >
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              onClick={(e) => e.stopPropagation()}
-              style={{ position: "relative", width: "min(92vw, 504px)", maxWidth: "92vw", backgroundColor: "#FDFAF5", borderRadius: 18, padding: 12 }}
-            >
-              <div style={{ position: "relative", width: "100%" }}>
-                <div style={{ width: "100%", height: "min(62vh, 520px)", borderRadius: 12, overflow: "hidden", backgroundColor: "#F5EFE6" }}>
-                  <R2Image srcOrKey={lightbox.keys[lightbox.idx]} alt={`Chat screenshot ${lightbox.idx + 1}`} style={{ width: "100%", height: "100%", objectFit: "contain", borderRadius: 12, display: "block" }} />
-                </div>
-                {lightbox.keys.length > 1 && lightbox.idx > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setLightbox({ ...lightbox, idx: lightbox.idx - 1 })}
-                    aria-label="Previous image"
-                    className="cursor-pointer flex items-center justify-center rounded-full"
-                    style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", zIndex: 2, width: 44, height: 44, backgroundColor: "rgba(26,18,8,0.68)", color: "#fff", border: "none", boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}
-                  >
-                    <ChevronLeft size={20} />
-                  </button>
-                )}
-                {lightbox.keys.length > 1 && lightbox.idx < lightbox.keys.length - 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setLightbox({ ...lightbox, idx: lightbox.idx + 1 })}
-                    aria-label="Next image"
-                    className="cursor-pointer flex items-center justify-center rounded-full"
-                    style={{ position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)", zIndex: 2, width: 44, height: 44, backgroundColor: "rgba(26,18,8,0.68)", color: "#fff", border: "none", boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}
-                  >
-                    <ChevronRight size={20} />
-                  </button>
-                )}
-              </div>
-              <div className="flex items-center justify-between gap-3 mt-3">
-                {lightbox.keys.length > 1 ? (
-                  <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "rgba(26,18,8,0.6)", paddingLeft: 4 }}>
-                    {lightbox.idx + 1} / {lightbox.keys.length}
-                  </span>
-                ) : <span />}
-                <button type="button" onClick={() => setLightbox(null)} className="cursor-pointer px-5" style={{ height: 44, borderRadius: 12, border: "none", backgroundColor: "#1A1208", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: 600 }}>Close</button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
-}
-
-function useIsDesktop(): boolean {
-  const [v, setV] = useState(() => typeof window !== "undefined" && window.innerWidth >= 900);
-  useEffect(() => {
-    const onResize = () => setV(window.innerWidth >= 900);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  return v;
-}
-
-function ChatImage({ srcOrKey, index, total, onOpen, onImageLoad }: { srcOrKey: string; index: number; total: number; onOpen: () => void; onImageLoad?: () => void }) {
-  const [failed, setFailed] = useState(false);
-  const placeholder = useRef<HTMLDivElement>(null);
-  const [nearby, setNearby] = useState(false);
-  useEffect(() => {
-    const node = placeholder.current;
-    if (!node || nearby) return;
-    if (typeof IntersectionObserver === "undefined") { setNearby(true); return; }
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        setNearby(true);
-        observer.disconnect();
-      }
-    }, { rootMargin: "600px 0px" });
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [nearby, srcOrKey]);
-  if (failed || !srcOrKey) {
-    return (
-      <div style={{ width: 120, height: 90, borderRadius: 10, border: "1px solid #E8E0D4", backgroundColor: "#FDFAF5", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.5)" }}>
-        Image {index + 1} unavailable
-      </div>
-    );
-  }
-  if (srcOrKey.startsWith("data:") || srcOrKey.startsWith("blob:") || srcOrKey.startsWith("http")) {
-    return (
-      <button type="button" onClick={onOpen} aria-label={`Open image ${index + 1} of ${total}`} className="cursor-pointer" style={{ background: "none", border: "none", padding: 0 }}>
-        <img src={srcOrKey} alt={`Screenshot ${index + 1}`} onLoad={onImageLoad} onError={() => setFailed(true)} style={{ width: 120, height: 90, borderRadius: 10, objectFit: "cover", border: "1px solid #E8E0D4" }} />
-      </button>
-    );
-  }
-  return (
-    <div ref={placeholder} onClick={onOpen} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(); } }} role="button" tabIndex={0} aria-label={`Open image ${index + 1} of ${total}`} style={{ cursor: "pointer", width: 120, height: 90, backgroundColor: "#EFE6DA", borderRadius: 10 }}>
-      {nearby && <R2Image srcOrKey={srcOrKey} alt={`Screenshot ${index + 1}`} onLoad={onImageLoad} style={{ width: 120, height: 90, borderRadius: 10, objectFit: "cover", border: "1px solid #E8E0D4" }} />}
-    </div>
-  );
-}
-
-function DesktopThreadList(props: { threads: ChatThreadSummary[]; activeId: string | null; hasMore: boolean; onLoadMore: () => void; loading: boolean; error?: string | null; onRetry?: () => void; onOpen: (id: string) => void; onNew: () => void; onNewIncognito: () => void; onRename: (id: string, t: string) => Promise<void>; onDelete: (id: string) => Promise<void>; deletingId: string | null }) {
-  const [searchQuery, setSearchQuery] = useState("");
-  const [menuFor, setMenuFor] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
-  const [renameError, setRenameError] = useState<string | null>(null);
-  const [renameBusy, setRenameBusy] = useState(false);
-  const [confirming, setConfirming] = useState<{ id: string; title: string } | null>(null);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [deleteBusy, setDeleteBusy] = useState(false);
-
-  useEffect(() => {
-    if (!menuFor) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMenuFor(null); };
-    const onClick = () => setMenuFor(null);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("click", onClick);
-    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("click", onClick); };
-  }, [menuFor]);
-
-  const saveRename = async () => {
-    if (!renaming || renameBusy) return;
-    const t = renaming.title.trim();
-    if (t.length < 1 || t.length > 56) { setRenameError("Use 1–56 characters."); return; }
-    setRenameBusy(true);
-    setRenameError(null);
-    try {
-      await props.onRename(renaming.id, t);
-      setRenaming(null);
-      setRenameError(null);
-    } catch {
-      setRenameError("Couldn’t save. Try again.");
-    } finally {
-      setRenameBusy(false);
-    }
-  };
-
-  const q = searchQuery.trim().toLowerCase();
-  const filteredThreads = q ? props.threads.filter((t) => t.title.toLowerCase().includes(q)) : props.threads;
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}>
-      <div style={{ padding: "12px 10px 8px", display: "flex", flexDirection: "column", gap: 6 }}>
-        <div
-          className="flex items-center"
-          style={{
-            gap: 2,
-            padding: 2,
-            borderRadius: 12,
-            backgroundColor: "rgba(26,18,8,0.05)",
-            boxShadow: "inset 0 0 0 1px rgba(26,18,8,0.035)",
-          }}
-        >
-          <NavLink label="Chat" active to="/chat" />
-          <NavLink label="Quick" to="/quick" />
-        </div>
-        <button
-          type="button"
-          onClick={props.onNew}
-          className="cursor-pointer flex items-center justify-center gap-1.5 transition-all duration-150 hover:bg-[#2A2015] active:scale-[0.985]"
-          style={{
-            height: 38,
-            borderRadius: 11,
-            border: "none",
-            backgroundColor: "#1A1208",
-            color: "#FFFFFF",
-            boxShadow: "0 1px 2px rgba(26,18,8,0.18), inset 0 1px 0 rgba(255,255,255,0.07)",
-            fontFamily: "'DM Sans', sans-serif",
-            fontSize: 13.5,
-            fontWeight: 600,
-            letterSpacing: "-0.01em",
-          }}
-        >
-          <Plus size={15} strokeWidth={2.3} /> New chat
-        </button>
-        <div
-          className="relative flex items-center gap-2 transition-colors focus-within:bg-white"
-          style={{
-            height: 36,
-            padding: "0 10px",
-            borderRadius: 9,
-            backgroundColor: "#F5EFE6",
-            boxShadow: "0 0 0 1px rgba(26,18,8,0.08)",
-          }}
-        >
-          <Search size={14} strokeWidth={1.8} color="rgba(26,18,8,0.42)" className="shrink-0" />
-          <input
-            type="search"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search chats…"
-            aria-label="Search chats"
-            className="flex-1 min-w-0 h-full bg-transparent outline-none text-[13px] text-[#1A1208] placeholder:text-[#7D6F61] [&::-webkit-search-cancel-button]:hidden"
-            style={{ fontFamily: "'DM Sans', sans-serif", border: "none" }}
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery("")}
-              aria-label="Clear search"
-              className="cursor-pointer shrink-0 flex items-center justify-center rounded-md transition-all hover:bg-black/5 active:scale-90"
-              style={{ width: 24, height: 24, marginRight: -4, border: "none", background: "none", color: "#6B5E52", padding: 0 }}
-            >
-              <X size={13} />
-            </button>
-          )}
-        </div>
-      </div>
-      <nav aria-label="Saved chats" className="flex-1 overflow-y-auto" style={{ padding: "2px 8px 8px" }}>
-        {props.loading && props.threads.length === 0 ? (
-          <div role="status" aria-label="Loading chats" className="flex flex-col gap-1.5" style={{ padding: "2px 0" }}>
-            {[0, 1, 2, 3].map((i) => (
-              <div
-                key={i}
-                style={{
-                  padding: "8px 8px",
-                  borderRadius: 10,
-                  backgroundColor: i === 0 ? "#F5E8E0" : "transparent",
-                }}
-              >
-                <div
-                  className="animate-pulse"
-                  style={{ height: 12, width: `${68 - i * 9}%`, borderRadius: 6, backgroundColor: "rgba(26,18,8,0.11)" }}
-                />
-                <div
-                  className="animate-pulse"
-                  style={{ height: 8, width: 46, borderRadius: 5, backgroundColor: "rgba(26,18,8,0.06)", marginTop: 6 }}
-                />
-              </div>
-            ))}
-          </div>
-        ) : props.error && props.threads.length === 0 ? (
-          <div
-            role="alert"
-            style={{
-              margin: "4px 2px",
-              padding: 10,
-              borderRadius: 11,
-              backgroundColor: "#FBF7F0",
-              boxShadow: "0 0 0 1px rgba(26,18,8,0.08)",
-            }}
-          >
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.4, color: "#A8401C", margin: 0 }}>
-              {props.error}
-            </p>
-            {props.onRetry && (
-              <button
-                type="button"
-                onClick={props.onRetry}
-                disabled={props.loading}
-                className="cursor-pointer mt-2 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
-                style={{
-                  height: 30,
-                  padding: "0 12px",
-                  borderRadius: 8,
-                  border: "none",
-                  backgroundColor: "#FDFAF5",
-                  boxShadow: "0 0 0 1px rgba(26,18,8,0.09)",
-                  fontFamily: "'DM Sans', sans-serif",
-                  fontSize: 12,
-                  fontWeight: 600,
-                  color: "#1A1208",
-                  opacity: props.loading ? 0.5 : 1,
-                }}
-              >
-                Retry
-              </button>
-            )}
-          </div>
-        ) : filteredThreads.length === 0 ? (
-          <div className="flex flex-col items-center text-center" style={{ padding: "20px 12px", gap: 6 }}>
-            <span
-              className="flex items-center justify-center"
-              style={{ width: 34, height: 34, borderRadius: 11, backgroundColor: "#F5EFE6", color: "#C8522A" }}
-            >
-              <Search size={15} strokeWidth={1.9} />
-            </span>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, lineHeight: 1.45, color: "rgba(26,18,8,0.55)", margin: 0 }}>
-              {q ? (props.hasMore ? "No matches in loaded chats yet." : "No matching chats") : "No saved chats yet"}
-            </p>
-          </div>
-        ) : (
-          filteredThreads.map((t) => {
-            const active = props.activeId === t.id;
-            const menuOpen = menuFor === t.id;
-            const stamp = formatTimeAgo(t.updated_at);
-            return (
-              <div key={t.id} style={{ position: "relative" }}>
-                <div
-                  className="group flex items-center transition-all duration-150 hover:bg-[#F5E8E0]/65"
-                  style={{
-                    gap: 2,
-                    borderRadius: 10,
-                    backgroundColor: active ? "#F5E8E0" : "transparent",
-                    boxShadow: active ? "inset 0 0 0 1px rgba(168,64,28,0.09)" : "inset 0 0 0 1px transparent",
-                    opacity: props.deletingId === t.id ? 0.55 : 1,
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => { setMenuFor(null); props.onOpen(t.id); }}
-                    aria-label={`Open chat ${t.title}`}
-                    aria-current={active ? "page" : undefined}
-                    className="cursor-pointer flex-1 text-left min-w-0 origin-left transition-transform active:scale-[0.99]"
-                    style={{ background: "none", border: "none", padding: "7px 4px 7px 10px", borderRadius: 10 }}
-                  >
-                    <span
-                      className="block truncate"
-                      style={{
-                        fontFamily: "'DM Sans', sans-serif",
-                        fontSize: 13.5,
-                        fontWeight: active ? 600 : 500,
-                        color: "#1A1208",
-                        lineHeight: 1.28,
-                        letterSpacing: "-0.01em",
-                      }}
-                    >
-                      {t.title}
-                    </span>
-                    {stamp && (
-                      <span
-                        className="flex items-center gap-1"
-                        style={{
-                          fontFamily: "'JetBrains Mono', monospace",
-                          fontSize: 10.5,
-                          color: active ? "rgba(158,59,26,0.7)" : "rgba(26,18,8,0.45)",
-                          marginTop: 1.5,
-                          lineHeight: 1.2,
-                        }}
-                      >
-                        <Clock size={10} strokeWidth={2} /> {stamp.replace(/^Just now$/, "just now")}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => { e.stopPropagation(); setDeleteError(null); setMenuFor(menuOpen ? null : t.id); }}
-                    aria-label={`Chat options for ${t.title}`}
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                    className={`cursor-pointer flex items-center justify-center shrink-0 rounded-lg transition-all hover:bg-black/5 active:scale-90 ${
-                      menuOpen
-                        ? "opacity-100"
-                        : active
-                          ? "opacity-60 group-hover:opacity-100 group-focus-within:opacity-100"
-                          : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                    }`}
-                    style={{
-                      width: 30,
-                      height: 30,
-                      marginRight: 4,
-                      border: "none",
-                      background: menuOpen ? "rgba(26,18,8,0.07)" : "none",
-                      color: "#6B5E52",
-                    }}
-                  >
-                    <MoreHorizontal size={16} />
-                  </button>
-                </div>
-                {menuOpen && (
-                  <div
-                    role="menu"
-                    onClick={(e) => e.stopPropagation()}
-                    style={{
-                      position: "absolute",
-                      right: 4,
-                      top: 38,
-                      zIndex: 40,
-                      minWidth: 148,
-                      padding: 4,
-                      backgroundColor: "#FDFAF5",
-                      boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 8px 24px rgba(26,18,8,0.14)",
-                      borderRadius: 12,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="cursor-pointer w-full flex items-center gap-2 text-left rounded-lg transition-colors hover:bg-[#F5E8E0]"
-                      style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#1A1208" }}
-                      onClick={() => { setRenaming({ id: t.id, title: t.title }); setMenuFor(null); }}
-                    >
-                      <Pencil size={14} /> Rename
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="cursor-pointer w-full flex items-center gap-2 text-left rounded-lg transition-colors hover:bg-[#FDF0F0]"
-                      style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#A8401C" }}
-                      onClick={() => { setConfirming({ id: t.id, title: t.title }); setMenuFor(null); }}
-                    >
-                      <Trash2 size={14} /> Delete
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
-        {renaming && (
-          <div
-            role="dialog"
-            aria-label="Rename chat"
-            style={{
-              backgroundColor: "#FBF7F0",
-              boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 2px 8px rgba(26,18,8,0.04)",
-              borderRadius: 12,
-              margin: "4px 2px",
-              padding: 10,
-            }}
-          >
-            <label htmlFor="desktop-rename" className="sr-only">Chat title</label>
-            <input
-              id="desktop-rename"
-              autoFocus
-              value={renaming.title}
-              maxLength={56}
-              disabled={renameBusy}
-              onChange={(e) => { setRenaming({ ...renaming, title: e.target.value }); if (renameError) setRenameError(null); }}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") { if (!renameBusy) { setRenaming(null); setRenameError(null); } }
-                if (e.key === "Enter") { e.preventDefault(); void saveRename(); }
-              }}
-              className="w-full outline-none transition-all focus:border-[#C8522A] focus:ring-[3px] focus:ring-[#C8522A]/15"
-              style={{ height: 36, borderRadius: 9, border: "1px solid #E8E0D4", padding: "0 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, backgroundColor: "#fff", color: "#1A1208" }}
-            />
-            {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 5 }}>{renameError}</p>}
-            <div className="flex gap-2 mt-2">
-              <button
-                type="button"
-                onClick={() => { if (!renameBusy) { setRenaming(null); setRenameError(null); } }}
-                disabled={renameBusy}
-                className="cursor-pointer flex-1 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
-                style={{ height: 34, borderRadius: 9, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "rgba(26,18,8,0.72)", opacity: renameBusy ? 0.5 : 1 }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void saveRename()}
-                disabled={renameBusy}
-                className="cursor-pointer flex-1 transition-all hover:opacity-95 active:scale-[0.98]"
-                style={{ height: 34, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, opacity: renameBusy ? 0.6 : 1 }}
-              >
-                {renameBusy ? "Saving…" : "Save"}
-              </button>
-            </div>
-          </div>
-        )}
-        {confirming && (
-          <div
-            role="alertdialog"
-            aria-label="Delete chat"
-            style={{
-              backgroundColor: "#FBF7F0",
-              boxShadow: "0 0 0 1px rgba(26,18,8,0.08), 0 2px 8px rgba(26,18,8,0.04)",
-              borderRadius: 12,
-              margin: "4px 2px",
-              padding: 10,
-            }}
-          >
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, color: "#1A1208", fontWeight: 600, margin: 0 }}>Delete “{confirming.title}”?</p>
-            <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "rgba(26,18,8,0.6)", marginTop: 4, lineHeight: 1.45 }}>This removes the conversation and its screenshots. Saved memory stays.</p>
-            {deleteError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 5 }}>{deleteError}</p>}
-            <div className="flex gap-2 mt-2">
-              <button
-                type="button"
-                autoFocus
-                onClick={() => { setConfirming(null); setDeleteError(null); }}
-                disabled={deleteBusy}
-                className="cursor-pointer flex-1 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
-                style={{ height: 34, borderRadius: 9, border: "none", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", background: "transparent", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, color: "rgba(26,18,8,0.72)" }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={deleteBusy}
-                onClick={() => {
-                  const id = confirming.id;
-                  setDeleteBusy(true);
-                  setDeleteError(null);
-                  void props.onDelete(id).then(() => setConfirming(null)).catch(() => setDeleteError("Couldn’t finish deleting. Try again.")).finally(() => setDeleteBusy(false));
-                }}
-                className="cursor-pointer flex-1 transition-all hover:opacity-95 active:scale-[0.98]"
-                style={{ height: 34, borderRadius: 9, border: "none", backgroundColor: "#A8401C", color: "#fff", fontFamily: "'DM Sans', sans-serif", fontSize: 12.5, fontWeight: 600, opacity: deleteBusy ? 0.6 : 1 }}
-              >
-                {deleteError ? "Retry" : deleteBusy ? "Deleting…" : "Delete"}
-              </button>
-            </div>
-          </div>
-        )}
-        {props.error && props.threads.length > 0 && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-2"
-            style={{ margin: "4px 2px", padding: "8px 10px", borderRadius: 10, backgroundColor: "#FBF7F0", boxShadow: "0 0 0 1px rgba(26,18,8,0.07)" }}
-          >
-            <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C" }}>{props.error}</span>
-            {props.onRetry && (
-              <button
-                type="button"
-                onClick={props.onRetry}
-                disabled={props.loading}
-                className="cursor-pointer shrink-0 transition-all hover:bg-[#F5E8E0] active:scale-[0.98]"
-                style={{ height: 28, padding: "0 10px", borderRadius: 8, border: "none", backgroundColor: "#FDFAF5", boxShadow: "0 0 0 1px rgba(26,18,8,0.09)", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, color: "#1A1208", opacity: props.loading ? 0.5 : 1 }}
-              >
-                Retry
-              </button>
-            )}
-          </div>
-        )}
-        {props.hasMore && (
-          <button
-            type="button"
-            onClick={props.onLoadMore}
-            disabled={props.loading}
-            className="cursor-pointer w-full mt-1.5 transition-all hover:bg-[#F5E8E0] active:scale-[0.99]"
-            style={{
-              height: 36,
-              borderRadius: 10,
-              border: "none",
-              background: "#FBF7F0",
-              boxShadow: "0 0 0 1px rgba(26,18,8,0.08)",
-              fontFamily: "'DM Sans', sans-serif",
-              fontSize: 12.5,
-              fontWeight: 600,
-              color: "rgba(26,18,8,0.68)",
-              opacity: props.loading ? 0.55 : 1,
-            }}
-          >
-            {props.loading ? "Loading…" : "Load older chats"}
-          </button>
-        )}
-      </nav>
-      <div style={{ borderTop: "1px solid rgba(26,18,8,0.08)", padding: "8px 8px 10px", display: "flex", flexDirection: "column", gap: 2 }}>
-        <button
-          type="button"
-          onClick={() => props.onNewIncognito()}
-          className="cursor-pointer w-full flex items-center gap-2 rounded-lg px-2.5 text-left transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.98]"
-          style={{ height: 34, border: "none", background: "none", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "rgba(26,18,8,0.78)" }}
-        >
-          <Lock size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />
-          <span className="truncate">Incognito chat</span>
-        </button>
-        <div className="grid grid-cols-2 gap-1">
-          <FooterLink to="/settings/memory" label="Memory" icon={<Brain size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
-          <FooterLink to="/voice" label="My Voice" icon={<Mic size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
-          <FooterLink to="/history" label="History" icon={<HistoryIcon size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
-          <FooterLink to="/settings" label="Settings" icon={<SettingsIcon size={14.5} strokeWidth={1.9} color="#C8522A" className="shrink-0" />} />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function NavLink({ label, to, active }: { label: string; to: string; active?: boolean }) {
-  const navigate = useNavigate();
-  return (
-    <button
-      type="button"
-      onClick={() => navigate(to)}
-      aria-current={active ? "page" : undefined}
-      className={`cursor-pointer flex-1 text-center transition-all duration-150 active:scale-[0.97] ${
-        active ? "hover:bg-[#2A2015]" : "hover:bg-[#FDFAF5]/70"
-      }`}
-      style={{
-        height: 34,
-        borderRadius: 9,
-        backgroundColor: active ? "#1A1208" : "transparent",
-        color: active ? "#FFFFFF" : "rgba(26,18,8,0.6)",
-        boxShadow: active ? "0 1px 2px rgba(26,18,8,0.18)" : "none",
-        fontFamily: "'DM Sans', sans-serif",
-        fontSize: 13,
-        fontWeight: 600,
-        letterSpacing: "-0.01em",
-        border: "none",
-      }}
-    >
-      {label}
-    </button>
-  );
-}
-
-function FooterLink({ to, label, icon }: { to: string; label: string; icon: React.ReactNode }) {
-  const navigate = useNavigate();
-  return (
-    <button
-      type="button"
-      onClick={() => navigate(to)}
-      className="cursor-pointer flex items-center gap-2 text-left rounded-lg transition-all hover:bg-[#F5E8E0]/60 active:scale-[0.98]"
-      style={{
-        height: 34,
-        border: "none",
-        background: "none",
-        padding: "0 9px",
-        minWidth: 0,
-        fontFamily: "'DM Sans', sans-serif",
-        fontSize: 13,
-        fontWeight: 500,
-        color: "rgba(26,18,8,0.78)",
-      }}
-    >
-      {icon}
-      <span className="truncate">{label}</span>
-    </button>
-  );
-}
-
-function ThreadOverflowMenu({ onRename, onOpenNote, onDelete, currentTitle }: { onRename: (t: string) => Promise<void>; onOpenNote: () => void; onDelete: () => Promise<void>; currentTitle: string }) {
-  const [open, setOpen] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [value, setValue] = useState(currentTitle);
-  const [renameError, setRenameError] = useState<string | null>(null);
-  const [renameBusy, setRenameBusy] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [deleteBusy, setDeleteBusy] = useState(false);
-
-  useEffect(() => {
-    if (!open && !renaming && !confirming) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || renameBusy || deleteBusy) return;
-      setOpen(false);
-      setRenaming(false);
-      setRenameError(null);
-      setConfirming(false);
-    };
-    const onClick = () => { if (open) setOpen(false); };
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("click", onClick);
-    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("click", onClick); };
-  }, [open, renaming, confirming, renameBusy, deleteBusy]);
-
-  const submitRename = async () => {
-    if (renameBusy) return;
-    const t = value.trim();
-    if (t.length < 1 || t.length > 56) { setRenameError("Use 1–56 characters."); return; }
-    setRenameBusy(true);
-    setRenameError(null);
-    try {
-      await onRename(t);
-      setRenaming(false);
-      setRenameError(null);
-    } catch {
-      setRenameError("Couldn’t save. Try again.");
-    } finally {
-      setRenameBusy(false);
-    }
-  };
-
-  return (
-    <div style={{ position: "relative" }} onClick={(e) => e.stopPropagation()}>
-      <button
-        type="button"
-        onClick={() => {
-          if (renameBusy || deleteBusy) return;
-          if (renaming || confirming) { setRenaming(false); setConfirming(false); setOpen(false); setRenameError(null); } else setOpen((v) => !v);
+      <ThreadContextModal
+        open={Boolean(editingThreadNote && activeThreadId)}
+        draft={threadNoteDraft}
+        initial={threadNoteInitial}
+        busy={threadNoteBusy}
+        error={threadNoteError}
+        onChangeDraft={(next) => {
+          setThreadNoteDraft(next);
+          if (threadNoteError) setThreadNoteError(null);
         }}
-        aria-label={open ? "Close chat options" : "Chat options"}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        className="cursor-pointer flex items-center justify-center rounded-lg transition-all hover:bg-[#EFE6DA] active:scale-[0.94]"
-        style={{ width: 34, height: 34, border: "none", background: "none", color: "#1A1208" }}
-      >
-        <MoreHorizontal size={18} />
-      </button>
-      {open && !renaming && !confirming && (
-        <div role="menu" style={{ position: "absolute", top: 38, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", boxShadow: "0 0 0 1px rgba(26,18,8,0.09), 0 8px 24px rgba(26,18,8,0.14)", borderRadius: 11, minWidth: 156, padding: 4 }}>
-          <button type="button" role="menuitem" onClick={() => { setValue(currentTitle); setRenameError(null); setRenaming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/60 rounded-lg" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#1A1208" }}>
-            <Pencil size={14} /> Rename
-          </button>
-          <button type="button" role="menuitem" onClick={() => { setOpen(false); onOpenNote(); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#F5E8E0]/60 rounded-lg" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#1A1208" }}>
-            <NotebookPen size={14} /> Thread context
-          </button>
-          <button type="button" role="menuitem" onClick={() => { setDeleteError(null); setConfirming(true); setOpen(false); }} className="cursor-pointer w-full flex items-center gap-2 text-left hover:bg-[#FDF0F0] rounded-lg" style={{ background: "none", border: "none", padding: "8px 10px", fontFamily: "'DM Sans', sans-serif", fontSize: 13, fontWeight: 500, color: "#A8401C" }}>
-            <Trash2 size={14} /> Delete
-          </button>
-        </div>
-      )}
-      {renaming && (
-        <div role="dialog" aria-label="Rename chat" style={{ position: "absolute", top: 46, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 14, padding: 12, boxShadow: "0 8px 24px rgba(26,18,8,0.12)", width: 260 }}>
-          <label htmlFor="chat-rename" className="sr-only">Chat title</label>
-          <input
-            id="chat-rename"
-            autoFocus
-            value={value}
-            disabled={renameBusy}
-            onChange={(e) => { setValue(e.target.value); if (renameError) setRenameError(null); }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") { e.preventDefault(); void submitRename(); }
-            }}
-            style={{ width: "100%", height: 42, borderRadius: 10, border: "1px solid #E8E0D4", padding: "0 12px", fontFamily: "'DM Sans', sans-serif", fontSize: 14, backgroundColor: "#fff" }}
-          />
-          {renameError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{renameError}</p>}
-          <div className="flex gap-2 mt-2">
-            <button type="button" disabled={renameBusy} onClick={() => { if (!renameBusy) { setRenaming(false); setRenameError(null); } }} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontWeight: 600, fontSize: 13, opacity: renameBusy ? 0.5 : 1 }}>Cancel</button>
-            <button type="button" disabled={renameBusy} onClick={() => void submitRename()} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontWeight: 600, fontSize: 13, opacity: renameBusy ? 0.6 : 1 }}>{renameBusy ? "Saving…" : "Save"}</button>
-          </div>
-        </div>
-      )}
-      {confirming && (
-        <div role="alertdialog" aria-label="Delete chat" style={{ position: "absolute", top: 46, right: 0, zIndex: 60, backgroundColor: "#FDFAF5", border: "1px solid #E8E0D4", borderRadius: 14, padding: 14, boxShadow: "0 8px 24px rgba(26,18,8,0.12)", width: 280 }}>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 14, color: "#1A1208", fontWeight: 600 }}>Delete “{currentTitle}”?</p>
-          <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13, color: "rgba(26,18,8,0.6)", marginTop: 6 }}>This removes the conversation and its screenshots. Saved memory stays.</p>
-          {deleteError && <p role="alert" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginTop: 6 }}>{deleteError}</p>}
-          <div className="flex gap-2 mt-3">
-            <button type="button" autoFocus onClick={() => { setConfirming(false); setDeleteError(null); }} disabled={deleteBusy} className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "1px solid #E8E0D4", background: "transparent", fontWeight: 600, fontSize: 13, opacity: deleteBusy ? 0.5 : 1 }}>Cancel</button>
-            <button
-              type="button"
-              disabled={deleteBusy}
-              onClick={() => {
-                setDeleteBusy(true);
-                setDeleteError(null);
-                void onDelete().then(() => { setConfirming(false); setDeleteError(null); }).catch(() => setDeleteError("Couldn’t finish deleting. Try again.")).finally(() => setDeleteBusy(false));
-              }}
-              className="cursor-pointer flex-1" style={{ height: 40, borderRadius: 10, border: "none", backgroundColor: "#A8401C", color: "#fff", fontWeight: 600, fontSize: 13, opacity: deleteBusy ? 0.6 : 1 }}
-            >
-              {deleteError ? "Retry" : deleteBusy ? "Deleting…" : "Delete"}
-            </button>
-          </div>
-        </div>
-      )}
+        onSave={() => void saveThreadNote()}
+        onClose={closeThreadNote}
+      />
+
+      <LeaveIncognitoModal
+        open={leaveModalOpen}
+        restart={leaveModalRestart}
+        onCancel={cancelLeaveConfirm}
+        onConfirm={confirmLeave}
+      />
+
+      <ChatLightboxModal
+        lightbox={lightbox}
+        onChangeIndex={(idx) => setLightbox((cur) => (cur ? { ...cur, idx } : null))}
+        onClose={() => setLightbox(null)}
+      />
     </div>
   );
 }
@@ -4400,36 +2347,3 @@ export function useSignOutClear() {
   return signOut;
 }
 void useSignOutClear;
-
-
-function DraftProgress({ startedAt, onCancel, error, busy, hasPreview }: { hasPreview: boolean; startedAt?: number; onCancel: () => void; error?: string | null; busy?: boolean }) {
-  const fallbackStartRef = useRef(Date.now());
-  const start = typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : fallbackStartRef.current;
-  const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - start) / 1000)));
-  useEffect(() => {
-    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - start) / 1000)));
-    tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
-  }, [start]);
-  return (
-    <div style={{ marginTop: 6, padding: "7px 11px", boxShadow: "0 0 0 1px rgba(26,18,8,0.08)", borderRadius: 11, backgroundColor: "#FDFAF5" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-        <TypingDots label="Generating reply options" />
-        <span style={{ fontSize: 12.5, fontFamily: "'DM Sans', sans-serif", color: "rgba(26,18,8,0.72)" }}>
-          {hasPreview ? "Writing more options" : "Writing replies"}{elapsed >= 10 ? ` · ${elapsed}s` : "…"}
-          {!hasPreview && <span style={{ color: "rgba(26,18,8,0.46)" }}> · you can keep chatting</span>}
-        </span>
-        <button
-          type="button"
-          onClick={onCancel}
-          disabled={busy}
-          style={{ marginLeft: "auto", border: "none", background: "transparent", padding: "4px 6px", cursor: busy ? "default" : "pointer", color: "#A8401C", fontFamily: "'DM Sans', sans-serif", fontSize: 12, fontWeight: 600, opacity: busy ? 0.55 : 1 }}
-        >
-          {busy ? "Stopping…" : "Cancel"}
-        </button>
-      </div>
-      {error && <p role="alert" style={{ marginTop: 4, fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#A8401C", marginBottom: 0 }}>{error}</p>}
-    </div>
-  );
-}

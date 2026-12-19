@@ -58,7 +58,7 @@ async function loadSettingsStats(db: any, uid: string): Promise<{ memoryCount: n
   try {
     threadCount = typeof tRow?.cnt === "number" ? tRow.cnt : Number(tRow?.cnt) || 0;
   } catch { /* ignore */ }
-  return { memoryCount, memoryCap: 40, threadCount };
+  return { memoryCount, memoryCap: 60, threadCount };
 }
 
 export async function onRequest(context: any) {

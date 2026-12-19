@@ -38,7 +38,7 @@ const DEFAULT_APP_SETTINGS: AppSettingsWire = {
   autoSaveMemory: true,
   hapticsEnabled: true,
   memoryCount: 0,
-  memoryCap: 40,
+  memoryCap: 60,
   threadCount: 0,
 };
 
@@ -142,7 +142,7 @@ const readCachedSettings = (uid: string): AppSettingsWire | null => {
       autoSaveMemory: parsed.autoSaveMemory !== false,
       hapticsEnabled: parsed.hapticsEnabled !== false,
       memoryCount: typeof parsed.memoryCount === "number" ? parsed.memoryCount : 0,
-      memoryCap: typeof parsed.memoryCap === "number" ? parsed.memoryCap : 40,
+      memoryCap: typeof parsed.memoryCap === "number" ? parsed.memoryCap : 60,
       threadCount: typeof parsed.threadCount === "number" ? parsed.threadCount : 0,
     };
   } catch {

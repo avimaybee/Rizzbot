@@ -2,12 +2,15 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router";
 import { motion } from "motion/react";
 import {
+  Activity,
   Brain,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   LogOut,
   MessageSquareOff,
   Mic,
+  RefreshCw,
   Shield,
   Trash2,
   type LucideIcon,
@@ -16,8 +19,10 @@ import { useAppContext } from "../app-context";
 import {
   clearVoiceSamples,
   deleteAllChats,
+  getAdminHealth,
   getLedger,
   patchLedger,
+  type AdminHealthSummary,
 } from "../../services/chatApi";
 import { haptics } from "../utils/haptics";
 import { clearUserChatCache } from "../../services/chatCache";
@@ -315,10 +320,39 @@ export function SettingsScreen() {
   const [busyScope, setBusyScope] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [retryingSettings, setRetryingSettings] = useState(false);
+  const [adminHealth, setAdminHealth] = useState<AdminHealthSummary | null>(null);
+  const [healthOpen, setHealthOpen] = useState(false);
+  const [healthRefreshing, setHealthRefreshing] = useState(false);
 
   useEffect(() => {
     void refreshAppSettings();
   }, [refreshAppSettings]);
+
+  useEffect(() => {
+    if (!authUser) return;
+    let alive = true;
+    void getAdminHealth()
+      .then((res) => {
+        if (alive && res) setAdminHealth(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [authUser]);
+
+  const handleRefreshHealth = async () => {
+    if (healthRefreshing) return;
+    setHealthRefreshing(true);
+    try {
+      const res = await getAdminHealth();
+      if (res) setAdminHealth(res);
+    } catch {
+      toast("Couldn’t refresh system health", "error");
+    } finally {
+      setHealthRefreshing(false);
+    }
+  };
 
   const controlsReady = settingsLoaded && !settingsLoadError;
   const loadingSettings = !controlsReady && !settingsLoadError;
@@ -594,7 +628,7 @@ export function SettingsScreen() {
                 last
                 checked={appSettings.autoLearnVoice}
                 label="Auto-learn your style"
-                description="Learn from your outgoing screenshots and edits you mark as sent."
+                description="Learn passively from how you chat with Kai, your screenshots, and sent replies."
                 onToggle={() => {
                   haptics.light();
                   void updateSetting({ autoLearnVoice: !appSettings.autoLearnVoice });
@@ -779,6 +813,121 @@ export function SettingsScreen() {
         >
           These actions can’t be undone.
         </p>
+
+        {adminHealth && (() => {
+          const totalCalls = adminHealth.endpoints.reduce((acc, e) => acc + e.total, 0);
+          const totalFailed = adminHealth.endpoints.reduce((acc, e) => acc + e.failed, 0);
+          const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
+          return (
+            <>
+              <SectionLabel>Admin Diagnostics</SectionLabel>
+              <div className="overflow-hidden" style={{ backgroundColor: SURFACE, borderRadius: 12, boxShadow: CARD_SHADOW }}>
+                <button
+                  type="button"
+                  onClick={() => setHealthOpen((v) => !v)}
+                  aria-expanded={healthOpen}
+                  className="cursor-pointer w-full flex items-center justify-between gap-2.5 text-left px-3 py-2.5 transition-colors hover:bg-[#FBF6EE]"
+                  style={{ minHeight: 42, background: "none", border: "none" }}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <Activity size={16} color={totalFailed > 0 ? "#B3261E" : "#A8401C"} className="shrink-0" />
+                    <span className="min-w-0">
+                      <span className="block" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 13.5, fontWeight: 600, color: "#1A1208" }}>
+                        System Health
+                      </span>
+                      <span className="block" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: "#6B5E52" }}>
+                        {totalCalls} calls · {totalFailed} err · {adminHealth.windowHours}h
+                      </span>
+                    </span>
+                  </span>
+                  <ChevronDown
+                    size={15}
+                    color="rgba(26,18,8,0.4)"
+                    style={{
+                      transform: healthOpen ? "rotate(180deg)" : "none",
+                      transition: "transform 160ms ease",
+                    }}
+                  />
+                </button>
+                {healthOpen && (
+                  <div style={{ borderTop: ROW_DIVIDER, padding: "10px 12px 12px" }}>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <span style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#6B5E52" }}>
+                        Model &amp; search latency (last {adminHealth.windowHours}h)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshHealth()}
+                        disabled={healthRefreshing}
+                        className="cursor-pointer inline-flex items-center gap-1 rounded-md px-2 h-6 transition-colors hover:bg-[#F5E8E0]"
+                        style={{ border: "none", background: "#F5EFE6", fontFamily: "'DM Sans', sans-serif", fontSize: 11, fontWeight: 600, color: "#1A1208", opacity: healthRefreshing ? 0.55 : 1 }}
+                      >
+                        <RefreshCw size={11} className={healthRefreshing ? "animate-spin" : ""} />
+                        Refresh
+                      </button>
+                    </div>
+
+                    {adminHealth.endpoints.length === 0 ? (
+                      <p style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 12, color: "#6B5E52", margin: 0 }}>
+                        No model calls recorded in the last {adminHealth.windowHours} hours.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {adminHealth.endpoints.map((ep) => (
+                          <div
+                            key={`${ep.endpoint}-${ep.model}`}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg"
+                            style={{ backgroundColor: "#FBF7F0", boxShadow: "0 0 0 1px rgba(26,18,8,0.06)" }}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate m-0" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 11, fontWeight: 600, color: "#1A1208" }}>
+                                {ep.endpoint}
+                              </p>
+                              <p className="truncate m-0" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, color: "#6B5E52" }}>
+                                {ep.model}
+                              </p>
+                            </div>
+                            <div className="text-right shrink-0" style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5 }}>
+                              <div style={{ color: "#1A1208", fontWeight: 600 }}>
+                                p50 {fmtMs(ep.p50Ms)} · p95 {fmtMs(ep.p95Ms)}
+                              </div>
+                              <div style={{ color: ep.failed > 0 ? "#B3261E" : "#58745A" }}>
+                                {ep.ok}/{ep.total} ok{ep.failed > 0 ? ` (${ep.failed} err)` : ""}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {adminHealth.recentErrors.length > 0 && (
+                      <div className="mt-3 pt-2.5" style={{ borderTop: ROW_DIVIDER }}>
+                        <p className="m-0 mb-1.5" style={{ fontFamily: "'DM Sans', sans-serif", fontSize: 11.5, fontWeight: 600, color: "#B3261E" }}>
+                          Recent errors ({adminHealth.recentErrors.length})
+                        </p>
+                        <div className="space-y-1">
+                          {adminHealth.recentErrors.slice(0, 6).map((err, idx) => (
+                            <div
+                              key={`${err.createdAt}-${idx}`}
+                              className="px-2 py-1.5 rounded-md"
+                              style={{ backgroundColor: "#FDF2F0", fontFamily: "'JetBrains Mono', monospace", fontSize: 10.5, color: "#8C221A" }}
+                            >
+                              <div className="flex justify-between gap-2">
+                                <span className="truncate font-semibold">{err.endpoint} · {err.model}</span>
+                                <span className="shrink-0 opacity-75">{fmtMs(err.latencyMs)}</span>
+                              </div>
+                              <div className="truncate opacity-90 mt-0.5">{err.error}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          );
+        })()}
       </div>
     </div>
   );

@@ -10,7 +10,7 @@ type D1Database = {
 
 // Bump this whenever a CREATE/ALTER statement is added or changed below.
 // Existing databases skip the full idempotent schema replay once the marker matches.
-const APP_SCHEMA_VERSION = "2026-12-18.1";
+const APP_SCHEMA_VERSION = "2026-12-19.1";
 
 const ensureSchemaPromises = new WeakMap<D1Database, Promise<void>>();
 
@@ -280,6 +280,7 @@ const ensureSchemaInternal = async (db: D1Database): Promise<void> => {
     )`
   );
   await runSchemaStatement(db, `ALTER TABLE chat_threads ADD COLUMN title_manual INTEGER DEFAULT 0`);
+  await runSchemaStatement(db, `ALTER TABLE chat_threads ADD COLUMN sent_log TEXT DEFAULT '[]'`);
   await runSchemaStatement(db, `CREATE INDEX IF NOT EXISTS idx_chat_threads_uid_updated ON chat_threads(uid, updated_at DESC)`);
   await runSchemaStatement(
     db,

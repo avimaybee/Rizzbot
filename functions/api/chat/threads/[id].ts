@@ -1,5 +1,6 @@
 import { corsHeadersFor } from "../../../lib/cors";
 import { stripTimestampLabels } from "../../../lib/timeContext";
+import { appendSentLog, parseSentLog } from "../../../lib/chatEngine";
 import {
   checkChatAllowlist,
   deleteChatMedia,
@@ -39,10 +40,19 @@ export async function onRequest(context: any) {
   const threadId = threadIdFromUrl(request.url);
   if (!threadId) return notFound();
 
-  const thread = (await db.prepare(`SELECT id, title, context_note, deleting_at, created_at, updated_at FROM chat_threads WHERE id=? AND uid=?`).bind(threadId, uid).first().catch(() => null)) as any;
+  const thread = (await db.prepare(`SELECT id, title, context_note, sent_log, deleting_at, created_at, updated_at FROM chat_threads WHERE id=? AND uid=?`).bind(threadId, uid).first().catch(() => null)) as any;
   if (!thread) {
     return new Response(JSON.stringify({ error: "not_found", message: "This chat isn’t available." }), { status: 404, headers: cors });
   }
+  const threadWire = {
+    id: thread.id,
+    title: thread.title,
+    context_note: thread.context_note || "",
+    sentLog: parseSentLog(thread.sent_log),
+    deleting_at: thread.deleting_at,
+    created_at: thread.created_at,
+    updated_at: thread.updated_at,
+  };
 
   if (request.method === "GET") {
     const url = new URL(request.url);
@@ -52,7 +62,7 @@ export async function onRequest(context: any) {
     if (exactTurnId) {
       const turn = await db.prepare(`SELECT * FROM chat_turns WHERE id=? AND thread_id=? AND uid=?`).bind(exactTurnId, threadId, uid).first().catch(() => null);
       if (!turn) return notFound();
-      return new Response(JSON.stringify({ thread, turn: serializeTurn(turn) }), { status: 200, headers: cors });
+      return new Response(JSON.stringify({ thread: threadWire, turn: serializeTurn(turn) }), { status: 200, headers: cors });
     }
     const limit = 30;
     const [timestamp, ...idParts] = cursor.split("|");
@@ -72,7 +82,7 @@ export async function onRequest(context: any) {
     const lastDesc = pageDesc[pageDesc.length - 1];
     const page = pageDesc.map(serializeTurn).reverse();
     const nextCursor = hasMore && lastDesc ? `${lastDesc.created_at}|${lastDesc.id}` : null;
-    return new Response(JSON.stringify({ thread, turns: page, nextCursor }), { status: 200, headers: cors });
+    return new Response(JSON.stringify({ thread: threadWire, turns: page, nextCursor }), { status: 200, headers: cors });
   }
 
   if (request.method === "PATCH") {
@@ -103,8 +113,9 @@ export async function onRequest(context: any) {
       await db.prepare(`UPDATE chat_threads SET context_note=?, updated_at=? WHERE id=? AND uid=?`).bind(note, now, threadId, uid).run();
     }
 
-    const updated = await db.prepare(`SELECT id, title, context_note, deleting_at, created_at, updated_at FROM chat_threads WHERE id=? AND uid=?`).bind(threadId, uid).first();
-    return new Response(JSON.stringify({ thread: updated }), { status: 200, headers: cors });
+    const updated = (await db.prepare(`SELECT id, title, context_note, sent_log, deleting_at, created_at, updated_at FROM chat_threads WHERE id=? AND uid=?`).bind(threadId, uid).first()) as any;
+    const updatedWire = updated ? { ...updated, sentLog: parseSentLog(updated.sent_log) } : updated;
+    return new Response(JSON.stringify({ thread: updatedWire }), { status: 200, headers: cors });
   }
 
   if (request.method === "POST") {
@@ -116,6 +127,21 @@ export async function onRequest(context: any) {
 
     const action = body?.action;
     const turnId = typeof body?.turnId === "string" ? body.turnId.trim() : "";
+
+    if (action === "record_sent") {
+      const sentText = typeof body?.text === "string" ? body.text.trim().slice(0, 400) : "";
+      if (!sentText) return new Response(JSON.stringify({ error: "invalid_input" }), { status: 400, headers: cors });
+      const now = utcNowIso();
+      const nextLog = appendSentLog(parseSentLog(thread.sent_log), {
+        text: sentText,
+        ...(typeof body?.originalText === "string" && body.originalText.trim() ? { originalText: body.originalText.trim().slice(0, 400) } : {}),
+        ...(typeof body?.tone === "string" && body.tone.trim() ? { tone: body.tone.trim().slice(0, 32) } : {}),
+        ...(turnId ? { turnId: turnId.slice(0, 128) } : {}),
+        sentAt: now,
+      });
+      await db.prepare(`UPDATE chat_threads SET sent_log=?, updated_at=? WHERE id=? AND uid=?`).bind(JSON.stringify(nextLog), now, threadId, uid).run();
+      return new Response(JSON.stringify({ ok: true, sentLog: nextLog }), { status: 200, headers: cors });
+    }
 
     if (action === "abort_pending" && turnId) {
       // User-initiated stop is not an error: mark it so reloads hide the error card.

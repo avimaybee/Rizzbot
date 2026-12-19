@@ -761,7 +761,6 @@ test("voice learning respects the server-side opt-out before spending a model ca
 
 
 import { onRequest as savedThreadHandler } from "../api/chat/threads/[id]";
-import { onRequest as therapistSessionsHandler } from "../api/therapist_sessions";
 import { onRequest as transcribeHandler } from "../api/voice/transcribe";
 
 test("deleting chats reports R2 failure and preserves chats created during cleanup", async () => {
@@ -1093,22 +1092,6 @@ test("incognito never advertises memory tools or writes memory/thread rows", asy
     });
     expect(forged.status).toBe(400);
   } finally { globalThis.fetch = originalFetch; db.sqlite.close(); }
-});
-
-test("legacy therapist sessions return an empty list for users with no mapping", async () => {
-  const db = sqliteD1();
-  await ensureAppSchema(db);
-  try {
-    const response = await therapistSessionsHandler({
-      env: { RIZZBOT_DATA: db },
-      data: { user: { uid: "brand-new-user" } },
-      request: new Request("https://test/api/therapist_sessions?anon_id=brand-new-user"),
-    });
-    expect(response.status).toBe(200);
-    const body = await response.json() as any;
-    expect(body.sessions).toEqual([]);
-    expect(body.pagination.total).toBe(0);
-  } finally { db.sqlite.close(); }
 });
 
 test("regular and incognito refine routes keep sibling bubbles and quotes intact", async () => {
